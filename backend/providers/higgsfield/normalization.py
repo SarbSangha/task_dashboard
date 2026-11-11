@@ -537,6 +537,43 @@ def _resolve_credit_ledger_candidates(
     return candidates[same_amount_sibling_tx_ids.index(this_tx_id)]
 
 
+def _single_uncredited_generation_near(db: Session, event: HiggsfieldCaptureEvent, payload: dict) -> Optional[HiggsfieldGeneration]:
+    """The one generation (any model) created within the tight window around a
+    "spend" charge, if it is the only one there and has no charge linked yet.
+    Only generation spend counts: grants, refunds and subscription deductions
+    ("Subscription Cancelled") never attach to a generation this way."""
+    if _s(payload.get("action")) != "spend" or (_f(payload.get("total_credits")) or 0) >= 0:
+        return None
+    ledger_created_at = _parse_dt(payload.get("created_at"))
+    if not ledger_created_at:
+        return None
+    window = timedelta(seconds=CREDIT_LEDGER_TIGHT_MATCH_WINDOW_SECONDS)
+    candidates = (
+        db.query(HiggsfieldGeneration)
+        .filter(
+            HiggsfieldGeneration.provider == PROVIDER,
+            HiggsfieldGeneration.tool_id == event.tool_id,
+            # Same Higgsfield account only: a charge on one account must never
+            # land on another account's generation.
+            HiggsfieldGeneration.credential_id == event.credential_id,
+            HiggsfieldGeneration.provider_created_at.isnot(None),
+            HiggsfieldGeneration.provider_created_at >= ledger_created_at - window,
+            HiggsfieldGeneration.provider_created_at <= ledger_created_at + window,
+        )
+        .limit(2)
+        .all()
+    )
+    if len(candidates) != 1:
+        return None
+    candidate = candidates[0]
+    already_charged = any(
+        isinstance(entry, dict) and (_f(entry.get("total_credits")) or 0) < 0
+        and entry.get("tx_id") != payload.get("tx_id")
+        for entry in (candidate.credit_ledger_json or [])
+    )
+    return None if already_charged else candidate
+
+
 def _attempt_credit_ledger_match(db: Session, event: HiggsfieldCaptureEvent, payload: dict) -> Optional[HiggsfieldGeneration]:
     workflow_id = _s(payload.get("workflow_id"))
     if workflow_id:
@@ -552,6 +589,22 @@ def _attempt_credit_ledger_match(db: Session, event: HiggsfieldCaptureEvent, pay
     display_name = _s(payload.get("display_name")) or ""
     mapped_category = _DISPLAY_NAME_TO_PRESET_CATEGORY.get(display_name)
     if not mapped_category:
+        # Fallback for models the table doesn't know yet (found 2026-11-06:
+        # every Seedream 4.5 / Nano Banana / Flux 2 / Seedream 5 Lite
+        # generation stayed uncredited because no row here names them): a
+        # generation's own "spend" charge lands within ~100ms of it, so when
+        # exactly ONE Higgsfield generation of any model was created within
+        # the tight window, and it carries no charge yet, that charge is its
+        # own. Any second generation in the window keeps the row unmatched,
+        # exactly as before - this never picks between candidates.
+        matched = _single_uncredited_generation_near(db, event, payload)
+        if matched is not None:
+            logger.info(
+                "higgsfield credit ledger row tx_id=%s (display_name=%r, not in the table) matched by timing alone "
+                "to generation %s - add %r -> %r to _DISPLAY_NAME_TO_PRESET_CATEGORY to confirm it",
+                payload.get("tx_id"), display_name, matched.id, display_name, matched.preset_category,
+            )
+            return matched
         # Logged distinctly, at WARNING, because this failure is a CONFIG GAP
         # with a known one-line fix - unlike the genuinely ambiguous cases
         # below (two candidates in one window), which are an accepted,

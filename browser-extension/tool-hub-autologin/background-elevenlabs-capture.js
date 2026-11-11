@@ -283,6 +283,42 @@ async function flushElevenlabsCaptureQueue() {
   return { attempted: batch.length, remaining: finalQueue.length };
 }
 
+// The account's credit balance -> backend "credits left"
+// (backend utils/tool_balance.py). Same ticket resolution as capture events.
+async function handleElevenlabsBalanceMessage(message, senderTabId = 0, openerTabId = 0) {
+  const subscription = message?.subscription;
+  if (!subscription || typeof subscription.character_limit !== 'number') {
+    return { ok: false, error: 'Invalid subscription payload' };
+  }
+  const settings = await getSettings();
+  const tabId = message.tabId || senderTabId || 0;
+  const directLaunch = await getActiveLaunch(tabId, 'elevenlabs');
+  const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'elevenlabs');
+  const activeLaunch = directLaunch || inheritedLaunch;
+  const headers = { 'Content-Type': 'application/json' };
+  if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
+  const response = await fetch(`${settings.apiBase}/api/it-tools/extension/elevenlabs/balance`, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({
+      credential_id: Number(message.credentialId || 0) || null,
+      tool_slug: 'elevenlabs',
+      hostname: message.hostname,
+      page_url: message.pageUrl,
+      extension_ticket: activeLaunch?.ticket || null,
+      usage_ticket: activeLaunch?.usageTrackingTicket || null,
+      subscription,
+      workspace_id: message.workspaceId || null,
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.success) {
+    return { ok: false, error: data?.detail || `Balance sync failed (${response.status})` };
+  }
+  return { ok: true, ...data };
+}
+
 async function handleElevenlabsCaptureEventMessage(message, senderTabId = 0, openerTabId = 0) {
   const event = message?.event;
   if (!event || typeof event !== 'object' || !event.event_type || !event.client_event_id) {

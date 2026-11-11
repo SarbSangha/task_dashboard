@@ -17,6 +17,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 import httpx
 from fastapi.responses import FileResponse, StreamingResponse
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
@@ -40,6 +41,9 @@ from utils.credit_report import (
     to_pdf,
 )
 from utils.credit_report.dashboard_workbook import DashboardTooLarge, generate_dashboard_workbook
+from utils.credit_report.display import DisplayConfig
+from utils.credit_report.facts import load_account_logins
+from utils.credit_report.purchases import load_tool_purchases
 from utils.credit_report.xlsx_styles import XLSM_MIMETYPE
 from utils.credit_report.live_cache import shared_build
 from utils.credit_report.live_sheet import build_live_sheet, seed_demo_ai_usage
@@ -191,6 +195,113 @@ def credit_report_live_sheet(
     if limit >= build_limit:
         return payload
     return {**payload, "sheets": {**payload["sheets"], "log": payload["sheets"]["log"][:limit]}}
+
+
+@router.get("/purchases")
+def credit_report_tool_purchases(
+    start: Optional[str] = Query(None, description="YYYY-MM-DD; with no dates, the last 30 days"),
+    end: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    tool: Optional[str] = Query(None),
+    account: Optional[str] = Query(None, description="One login: its account (credential) ids, comma-separated"),
+    db: Session = Depends(get_operational_db),
+    _: User = Depends(require_credit_report_access),
+):
+    """Tool purchases paid between two dates (and renewals still due in
+    them), each on the day it was paid: see utils/credit_report/purchases.py.
+    Company-level, so only the Tool and Account filters apply."""
+    start_iso = _parse_iso_date(start, "start")
+    end_iso = _parse_iso_date(end, "end")
+    today = (datetime.utcnow() + timedelta(minutes=IST_OFFSET_MINUTES)).date()
+    end_day = datetime.strptime(end_iso, "%Y-%m-%d").date() if end_iso else today
+    start_day = datetime.strptime(start_iso, "%Y-%m-%d").date() if start_iso else end_day - timedelta(days=29)
+    if start_day > end_day:
+        raise HTTPException(status_code=400, detail="start must be on or before end")
+    clean_tool = (tool or "").strip()
+    display = DisplayConfig.load()
+    display.account_logins = load_account_logins(db)
+    return {
+        "success": True,
+        **load_tool_purchases(
+            db, start_day, end_day,
+            tool=None if clean_tool.lower() in ("", "all") else clean_tool,
+            account_ids=_parse_account_ids(account),
+            display=display,
+        ),
+    }
+
+
+# Tools whose own credit balance the extension captures (utils/tool_balance.py),
+# by IT Tools slug -> the name the report shows.
+LIVE_BALANCE_TOOLS = {"kling": "Kling", "kling-ai": "Kling", "klingai": "Kling", "freepik": "Freepik", "magnific": "Freepik",
+                      "heygen": "HeyGen", "elevenlabs": "ElevenLabs", "eleven-labs": "ElevenLabs", "eleven-lab": "ElevenLabs",
+                      "higgsfield": "Higgsfield", "flow": "Flow"}
+
+
+@router.get("/live-balances")
+def credit_report_live_balances(
+    db: Session = Depends(get_operational_db),
+    _: User = Depends(require_credit_report_access),
+):
+    """Credits left on each active company account of the tools that report a
+    balance (Kling, Freepik, HeyGen, ElevenLabs, Higgsfield, Flow), as each tool itself last reported it. One tool
+    has many accounts: every account is listed, with a total per tool (credits
+    of different tools are not added together). Accounts the tool has not
+    reported yet are listed with no balance."""
+    from models_new import ITPortalTool, ITPortalToolCredential
+    from utils.tool_balance import safe_latest_balances, serialize_snapshot
+
+    c, t = ITPortalToolCredential, ITPortalTool
+    accounts = (
+        db.query(c.id, t.slug)
+        .join(t, c.tool_id == t.id)
+        .filter(c.scope == "company", c.is_active.is_(True), func.lower(t.slug).in_(tuple(LIVE_BALANCE_TOOLS)))
+        .all()
+    )
+    display = DisplayConfig.load()
+    display.account_logins = load_account_logins(db)
+    snapshots = safe_latest_balances(db, [a.id for a in accounts])
+    rows = []
+    for account_id, slug in accounts:
+        tool_name = LIVE_BALANCE_TOOLS[(slug or "").lower()]
+        rows.append({"accountId": account_id, "tool": tool_name, "account": display.account_label(account_id, tool_name),
+                     "balance": serialize_snapshot(snapshots.get(account_id))})
+    rows.sort(key=lambda r: (r["tool"], r["balance"] is None, -(r["balance"] or {}).get("total", 0), r["account"].lower()))
+
+    def summarize(tool_name: str) -> dict:
+        tool_rows = [r for r in rows if r["tool"] == tool_name]
+        reported = [r["balance"] for r in tool_rows if r["balance"]]
+        expiring = sorted((b for b in reported if b.get("soonestExpiryAt")), key=lambda b: b["soonestExpiryAt"])
+        renewing = sorted((b for b in reported if b.get("renewsAt")), key=lambda b: b["renewsAt"])
+
+        def total(key):
+            values = [b.get(key) for b in reported if b.get(key) is not None]
+            return round(sum(values), 2) if values else None
+
+        return {
+            "tool": tool_name,
+            "totalCredits": total("total") or 0.0,
+            "membership": total("membership"),
+            "topup": total("topup"),
+            "bonus": total("bonus"),
+            "periodTotal": total("periodTotal"),
+            "periodSpent": total("periodSpent"),
+            "freeTickets": sum(tk.get("left", 0) for b in reported for tk in b.get("tickets") or []),
+            "accounts": len(tool_rows),
+            "accountsReported": len(reported),
+            "lastSeenAt": max((b["lastSeenAt"] for b in reported if b.get("lastSeenAt")), default=None),
+            "soonestExpiry": {"at": expiring[0]["soonestExpiryAt"], "credits": expiring[0]["soonestExpiryCredits"]} if expiring else None,
+            "nextRenewal": renewing[0]["renewsAt"] if renewing else None,
+        }
+
+    tools = [summarize(name) for name in sorted({r["tool"] for r in rows})]
+    return {
+        "success": True,
+        "tools": tools,
+        "accounts": len(rows),
+        "accountsReported": sum(1 for r in rows if r["balance"]),
+        "lastSeenAt": max((tl["lastSeenAt"] for tl in tools if tl["lastSeenAt"]), default=None),
+        "rows": rows,
+    }
 
 
 @router.post("/seed-demo")

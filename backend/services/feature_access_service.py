@@ -54,6 +54,9 @@ FEATURE_SHEETS_ADD = "sheets_add"
 #: straight from the browser to the connected Google Drive, plus the upload
 #: history (routers/ai_library_router.py).
 FEATURE_AI_LIBRARY = "ai_library"
+#: Gates the RMW AI chatbot (the floating assistant and its /api/assistant
+#: endpoints, routers/assistant_router.py): each question costs an AI call.
+FEATURE_RMW_AI = "rmw_ai"
 
 GATED_FEATURES: tuple[str, ...] = (
     FEATURE_RMW_DATA,
@@ -63,6 +66,7 @@ GATED_FEATURES: tuple[str, ...] = (
     FEATURE_SHEET_ACTIVITY,
     FEATURE_SHEETS_ADD,
     FEATURE_AI_LIBRARY,
+    FEATURE_RMW_AI,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,6 +80,7 @@ FEATURE_LABELS = {
     FEATURE_SHEET_ACTIVITY: "Sheets",
     FEATURE_SHEETS_ADD: "Add Sheets",
     FEATURE_AI_LIBRARY: "AI Library",
+    FEATURE_RMW_AI: "RMW AI",
 }
 
 

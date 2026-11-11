@@ -374,6 +374,41 @@ async function maybeReportHeygenCaptureHealth(force = false) {
   }
 }
 
+// The workspace's credit balance -> backend "credits left"
+// (backend utils/tool_balance.py). Same ticket resolution as capture events.
+async function handleHeygenBalanceMessage(message, senderTabId = 0, openerTabId = 0) {
+  const usage = message?.usage;
+  if (!usage || !usage.quotas || typeof usage.quotas !== 'object') {
+    return { ok: false, error: 'Invalid usage payload' };
+  }
+  const settings = await getSettings();
+  const tabId = message.tabId || senderTabId || 0;
+  const directLaunch = await getActiveLaunch(tabId, 'heygen');
+  const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'heygen');
+  const activeLaunch = directLaunch || inheritedLaunch;
+  const headers = { 'Content-Type': 'application/json' };
+  if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
+  const response = await fetch(`${settings.apiBase}/api/it-tools/extension/heygen/balance`, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({
+      credential_id: Number(message.credentialId || 0) || null,
+      tool_slug: 'heygen',
+      hostname: message.hostname,
+      page_url: message.pageUrl,
+      extension_ticket: activeLaunch?.ticket || null,
+      usage_ticket: activeLaunch?.usageTrackingTicket || null,
+      usage,
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.success) {
+    return { ok: false, error: data?.detail || `Balance sync failed (${response.status})` };
+  }
+  return { ok: true, ...data };
+}
+
 async function handleHeygenCaptureEventMessage(message, senderTabId = 0, openerTabId = 0) {
   const event = message?.event;
   if (!event || typeof event !== 'object' || !event.event_type || !event.client_event_id) {

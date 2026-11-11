@@ -361,6 +361,12 @@ export const creditReportAPI = {
   options: async () => (await api.get('/api/reports/credit/options', { timeout: REPORTS_TIMEOUT_MS })).data,
   liveSheet: async (params = {}, requestConfig = {}) =>
     (await api.get('/api/reports/credit/live-sheet', withParams(params, requestConfig))).data,
+  // Credits left on each Kling account, as Kling itself last reported them.
+  liveBalances: async (requestConfig = {}) =>
+    (await api.get('/api/reports/credit/live-balances', withParams({}, requestConfig))).data,
+  // Tool purchases paid in a period (and renewals still due in it), each on its payment day.
+  purchases: async (params = {}, requestConfig = {}) =>
+    (await api.get('/api/reports/credit/purchases', withParams(params, requestConfig))).data,
   seedDemo: async () =>
     (await api.post('/api/reports/credit/seed-demo', {}, { timeout: REPORTS_TIMEOUT_MS })).data,
   exportXlsx: async (params = {}) =>

@@ -2994,6 +2994,89 @@ function buildTradeHistoryUsageSnapshot(row = {}, payload = {}, options = {}) {
   };
 }
 
+// Kling's Credit Details ledger is what Kling actually charged. Every charge
+// row Kling's page loads (opening Credit Details, switching its tabs, paging)
+// goes to the dashboard, which matches rows to generations it already captured
+// by task id and records the charged credits (backend utils/kling_trade_credits.py).
+// Unlike the reconciliation below, this does not depend on the generation being
+// started in this tab, and it never creates a generation.
+const SENT_LEDGER_ROW_KEYS = new Set();
+function syncKlingLedgerRows(rows = []) {
+  const fresh = rows
+    .filter((row) => row && normalizeKlingTaskId(row.taskId) && Number(row.amount) < 0)
+    .map((row) => ({
+      taskId: `${normalizeKlingTaskId(row.taskId)}`,
+      amount: Number(row.amount),
+      createTime: Number(row.createTime || 0) || null,
+      taskType: row.taskType ? `${row.taskType}`.slice(0, 120) : null,
+      type: row.kind ? `${row.kind}`.slice(0, 40) : 'consume',
+    }))
+    .filter((row) => {
+      const key = `${row.taskId}|${row.amount}|${row.createTime || ''}`;
+      if (SENT_LEDGER_ROW_KEYS.has(key)) return false;
+      SENT_LEDGER_ROW_KEYS.add(key);
+      return true;
+    });
+  if (!fresh.length) return;
+  msg({
+    type: 'TOOL_HUB_SYNC_KLING_LEDGER',
+    toolSlug: TOOL_SLUG,
+    hostname: location.hostname,
+    pageUrl: location.href,
+    usageTicket: loadStoredUsageTicket(),
+    extensionTicket: loadStoredTicket(),
+    rows: fresh,
+  }).then((response) => {
+    if (response?.ok) {
+      debugUsageTelemetry('kling_ledger_synced', {
+        rows: fresh.length,
+        matched: response.matched,
+        corrected: response.corrected,
+        notCaptured: response.notCaptured,
+      });
+      return;
+    }
+    // Let the next ledger load retry these rows.
+    fresh.forEach((row) => SENT_LEDGER_ROW_KEYS.delete(`${row.taskId}|${row.amount}|${row.createTime || ''}`));
+    if (!response?.contextInvalidated) console.warn('[RMW Kling] Ledger sync failed', response?.error);
+  });
+}
+
+// Kling's own credit balance (Credit Details) -> dashboard "credits left"
+// (backend utils/kling_balance.py), against the account this session was
+// launched with. Re-sent only when it changed or every 10 minutes.
+let lastSentKlingBalance = { key: '', at: 0 };
+function syncKlingBalance(payload = {}) {
+  const data = payload.data;
+  if (!data || data.total == null) return;
+  const key = JSON.stringify([
+    payload.scope,
+    data.total,
+    (data.points || []).map((p) => [p?.orderId, p?.balance]),
+    (data.tickets || []).map((t) => [t?.type, t?.balance]),
+  ]);
+  if (key === lastSentKlingBalance.key && Date.now() - lastSentKlingBalance.at < 10 * 60 * 1000) return;
+  lastSentKlingBalance = { key, at: Date.now() };
+  msg({
+    type: 'TOOL_HUB_SYNC_KLING_BALANCE',
+    toolSlug: TOOL_SLUG,
+    hostname: location.hostname,
+    pageUrl: location.href,
+    credentialId: Number(CTX.credential?.id || 0) || null,
+    usageTicket: loadStoredUsageTicket(),
+    extensionTicket: loadStoredTicket(),
+    scope: payload.scope || 'PERSONAL',
+    data,
+  }).then((response) => {
+    if (response?.ok) {
+      debugUsageTelemetry('kling_balance_synced', { total: response.balance?.total, changed: response.changed });
+      return;
+    }
+    lastSentKlingBalance = { key: '', at: 0 };      // retry on the next load
+    if (!response?.contextInvalidated) console.warn('[RMW Kling] Balance sync failed', response?.error);
+  });
+}
+
 function rememberRecentTradeHistoryRows(rows = [], payload = {}) {
   const capturedAt = Number(payload.capturedAt || Date.now());
   for (const row of rows) {
@@ -3401,6 +3484,26 @@ function reportKlingUsage(snapshot) {
   return queued;
 }
 
+// The generation now exists on the dashboard, so Kling's ledger charge for it
+// can be matched: ask content-kling-network.js to re-read Credit Details
+// (without opening it) a little later, once Kling has booked the charge.
+// That script also refreshes on page load and every 5 minutes, at most once a minute.
+const KLING_LEDGER_REFRESH_DELAY_MS = 20 * 1000;
+let klingLedgerRefreshTimer = null;
+function requestKlingLedgerRefreshSoon(reason) {
+  if (klingLedgerRefreshTimer) return;
+  klingLedgerRefreshTimer = window.setTimeout(() => {
+    klingLedgerRefreshTimer = null;
+    try {
+      window.postMessage({
+        source: 'rmw-kling-content-telemetry',
+        type: 'KLING_REQUEST_TRADE_HISTORY',
+        payload: { reason },
+      }, location.origin);
+    } catch {}
+  }, KLING_LEDGER_REFRESH_DELAY_MS);
+}
+
 async function reportKlingUsageNow(snapshot) {
   const usageTicket = loadStoredUsageTicket();
   const extensionTicket = loadStoredTicket();
@@ -3455,6 +3558,7 @@ async function reportKlingUsageNow(snapshot) {
   const eventId = Number(response?.event?.id || 0);
   if (eventId > 0) {
     snapshot.eventId = eventId;
+    requestKlingLedgerRefreshSoon('usage_reported');
   }
   const dedupeDecision = response?.dedupeDecision;
   if (dedupeDecision && typeof dedupeDecision === 'object') {
@@ -3815,6 +3919,10 @@ function handleKlingNetworkUsageMessage(event) {
     }
     return;
   }
+  if (event?.data?.type === 'KLING_POINT_BALANCE') {
+    syncKlingBalance(event.data.payload || {});
+    return;
+  }
   if (event?.data?.type === 'KLING_TRADE_HISTORY') {
     const payload = event.data.payload || {};
     const rows = Array.isArray(payload.rows) ? payload.rows.slice(0, 80) : [];
@@ -3832,6 +3940,7 @@ function handleKlingNetworkUsageMessage(event) {
       tradeRowsReconciled: 0,
     };
     rememberRecentTradeHistoryRows(rows, payload);
+    syncKlingLedgerRows(rows);
     pruneNetworkEventKeys(now);
     for (const row of rows) {
       const tradeTaskId = normalizeKlingTaskId(row?.taskId);

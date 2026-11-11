@@ -2292,6 +2292,43 @@ function isFlowGenerationArmed() {
   return Boolean(flowActiveGeneration) && Date.now() <= flowActiveGeneration.expiresAt;
 }
 
+// Slow results (2026-11-06): a Flow Agent request, or any video. The quiet
+// timer used to start at arm time, so a result that took over 90s to show
+// up arrived after disarm and was dropped as old gallery content - seen live
+// on an Agent-made video: picker answered, nothing captured. The Agent
+// replies first and only then starts the render, so its first asset can be
+// minutes away. For these, wait up to FLOW_ARM_MAX_DURATION_MS for the FIRST
+// result; the 90s quiet period starts once something actually arrives
+// (scheduleFlowArmQuietReset on every row/asset). Images keep the 90s
+// start: a long open window would also accept old project media that only
+// loads when scrolled into view.
+function isFlowAgentModeOn() {
+  try {
+    return document.querySelector('.agent-mode-chip')?.getAttribute('aria-pressed') === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function isSlowFlowResult(settings) {
+  return isFlowAgentModeOn() || settings?.type === 'video' || Boolean(settings?.durationSeconds);
+}
+
+function flowArmHasResult() {
+  return Boolean(flowActiveGeneration?.capturedCreationIds?.size) || flowPendingSynthMedia.size > 0;
+}
+
+// Arm-time quiet timer: started now for a fast result, held back until the
+// first result for a slow one (the max-duration timer still bounds the wait).
+function scheduleFlowArmQuietResetAtArm() {
+  if (flowActiveGeneration?.slowResult && !flowArmHasResult()) {
+    if (flowArmQuietTimer) window.clearTimeout(flowArmQuietTimer);
+    flowArmQuietTimer = null;
+    return;
+  }
+  scheduleFlowArmQuietReset();
+}
+
 function armFlowGeneration() {
   const now = Date.now();
   // Consumed here (one-shot) regardless of which branch below runs -
@@ -2310,11 +2347,12 @@ function armFlowGeneration() {
       flowActiveGeneration.clientId = pendingSelection.clientId;
       flowActiveGeneration.clientName = pendingSelection.clientName;
     }
-    scheduleFlowArmQuietReset();
     flowPromptAtArm = flowLastPromptText || scanFlowComposerText();
     // Same trade-off as the prompt above: the newest click's settings win
     // for rows of this session not yet reported.
     flowActiveGeneration.settings = takeFlowSettingsForArm();
+    flowActiveGeneration.slowResult = flowActiveGeneration.slowResult || isSlowFlowResult(flowActiveGeneration.settings);
+    scheduleFlowArmQuietResetAtArm();
     setFlowCaptureStatus(`Waiting for generation…${flowGenerationLinkLabel(flowActiveGeneration)}`);
     return;
   }
@@ -2330,14 +2368,16 @@ function armFlowGeneration() {
     clientName: pendingSelection?.clientName ?? null,
     settings: takeFlowSettingsForArm(), // see "Generation settings, for costing"
   };
+  flowActiveGeneration.slowResult = isSlowFlowResult(flowActiveGeneration.settings);
   flowArmMaxTimer = window.setTimeout(disarmFlowGeneration, FLOW_ARM_MAX_DURATION_MS);
-  scheduleFlowArmQuietReset();
+  scheduleFlowArmQuietResetAtArm();
   setFlowCaptureStatus(`Waiting for generation…${flowGenerationLinkLabel(flowActiveGeneration)}`);
   console.debug('[RMW Flow Capture] armed', {
     generateIntentId: flowActiveGeneration.generateIntentId,
     taskId: flowActiveGeneration.taskId,
     clientId: flowActiveGeneration.clientId,
     settings: flowActiveGeneration.settings,
+    slowResult: flowActiveGeneration.slowResult,
   });
   onFlowGenerationArmed();
 }
@@ -2453,6 +2493,16 @@ function evaluateFlowRowForLiveCapture(row, transport) {
   if (rowTimestampMs < flowActiveGeneration.armedAt - FLOW_CLOCK_SKEW_SLACK_MS) {
     return { qualifies: false, reason: 'older_than_click' };
   }
+  // A project's workflow list (positional rows, content-flow-network.js)
+  // carries every item of the project, with real creation times: an older
+  // item Flow merely touched after the click must not pass on its update
+  // time, so these are judged by when they were created.
+  if (row?.metadata?.rmwCaptureSource === 'batchexecute-positional') {
+    const createdMs = Date.parse(row.metadata.createTime || '');
+    if (Number.isNaN(createdMs) || createdMs < flowActiveGeneration.armedAt - FLOW_CLOCK_SKEW_SLACK_MS) {
+      return { qualifies: false, reason: 'created_before_click' };
+    }
+  }
   // Must also be newer than the last thing ever captured live - a
   // monotonicity guard independent of arming.
   if (flowLastLiveCapturedAt && rowTimestampMs <= flowLastLiveCapturedAt - FLOW_CLOCK_SKEW_SLACK_MS) {
@@ -2474,7 +2524,12 @@ async function reportFlowGenerationRow(row, { isReconciliation }) {
   // What the composer showed for this click (model, resolution, duration...)
   // - the backend prices the row from it. Live rows of the armed session only.
   const settings = !isReconciliation && flowActiveGeneration ? flowActiveGeneration.settings : null;
-  const payload = settings && row?.metadata ? { ...row, metadata: { ...row.metadata, rmwSettings: settings } } : row;
+  let payload = settings && row?.metadata ? { ...row, metadata: { ...row.metadata, rmwSettings: settings } } : row;
+  // Positional rows carry no batch id: group them by the click, as asset-built rows are.
+  if (!isReconciliation && flowActiveGeneration && payload?.metadata && !payload.metadata.batchId
+    && payload.metadata.rmwCaptureSource === 'batchexecute-positional') {
+    payload = { ...payload, metadata: { ...payload.metadata, batchId: flowActiveGeneration.generateIntentId } };
+  }
   try {
     const result = await msg({
       type: 'FLOW_CAPTURE_EVENT',
@@ -2482,7 +2537,7 @@ async function reportFlowGenerationRow(row, { isReconciliation }) {
         event_type: 'generation_workflow_row',
         client_event_id: clientEventId,
         creation_id: creationId || null,
-        family_id: row?.metadata?.batchId ? String(row.metadata.batchId) : null,
+        family_id: payload?.metadata?.batchId ? String(payload.metadata.batchId) : null,
         is_reconciliation: Boolean(isReconciliation),
         payload,
         capture_version: 1,
@@ -2494,6 +2549,8 @@ async function reportFlowGenerationRow(row, { isReconciliation }) {
     });
     if (result?.ok) {
       console.debug('[RMW Flow Capture] reported generation row', { creationId, isReconciliation, queued: result.queued });
+      // The row reaches the dashboard with the next queue flush: then its files can go up.
+      scheduleFlowAssetSync(20 * 1000);
       // "Queued", not "Saved" - result.ok only confirms the local background
       // queue accepted it; the actual server upload happens later via the
       // batched flush (best-effort, see background-flow-capture.js).
@@ -2884,10 +2941,91 @@ function onFlowNetworkGenerationMessage(payload) {
   });
 }
 
+// The account's credit balance -> dashboard "credits left" (backend
+// utils/tool_balance.py parse_flow_credits). The backend picks the company
+// Flow account by the signed-in Google login (or the account the extension
+// logged in with, when this page knows it). Re-sent only when it changed or
+// every 10 minutes.
+let lastSentFlowCredits = { key: '', at: 0 };
+function onFlowCreditsMessage(payload) {
+  const credits = Array.isArray(payload?.credits) ? payload.credits : null;
+  if (!credits || typeof credits[0] !== 'number') return;
+  const accountEmail = typeof payload.accountEmail === 'string' ? payload.accountEmail.slice(0, 320) : '';
+  const key = JSON.stringify([accountEmail, credits[0], credits[5]]);
+  if (key === lastSentFlowCredits.key && Date.now() - lastSentFlowCredits.at < 10 * 60 * 1000) return;
+  lastSentFlowCredits = { key, at: Date.now() };
+  msg({
+    type: 'FLOW_SYNC_BALANCE',
+    credentialId: Number(CTX.credential?.id || 0) || null,
+    hostname: location.hostname,
+    pageUrl: location.href,
+    credits,
+    accountEmail: accountEmail || null,
+  }).then((result) => {
+    if (result?.ok) {
+      console.debug('[RMW Flow] credit balance synced', { changed: result.changed, skipped: result.skipped || null });
+      return;
+    }
+    lastSentFlowCredits = { key: '', at: 0 };          // retry on the next load
+    console.warn('[RMW Flow] credit balance sync failed', result?.error);
+  });
+}
+
+// ---- Flow files (video + thumbnail) for captured generations ----
+// content-flow-network.js reports each media item's file token as Flow loads
+// it; the background asks the dashboard which captured generations still lack
+// their files, downloads those in this signed-in browser and uploads them
+// (Flow's file links don't work outside the signed-in browser). Re-checked
+// shortly after a generation is reported (its row exists then) and every few
+// minutes (a video still rendering gets its file once it is ready).
+const flowMediaTokens = new Map();          // mediaId -> /asb/<token>
+const FLOW_ASSET_SYNC_DEBOUNCE_MS = 3000;
+const FLOW_ASSET_SYNC_INTERVAL_MS = 3 * 60 * 1000;
+let flowAssetSyncTimer = null;
+
+function scheduleFlowAssetSync(delayMs = FLOW_ASSET_SYNC_DEBOUNCE_MS) {
+  if (!flowMediaTokens.size) return;
+  if (flowAssetSyncTimer) window.clearTimeout(flowAssetSyncTimer);
+  flowAssetSyncTimer = window.setTimeout(() => {
+    flowAssetSyncTimer = null;
+    const items = [...flowMediaTokens.entries()].slice(-100).map(([mediaId, asbPath]) => ({ mediaId, asbPath }));
+    msg({ type: 'FLOW_SYNC_ASSETS', items }).then((result) => {
+      const done = (result?.results || []).filter((r) => r.ok);
+      const failed = (result?.results || []).filter((r) => !r.ok);
+      if (done.length || failed.length) console.debug('[RMW Flow Capture] files synced', { uploaded: done.length, failed });
+    });
+  }, delayMs);
+}
+
+function onFlowMediaTokens(payload) {
+  const items = Array.isArray(payload?.items) ? payload.items : [];
+  let added = false;
+  for (const item of items) {
+    if (!item?.mediaId || !item?.asbPath) continue;
+    if (flowMediaTokens.get(item.mediaId) !== item.asbPath) added = true;
+    flowMediaTokens.set(`${item.mediaId}`, `${item.asbPath}`);
+  }
+  if (added) scheduleFlowAssetSync();
+}
+
+window.setInterval(() => {
+  if (document.visibilityState !== 'hidden') scheduleFlowAssetSync(0);
+}, FLOW_ASSET_SYNC_INTERVAL_MS);
+
 function onFlowNetworkMessage(event) {
   if (event.source !== window) return;
   const data = event.data;
   if (!data || data.source !== 'rmw-flow-network-telemetry') return;
+
+  if (data.type === 'FLOW_NETWORK_MEDIA_TOKENS') {
+    onFlowMediaTokens(data.payload);
+    return;
+  }
+
+  if (data.type === 'FLOW_NETWORK_CREDITS') {
+    onFlowCreditsMessage(data.payload);
+    return;
+  }
 
   if (data.type === 'FLOW_NETWORK_GENERATION') {
     onFlowNetworkGenerationMessage(data.payload);

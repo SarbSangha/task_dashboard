@@ -41,6 +41,8 @@ export const FEATURE_PERMISSIONS = {
   add_sheets: 'sheets_add',
   // AI Library section: drag-and-drop uploads to the connected Google Drive.
   view_ai_library: 'ai_library',
+  // RMW AI chatbot (the floating assistant): granted per user, admins always.
+  use_rmw_ai: 'rmw_ai',
 };
 
 /**

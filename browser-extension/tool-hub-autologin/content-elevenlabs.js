@@ -1004,3 +1004,36 @@ function start() {
 }
 
 start();
+
+// The account's credit balance -> dashboard "credits left" (backend
+// utils/tool_balance.py), against the account the extension logged in with
+// when known. Re-sent only when it changed or every 10 minutes.
+let lastSentElevenlabsSubscription = { key: '', at: 0 };
+function onElevenlabsSubscriptionMessage(event) {
+  if (event.source !== window) return;
+  const data = event.data;
+  if (!data || data.source !== 'rmw-elevenlabs-network-telemetry' || data.type !== 'ELEVENLABS_SUBSCRIPTION') return;
+  const subscription = data.payload?.subscription;
+  if (!subscription || typeof subscription.character_limit !== 'number') return;
+  const workspaceId = data.payload?.workspaceId || null;
+  const key = JSON.stringify([workspaceId, subscription.tier, subscription.character_count, subscription.character_limit,
+    subscription.next_character_count_reset_unix]);
+  if (key === lastSentElevenlabsSubscription.key && Date.now() - lastSentElevenlabsSubscription.at < 10 * 60 * 1000) return;
+  lastSentElevenlabsSubscription = { key, at: Date.now() };
+  sendRuntimeMessage({
+    type: 'ELEVENLABS_SYNC_BALANCE',
+    credentialId: Number(STATE.credential?.id || 0) || null,
+    hostname: location.hostname,
+    pageUrl: location.href,
+    subscription,
+    workspaceId,
+  }).then((result) => {
+    if (result?.ok) {
+      console.debug('[RMW ElevenLabs] credit balance synced', { changed: result.changed });
+      return;
+    }
+    lastSentElevenlabsSubscription = { key: '', at: 0 };       // retry on the next load
+    console.warn('[RMW ElevenLabs] credit balance sync failed', result?.error);
+  });
+}
+window.addEventListener('message', onElevenlabsSubscriptionMessage);

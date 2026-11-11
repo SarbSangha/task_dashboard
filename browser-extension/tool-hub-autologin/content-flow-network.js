@@ -268,6 +268,48 @@
   // is looked for.
   const DEEP_SCAN_MAX_NODES = 20000;
 
+  // ---- Positional workflow rows (2026-11-06) ----
+  // Confirmed live (project b2ae4546..., rpc Zzl0ze, slot [1]): batchexecute
+  // carries each workflow as a positional array, never as the object above:
+  //   [workflowId, null, null,
+  //    [displayName, [createdSec, nanos], null, null, primaryMediaId, <id>, [updatedSec, nanos]],
+  //    projectId]
+  // A video made from a start frame shows that frame's image as its tile, so
+  // the asset-observation path sees nothing new - this list is the only
+  // place the video appears. Converted to the object shape the rest of the
+  // pipeline already understands; named by primaryMediaId (not workflowId)
+  // so it shares the creation id of an asset-built row for the same output
+  // (content-flow.js names those by media id) and can never be stored twice.
+  function isFlowTimestampPair(value) {
+    return Array.isArray(value) && value.length === 2 && typeof value[0] === 'number'
+      && value[0] > 1500000000 && value[0] < 4000000000 && typeof value[1] === 'number';
+  }
+
+  function isUuidString(value) {
+    return typeof value === 'string' && UUID_RE.test(value);
+  }
+
+  function positionalWorkflowToRow(node) {
+    if (!Array.isArray(node) || node.length < 5 || node.length > 8) return null;
+    const inner = node[3];
+    if (!isUuidString(node[0]) || !isUuidString(node[4]) || !Array.isArray(inner) || inner.length < 7) return null;
+    if (!isFlowTimestampPair(inner[1]) || !isFlowTimestampPair(inner[6]) || !isUuidString(inner[4])) return null;
+    if (inner[0] !== null && typeof inner[0] !== 'string') return null;
+    const toIso = (pair) => new Date(pair[0] * 1000 + Math.floor(pair[1] / 1e6)).toISOString();
+    return {
+      name: inner[4],
+      projectId: node[4],
+      metadata: {
+        displayName: typeof inner[0] === 'string' ? inner[0].trim() || null : null,
+        createTime: toIso(inner[1]),
+        updateTime: toIso(inner[6]),
+        primaryMediaId: inner[4],
+        rmwWorkflowId: node[0],
+        rmwCaptureSource: 'batchexecute-positional',
+      },
+    };
+  }
+
   function deepFindWorkflowObjects(root) {
     const found = [];
     const seen = new Set();
@@ -282,6 +324,11 @@
       if (!Array.isArray(node) && looksLikeFlowWorkflowObject(node)) {
         found.push(node);
         continue; // a row's own children are its metadata, never another row
+      }
+      const positional = Array.isArray(node) ? positionalWorkflowToRow(node) : null;
+      if (positional) {
+        found.push(positional);
+        continue;
       }
       const values = Array.isArray(node) ? node : Object.values(node);
       for (const value of values) {
@@ -411,10 +458,105 @@
     );
   }
 
+  // ---- Credits left (2026-11-06) ----
+  // Flow loads the account's balance on every page load (the "50 AI credits"
+  // of the account menu) as a positional batchexecute payload - confirmed
+  // live, rpc nzlxg: [50,3,4,1,null,50,[1793949954,176640000]]
+  //   [0] credits left, [5] daily allowance, [6] [seconds, nanos].
+  // rpcids rotate per Google build, so the shape alone decides (knownRpc is
+  // sent for diagnostics only). Parsed server-side (utils/tool_balance.py
+  // parse_flow_credits) - this only forwards the array.
+  const FLOW_CREDITS_RPCID = 'nzlxg';
+
+  function isWholeNumber(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && Math.floor(value) === value;
+  }
+
+  function looksLikeFlowCreditBalance(payload) {
+    if (!Array.isArray(payload) || payload.length < 7 || payload.length > 12) return false;
+    if (!isWholeNumber(payload[0]) || !isWholeNumber(payload[5])) return false;
+    const stamp = payload[6];
+    return Array.isArray(stamp) && stamp.length === 2 && isWholeNumber(stamp[0]) && stamp[0] > 1500000000
+      && stamp[0] < 4000000000 && isWholeNumber(stamp[1]);
+  }
+
+  function signedInGoogleLogin() {
+    // WIZ_global_data.oPEP7c is the signed-in account on Google's own apps
+    // (confirmed on flow.google.com). Only used to tell the company's Flow
+    // accounts apart; the backend keeps a hash of it, never the address.
+    try {
+      const value = window.WIZ_global_data?.oPEP7c;
+      return typeof value === 'string' && /^[^@\s]+@[^@\s]+$/.test(value) ? value : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function postCreditBalance(rpcid, payload) {
+    try {
+      window.postMessage({
+        source: SOURCE,
+        type: 'FLOW_NETWORK_CREDITS',
+        payload: {
+          rpcid,
+          knownRpc: rpcid === FLOW_CREDITS_RPCID,
+          credits: payload.slice(0, 12),
+          accountEmail: signedInGoogleLogin(),
+          capturedAt: Date.now(),
+        },
+      }, location.origin);
+    } catch {}
+  }
+
+  // ---- File tokens for media (2026-11-11) ----
+  // Flow's media records (project list, rpc Zzl0ze slot [2]) carry each
+  // item's file as https://lh3.googleusercontent.com/asb/<token>: as-is it is
+  // the thumbnail (512x288 jpeg); <token>=mm,18,15 is the video. Both need
+  // the Google sign-in (a server gets an HTML sign-in page), so
+  // content-flow.js has the extension download them here in the browser and
+  // upload the bytes (backend providers/flow/asset_upload.py). Confirmed
+  // record shape: [mediaId, ..., [ [sec,nanos], title, null, null, null, "<lh3 asb url>", ...], ...].
+  const ASB_URL_RE = /^https:\/\/(?:lh3\.googleusercontent\.com|flow\.google\.com)(\/asb\/[A-Za-z0-9_-]{20,})$/;
+
+  function extractMediaFileTokens(root) {
+    const found = new Map();
+    const stack = [root];
+    let visited = 0;
+    while (stack.length && visited < DEEP_SCAN_MAX_NODES) {
+      const node = stack.pop();
+      visited += 1;
+      if (!Array.isArray(node)) continue;
+      if (node.length >= 6 && node.length <= 12 && isUuidString(node[0]) && Array.isArray(node[5])) {
+        for (const value of node[5]) {
+          const match = typeof value === 'string' ? ASB_URL_RE.exec(value) : null;
+          if (match) { found.set(node[0], match[1]); break; }
+        }
+      }
+      for (const value of node) if (Array.isArray(value)) stack.push(value);
+    }
+    return [...found.entries()].map(([mediaId, asbPath]) => ({ mediaId, asbPath }));
+  }
+
+  function postMediaFileTokens(items) {
+    if (!items.length) return;
+    try {
+      window.postMessage({
+        source: SOURCE,
+        type: 'FLOW_NETWORK_MEDIA_TOKENS',
+        payload: { items: items.slice(0, 200), capturedAt: Date.now() },
+      }, location.origin);
+    } catch {}
+  }
+
   function inspectBatchExecuteResponse(url, text, transport) {
     const frames = decodeBatchExecuteFrames(text);
     if (!frames.length) return;
     for (const frame of frames) {
+      postMediaFileTokens(extractMediaFileTokens(frame.payload));
+      if (looksLikeFlowCreditBalance(frame.payload)) {
+        postCreditBalance(frame.rpcid, frame.payload);
+        continue;
+      }
       const rows = deepFindWorkflowObjects(frame.payload);
       if (rows.length) {
         console.debug('[RMW Flow Network] found workflow row(s) in batchexecute frame', {
@@ -474,8 +616,25 @@
   // final resolved URL matters, read via the standard Response.url /
   // XHR.responseURL property, which reflects where the browser ended up
   // after automatically following the 307, not the originally requested URL.
+  // Only a real media file counts. 2026-11-06: on flow.google.com the old
+  // /fx/api/trpc/media.getMediaUrlRedirect path no longer redirects - it
+  // answers 200 with the Flow app page - and that page's own URL was sent as
+  // the video's "resolved" file; the backend then mirrored an HTML page.
+  // So: never the redirect URL itself, and only Flow's media CDN.
+  const FLOW_MEDIA_HOST_RE = /(^|\.)flow-content\.google$/i;
+
+  function isResolvedFlowMediaUrl(resolvedUrl) {
+    if (!resolvedUrl || isMediaRedirectUrl(resolvedUrl)) return false;
+    try {
+      const parsed = new URL(resolvedUrl);
+      return parsed.protocol === 'https:' && FLOW_MEDIA_HOST_RE.test(parsed.hostname);
+    } catch {
+      return false;
+    }
+  }
+
   function postMediaUrl(mediaId, resolvedUrl) {
-    if (!mediaId || !resolvedUrl) return;
+    if (!mediaId || !isResolvedFlowMediaUrl(resolvedUrl)) return;
     try {
       window.postMessage({
         source: SOURCE,

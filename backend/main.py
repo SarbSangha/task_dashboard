@@ -78,6 +78,7 @@ from routers import credit_rates_router
 from routers import report_distribution_router
 from routers import usage_intelligence_router
 from routers import credit_report_router
+from routers import assistant_router
 from routers import sheet_activity_router
 from routers import sheets_router
 from routers import ai_library_router
@@ -914,6 +915,7 @@ app.include_router(credit_rates_router.router)
 app.include_router(report_distribution_router.router)
 app.include_router(usage_intelligence_router.router)
 app.include_router(credit_report_router.router)
+app.include_router(assistant_router.router)
 app.include_router(sheet_activity_router.router)
 app.include_router(sheets_router.router)
 

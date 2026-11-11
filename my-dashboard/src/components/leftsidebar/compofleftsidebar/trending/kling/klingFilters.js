@@ -190,6 +190,29 @@ export function describeKlingFilters(filters, options = {}) {
 export const countAdvancedActive = (filters) =>
   ADVANCED_KEYS.filter((key) => Boolean(filters[key])).length;
 
+// The last options this tab received, kept across reloads (sessionStorage,
+// so it is dropped when the tab closes) so the filter dropdowns can show them
+// at once while a fresh copy loads.
+const OPTIONS_STORAGE_KEY = 'rmw_kling_filter_options_v1';
+
+export function readSavedKlingFilterOptions() {
+  try {
+    const raw = window.sessionStorage.getItem(OPTIONS_STORAGE_KEY);
+    const saved = raw ? JSON.parse(raw) : null;
+    return saved && typeof saved === 'object' ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveKlingFilterOptions(options) {
+  try {
+    window.sessionStorage.setItem(OPTIONS_STORAGE_KEY, JSON.stringify(options));
+  } catch {
+    // Storage full or blocked: the options just won't be there next reload.
+  }
+}
+
 // Filter options (with counts) change slowly; share one fetch between the
 // tab and the export popover for a minute.
 let optionsCache = { at: 0, promise: null };
@@ -198,10 +221,15 @@ export function loadKlingFilterOptions({ force = false } = {}) {
   if (!force && optionsCache.promise && fresh) return optionsCache.promise;
   optionsCache = {
     at: Date.now(),
-    promise: generationRecordsAPI.getFilters().catch((error) => {
-      optionsCache = { at: 0, promise: null };
-      throw error;
-    }),
+    promise: generationRecordsAPI.getFilters()
+      .then((options) => {
+        if (options) saveKlingFilterOptions(options);
+        return options;
+      })
+      .catch((error) => {
+        optionsCache = { at: 0, promise: null };
+        throw error;
+      }),
   };
   return optionsCache.promise;
 }

@@ -6,6 +6,7 @@ import {
   describeKlingFilters,
   isFilterInvalid,
   loadKlingFilterOptions,
+  readSavedKlingFilterOptions,
   toKlingQueryParams,
 } from './klingFilters';
 
@@ -21,7 +22,7 @@ export default function KlingExportOptions({ initial, onParamsChange }) {
   const [useSearch, setUseSearch] = useState(Boolean(initial?.q));
   const [useCollection, setUseCollection] = useState(Boolean(initial?.collectionId));
   const [showMore, setShowMore] = useState(countAdvancedActive(tabFilters) > 0);
-  const [options, setOptions] = useState({});
+  const [options, setOptions] = useState(() => readSavedKlingFilterOptions() || {});
 
   useEffect(() => {
     let cancelled = false;

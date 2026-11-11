@@ -2730,6 +2730,36 @@ function evaluateFreepikRowForLiveCapture(row, transport) {
   return { qualifies: true, creationId, rowTimestampMs };
 }
 
+// The account's credit wallet -> dashboard "credits left" (backend
+// utils/tool_balance.py), against the account the extension logged in with
+// when known. Re-sent only when it changed or every 10 minutes.
+let lastSentFreepikWallet = { key: '', at: 0 };
+function onFreepikWalletMessage(event) {
+  if (event.source !== window) return;
+  const data = event.data;
+  if (!data || data.source !== 'rmw-freepik-network-telemetry' || data.type !== 'FREEPIK_WALLET') return;
+  const wallet = data.payload?.wallet;
+  if (!wallet || typeof wallet.credits !== 'number') return;
+  const key = JSON.stringify([wallet.walletId, wallet.credits, wallet.totalCredits, wallet.availablePoolCredits, wallet.nextBillingDate]);
+  if (key === lastSentFreepikWallet.key && Date.now() - lastSentFreepikWallet.at < 10 * 60 * 1000) return;
+  lastSentFreepikWallet = { key, at: Date.now() };
+  sendRuntimeMessage({
+    type: 'FREEPIK_SYNC_BALANCE',
+    credentialId: Number(STATE.credential?.id || 0) || null,
+    hostname: location.hostname,
+    pageUrl: location.href,
+    wallet,
+  }).then((result) => {
+    if (result?.ok) {
+      console.debug('[RMW Freepik Capture] credit balance synced', { credits: wallet.credits, changed: result.changed });
+      return;
+    }
+    lastSentFreepikWallet = { key: '', at: 0 };       // retry on the next load
+    console.warn('[RMW Freepik Capture] credit balance sync failed', result?.error);
+  });
+}
+window.addEventListener('message', onFreepikWalletMessage);
+
 function onFreepikNetworkMessage(event) {
   if (event.source !== window) return;
   const data = event.data;

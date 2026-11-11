@@ -306,9 +306,38 @@
     } catch {}
   }
 
+  // The account's credit balance, from the signed-in user object
+  // (fnf-api-gw /fnf/user: subscription_credits = monthly credits left of
+  // total_plan_credits, plus package / bonus / daily credits, the next credit
+  // allocation and the workspace id). Forwarded for the dashboard's "credits
+  // left" (backend utils/tool_balance.py). Only these fields leave the page -
+  // never the name or email.
+  const USER_URL_RE = /\/fnf\/user(?:[?#]|$)/i;
+  const USER_CREDIT_FIELDS = [
+    'plan_type', 'billing_period', 'subscription_credits', 'total_plan_credits', 'package_credits',
+    'bonus_credits', 'bonus_credits_expire_at', 'daily_credits', 'next_credit_allocation_at', 'plan_ends_at',
+    'workspace_id', 'workspace_type',
+  ];
+  function postUserCredits(url, json) {
+    try {
+      const credits = {};
+      for (const key of USER_CREDIT_FIELDS) if (json[key] !== undefined) credits[key] = json[key];
+      window.postMessage({
+        source: SOURCE,
+        type: 'HIGGSFIELD_USER_CREDITS',
+        payload: { credits, sourceUrl: `${url}`.split('?')[0], capturedAt: Date.now() },
+      }, location.origin);
+    } catch {}
+  }
+
   function inspectResponseText(url, text, transport) {
     if (!text || text.length > MAX_TEXT_LENGTH) return;
     const json = parseJson(text);
+
+    if (USER_URL_RE.test(url) && json && typeof json === 'object' && typeof json.subscription_credits === 'number') {
+      postUserCredits(url, json);
+      return;
+    }
 
     const listingRows = extractListingRows(json);
     if (listingRows.length) {

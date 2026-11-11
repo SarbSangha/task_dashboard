@@ -2197,3 +2197,34 @@ function startHiggsfieldAssetDetection() {
     });
   }, HIGGSFIELD_ASSET_SCAN_MS);
 }
+
+// The account's credit balance -> dashboard "credits left" (backend
+// utils/tool_balance.py), against the account the extension logged in with
+// when known. Re-sent only when it changed or every 10 minutes.
+let lastSentHiggsfieldCredits = { key: '', at: 0 };
+function onHiggsfieldUserCreditsMessage(event) {
+  if (event.source !== window) return;
+  const data = event.data;
+  if (!data || data.source !== 'rmw-higgsfield-network-telemetry' || data.type !== 'HIGGSFIELD_USER_CREDITS') return;
+  const credits = data.payload?.credits;
+  if (!credits || typeof credits.subscription_credits !== 'number') return;
+  const key = JSON.stringify([credits.workspace_id, credits.plan_type, credits.subscription_credits, credits.total_plan_credits,
+    credits.package_credits, credits.bonus_credits, credits.daily_credits, credits.next_credit_allocation_at]);
+  if (key === lastSentHiggsfieldCredits.key && Date.now() - lastSentHiggsfieldCredits.at < 10 * 60 * 1000) return;
+  lastSentHiggsfieldCredits = { key, at: Date.now() };
+  sendRuntimeMessage({
+    type: 'HIGGSFIELD_SYNC_BALANCE',
+    credentialId: Number(STATE.credential?.id || 0) || null,
+    hostname: location.hostname,
+    pageUrl: location.href,
+    credits,
+  }).then((result) => {
+    if (result?.ok) {
+      console.debug('[RMW Higgsfield] credit balance synced', { changed: result.changed });
+      return;
+    }
+    lastSentHiggsfieldCredits = { key: '', at: 0 };       // retry on the next load
+    console.warn('[RMW Higgsfield] credit balance sync failed', result?.error);
+  });
+}
+window.addEventListener('message', onHiggsfieldUserCreditsMessage);

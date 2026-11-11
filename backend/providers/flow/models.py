@@ -35,7 +35,7 @@ from sqlalchemy import (
 )
 
 from database_config import Base
-from providers.flow.constants import flow_media_kind
+from providers.flow.constants import MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO, flow_media_kind
 from utils.admin_card_credits import admin_credits_entry, admin_credits_payload
 from utils.admin_card_media import admin_media_payload
 from utils.datetime_utils import serialize_utc_datetime
@@ -280,6 +280,19 @@ class FlowGeneration(Base):
     admin_edit_json = Column(JSON)
     archived_at = Column(DateTime, index=True)
 
+    def media_kind(self) -> str:
+        """video | image for the dashboard card. From Flow's own file link when
+        there is one; a file the extension uploaded has no such link (Flow's
+        links need a Google sign-in, providers/flow/asset_upload.py), so then
+        the stored file and the captured settings decide. Without this an
+        uploaded video was treated as an image and its card showed "No preview"."""
+        stored = (self.mirrored_asset_key or "").lower()
+        if stored.endswith((".mp4", ".webm", ".mov")):
+            return MEDIA_KIND_VIDEO
+        if self.media_url:
+            return flow_media_kind(self.media_url)
+        return MEDIA_KIND_VIDEO if (self.media_type or "").lower() == MEDIA_KIND_VIDEO else MEDIA_KIND_IMAGE
+
     def to_dict(self):
         r2_client = (
             r2_storage.build_client()
@@ -316,7 +329,7 @@ class FlowGeneration(Base):
             "status": self.status,
             "providerCreatedAt": serialize_utc_datetime(self.provider_created_at),
             "providerUpdatedAt": serialize_utc_datetime(self.provider_updated_at),
-            "mediaKind": flow_media_kind(self.media_url),
+            "mediaKind": self.media_kind(),
             "mediaUrl": self.media_url,
             "thumbnailUrl": self.thumbnail_url,
             "mirroredAssetUrl": _presigned_mirror_url(self.mirrored_asset_key, client=r2_client),

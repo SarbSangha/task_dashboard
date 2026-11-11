@@ -2349,6 +2349,36 @@ function onHeygenNetworkMessage(event) {
 
 window.addEventListener('message', onHeygenNetworkMessage);
 
+// The workspace's credit balance -> dashboard "credits left" (backend
+// utils/tool_balance.py), against the account the extension logged in with
+// when known. Re-sent only when it changed or every 10 minutes.
+let lastSentHeygenUsage = { key: '', at: 0 };
+function onHeygenWorkspaceUsageMessage(event) {
+  if (event.source !== window) return;
+  const data = event.data;
+  if (!data || data.source !== 'rmw-heygen-network-telemetry' || data.type !== 'HEYGEN_WORKSPACE_USAGE') return;
+  const usage = data.payload?.usage;
+  if (!usage || !usage.quotas || typeof usage.quotas !== 'object') return;
+  const key = JSON.stringify([usage.workspaceId, usage.tierId, usage.expiredTs, usage.quotas]);
+  if (key === lastSentHeygenUsage.key && Date.now() - lastSentHeygenUsage.at < 10 * 60 * 1000) return;
+  lastSentHeygenUsage = { key, at: Date.now() };
+  sendRuntimeMessage({
+    type: 'HEYGEN_SYNC_BALANCE',
+    credentialId: Number(STATE.credential?.id || 0) || null,
+    hostname: location.hostname,
+    pageUrl: location.href,
+    usage,
+  }).then((result) => {
+    if (result?.ok) {
+      console.debug('[RMW HeyGen Capture] credit balance synced', { credits: usage.quotas?.plan_credit?.amount, changed: result.changed });
+      return;
+    }
+    lastSentHeygenUsage = { key: '', at: 0 };       // retry on the next load
+    console.warn('[RMW HeyGen Capture] credit balance sync failed', result?.error);
+  });
+}
+window.addEventListener('message', onHeygenWorkspaceUsageMessage);
+
 // ---- Reconciliation: content-heygen-network.js's passively-observed
 // listing rows (api2.heygen.com/v1/project/items) ----
 //
@@ -2535,6 +2565,13 @@ function flushHeygenCreditLedgerQueue() {
       source: 'rmw-heygen-network-telemetry',
       type: 'HEYGEN_REQUEST_CREDIT_LEDGER',
       payload: { actionIds },
+    }, location.origin);
+    // A render just finished, so credits changed: refresh "credits left" too
+    // (content-heygen-network.js; at most once a minute).
+    window.postMessage({
+      source: 'rmw-heygen-network-telemetry',
+      type: 'HEYGEN_REQUEST_WORKSPACE_USAGE',
+      payload: { reason: 'render_finished' },
     }, location.origin);
   } catch {}
   scheduleHeygenCreditLedgerRetries(actionIds);

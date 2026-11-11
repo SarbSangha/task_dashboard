@@ -71,7 +71,7 @@ const getTargetMetaLabel = (target) => (
   ].filter(Boolean).join(' | ') || 'User'
 );
 
-const InboxPanel = ({ isOpen, onClose, onStartTaskToWorkspace, onMinimizedChange, onActivate }) => {
+const InboxPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
   const { showAlert, showPrompt } = useCustomDialogs();
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -871,10 +871,6 @@ const InboxPanel = ({ isOpen, onClose, onStartTaskToWorkspace, onMinimizedChange
         }
 
         await refreshTaskQueries();
-        if (typeof onStartTaskToWorkspace === 'function') {
-          onStartTaskToWorkspace({ ...task, status: 'in_progress' });
-        }
-        // Move to Tools only after the backend accepts the start transition.
         return;
       } else if (action === 'need_improvement') {
         const stageLabel = getActiveStageLabel(task);

@@ -292,3 +292,10 @@ def get_event(
         raise HTTPException(status_code=404, detail="Flow capture event not found")
     data = _attach_event_user_names(db, [event.to_dict()])[0]
     return EventDetailOut(data=data)
+
+
+# Files uploaded by the extension (Flow's file links need a Google sign-in,
+# so the server can't copy them itself) - see providers/flow/asset_upload.py.
+from providers.flow.asset_upload import router as _asset_upload_router  # noqa: E402
+
+router.include_router(_asset_upload_router)

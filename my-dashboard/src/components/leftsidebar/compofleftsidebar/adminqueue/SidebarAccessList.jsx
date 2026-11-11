@@ -65,6 +65,10 @@ const SIDEBAR_GROUPS = [
     label: 'AI Library',
     items: [{ kind: 'feature', key: 'ai_library', label: 'AI Library', icon: 'library' }],
   },
+  {
+    label: 'RMW AI',
+    items: [{ kind: 'feature', key: 'rmw_ai', label: 'RMW AI', icon: 'chat', hint: 'The chatbot button at the bottom of the screen' }],
+  },
 ];
 
 const KNOWN_FEATURES = new Set(

@@ -631,12 +631,30 @@
     }) || '';
   }
 
+  // Every object in the response, including the ones that ARE list items.
+  // walkAll() only hands its visitor values found under a key, so a ledger
+  // row sitting directly in a list ({data: {list: [{taskId, amount}]}}) was
+  // never looked at - no Kling ledger row had ever reached the dashboard
+  // (0 corrected usage events, checked 2026-11-11).
+  function visitEveryObject(value, visitor, depth = 0, seen = new Set()) {
+    if (depth > 8 || value == null || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value.slice(0, 200)) visitEveryObject(item, visitor, depth + 1, seen);
+      return;
+    }
+    visitor(null, value);
+    for (const item of Object.values(value)) {
+      if (item && typeof item === 'object') visitEveryObject(item, visitor, depth + 1, seen);
+    }
+  }
+
   function collectTradeHistoryRows(value) {
     const rows = [];
     const seen = new Set();
     let candidateObjects = 0;
     const sampleKeys = [];
-    walkAll(value, (_key, item) => {
+    visitEveryObject(value, (_key, item) => {
       if (rows.length >= 80 || !isObject(item)) return;
       candidateObjects += 1;
       if (sampleKeys.length < 5) {
@@ -657,6 +675,8 @@
         creditsBurned,
         createTime: Number(createTimeText || 0) || null,
         taskType: pickOwnText(item, ['taskType', 'task_type', 'type']),
+        // Ledger entry kind ("consume", "refund", ...): the dashboard counts only charges.
+        kind: pickOwnText(item, ['type']),
         raw: {
           taskId,
           amount: Number(amountText),
@@ -1185,6 +1205,212 @@
     } catch {}
   }
 
+  // Kling's credit balance (Credit Details: remaining = membership + top-up +
+  // bonus) from /api/account/pointAndTicket. Forwarded as-is; the dashboard
+  // parses it (backend utils/kling_balance.py) and shows it as credits left.
+  const POINT_BALANCE_URL_RE = /\/api\/account\/pointAndTicket(?:[/?#]|$)/i;
+
+  // ---- Credit Details ledger, fetched proactively (2026-11-11) ----
+  //
+  // What each generation really cost comes from Kling's Credit Details ledger
+  // (/api/account/trade; backend utils/kling_trade_credits.py), and Kling's
+  // page only loads it when someone opens Credit Details - so without that,
+  // a wrong click-time estimate (1-5 recorded for a 25-50 credit video)
+  // stayed wrong. Requested by Sarbjeet: "only the tool has to be open".
+  //
+  // The request is never guessed blind:
+  // - the API host and the session's own query params come from the page's
+  //   pointAndTicket call (made on every Kling page; same /api/account/ API);
+  // - once anyone opens Credit Details in this browser, that exact request
+  //   (path + params) is remembered in this origin's localStorage and replayed
+  //   from then on (page reset to 1).
+  // The response goes through the same postTradeHistoryTelemetry pipeline as
+  // a passively seen ledger; content-kling.js sends only rows it hasn't sent.
+  const TRADE_TEMPLATE_KEY = 'rmw_kling_trade_request_v1';
+  const TRADE_REFRESH_MIN_GAP_MS = 60 * 1000;
+  const TRADE_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+  const TRADE_FIRST_REFRESH_DELAY_MS = 3000;
+  const TRADE_PAGE_SIZE = 50;
+  const TRADE_PAGE_PARAM_RE = /^(page|pageNum|pageNo|current|curPage)$/i;
+  const TRADE_SIZE_PARAM_RE = /^(pageSize|size|limit|perPage)$/i;
+  let klingAccountApi = null;           // { origin, params: [[k, v]] } from pointAndTicket
+  let lastTradeRefreshAt = 0;
+  let tradeRefreshTimersStarted = false;
+
+  function readTradeTemplate() {
+    try {
+      const stored = JSON.parse(localStorage.getItem(TRADE_TEMPLATE_KEY) || 'null');
+      return stored && typeof stored.origin === 'string' && typeof stored.path === 'string' ? stored : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // Called for a ledger response the PAGE itself made (Credit Details open).
+  function rememberTradeTemplate(url, method) {
+    if (`${method || 'GET'}`.toUpperCase() !== 'GET') return;
+    try {
+      const parsed = new URL(url, location.href);
+      if (!URL_RE.test(parsed.hostname) || !TRADE_HISTORY_URL_RE.test(parsed.pathname)) return;
+      localStorage.setItem(TRADE_TEMPLATE_KEY, JSON.stringify({
+        origin: parsed.origin,
+        path: parsed.pathname,
+        params: [...parsed.searchParams.entries()].slice(0, 20),
+        savedAt: Date.now(),
+      }));
+    } catch {}
+  }
+
+  function noteKlingAccountApi(url) {
+    try {
+      const parsed = new URL(url, location.href);
+      const params = [...parsed.searchParams.entries()].filter(([key]) => key.toLowerCase() !== 'scope').slice(0, 20);
+      // The balance refresh reads the same workspace (PERSONAL / TEAM) the page
+      // last read, or the stored balance would flip between the two.
+      const scope = parsed.searchParams.get('scope');
+      klingAccountApi = { origin: parsed.origin, params, scope: scope || (klingAccountApi && klingAccountApi.scope) || null };
+    } catch {}
+  }
+
+  function buildTradeRefreshUrl() {
+    const template = readTradeTemplate();
+    let url;
+    if (template) {
+      url = new URL(template.path, template.origin);
+      for (const [key, value] of template.params || []) url.searchParams.set(key, value);
+    } else if (klingAccountApi) {
+      url = new URL('/api/account/trade', klingAccountApi.origin);
+      for (const [key, value] of klingAccountApi.params) url.searchParams.set(key, value);
+    } else {
+      return null;
+    }
+    let hasPage = false;
+    let hasSize = false;
+    for (const key of [...url.searchParams.keys()]) {
+      if (TRADE_PAGE_PARAM_RE.test(key)) { url.searchParams.set(key, '1'); hasPage = true; }
+      if (TRADE_SIZE_PARAM_RE.test(key)) { url.searchParams.set(key, `${TRADE_PAGE_SIZE}`); hasSize = true; }
+    }
+    if (!hasPage) url.searchParams.set('page', '1');
+    if (!hasSize) url.searchParams.set('pageSize', `${TRADE_PAGE_SIZE}`);
+    return { url: url.href, fromTemplate: Boolean(template) };
+  }
+
+  function refreshKlingTradeHistory(reason) {
+    const now = Date.now();
+    if (now - lastTradeRefreshAt < TRADE_REFRESH_MIN_GAP_MS) return;
+    const target = buildTradeRefreshUrl();
+    if (!target || typeof rawFetch !== 'function') return;
+    lastTradeRefreshAt = now;
+    rawFetch.call(window, target.url, { method: 'GET', credentials: 'include', cache: 'no-store' })
+      .then((response) => response.text().then((text) => ({ response, text })))
+      .then(({ response, text }) => {
+        const responseJson = parseJson(limitText(text));
+        const rows = collectTradeHistoryRows(responseJson);
+        console.debug('[RMW Kling Network] credit ledger refreshed', {
+          reason, status: response.status, rows: rows.length, fromTemplate: target.fromTemplate,
+        });
+        if (!response.ok || !responseJson) return;
+        postTradeHistoryTelemetry({
+          source: 'trade_history_refresh',
+          method: 'GET',
+          url: target.url,
+          responseJson,
+          responseTextLength: text.length,
+          ok: response.ok,
+          httpStatus: response.status,
+        });
+      })
+      .catch(() => {});
+  }
+
+  // The balance itself (credits left) is also only loaded by Credit Details,
+  // so it is fetched the same way: same API host, /api/account/pointAndTicket.
+  // Any successful /api/ call the page makes (it makes several on every
+  // page) is enough to learn the host; the balance call, once seen, adds its
+  // own params.
+  const POINT_BALANCE_PATH = '/api/account/pointAndTicket';
+  let lastBalanceSeenAt = 0;
+
+  function noteKlingApiResponse(url, ok) {
+    if (!ok) return;
+    try {
+      const parsed = new URL(url, location.href);
+      if (!URL_RE.test(parsed.hostname) || !/^\/api\//i.test(parsed.pathname)) return;
+      if (!klingAccountApi) klingAccountApi = { origin: parsed.origin, params: [] };
+      startTradeRefreshTimers();
+    } catch {}
+  }
+
+  function refreshKlingBalance(reason) {
+    if (!klingAccountApi || typeof rawFetch !== 'function') return Promise.resolve();
+    if (Date.now() - lastBalanceSeenAt < TRADE_REFRESH_MIN_GAP_MS) return Promise.resolve();
+    const url = new URL(POINT_BALANCE_PATH, klingAccountApi.origin);
+    for (const [key, value] of klingAccountApi.params) url.searchParams.set(key, value);
+    if (klingAccountApi.scope) url.searchParams.set('scope', klingAccountApi.scope);
+    return rawFetch.call(window, url.href, { method: 'GET', credentials: 'include', cache: 'no-store' })
+      .then((response) => response.text().then((text) => ({ response, text })))
+      .then(({ response, text }) => {
+        const responseJson = parseJson(limitText(text));
+        console.debug('[RMW Kling Network] credit balance refreshed', { reason, status: response.status });
+        if (response.ok && responseJson) postPointBalanceTelemetry({ url: url.href, responseJson });
+      })
+      .catch(() => {});
+  }
+
+  function refreshKlingAccount(reason) {
+    refreshKlingBalance(reason).then(() => refreshKlingTradeHistory(reason));
+  }
+
+  function startTradeRefreshTimers() {
+    if (tradeRefreshTimersStarted) return;
+    tradeRefreshTimersStarted = true;
+    setTimeout(() => refreshKlingAccount('page_load'), TRADE_FIRST_REFRESH_DELAY_MS);
+    setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      refreshKlingAccount('interval');
+    }, TRADE_REFRESH_INTERVAL_MS);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshKlingAccount('tab_visible');
+    });
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || data.source !== 'rmw-kling-content-telemetry' || data.type !== 'KLING_REQUEST_TRADE_HISTORY') return;
+    refreshKlingAccount(`${data.payload?.reason || 'requested'}`.slice(0, 40));
+  });
+
+  function postPointBalanceTelemetry(payload) {
+    try {
+      if (!URL_RE.test(payload.url) || !POINT_BALANCE_URL_RE.test(payload.url)) return;
+      const data = payload.responseJson?.data;
+      if (!isObject(data) || data.total == null) return;
+      // A signed-in Kling page: learn the account API host and params, start the refresh.
+      noteKlingAccountApi(payload.url);
+      lastBalanceSeenAt = Date.now();
+      startTradeRefreshTimers();
+      let scope = 'PERSONAL';
+      try {
+        scope = (new URL(payload.url, location.href).searchParams.get('scope') || 'PERSONAL').toUpperCase();
+      } catch {}
+      window.postMessage({
+        source: SOURCE,
+        type: 'KLING_POINT_BALANCE',
+        payload: {
+          scope,
+          data: {
+            total: data.total,
+            points: Array.isArray(data.points) ? data.points.slice(0, 50) : [],
+            tickets: Array.isArray(data.tickets) ? data.tickets.slice(0, 50) : [],
+            nextApplyTime: data.nextApplyTime ?? null,
+          },
+          capturedAt: Date.now(),
+        },
+      }, location.origin);
+    } catch {}
+  }
+
   function postWalletTelemetry(payload) {
     try {
       if (!URL_RE.test(payload.url) || !WALLET_URL_RE.test(payload.url)) return;
@@ -1213,6 +1439,10 @@
     try {
       if (!URL_RE.test(payload.url) || !TRADE_HISTORY_URL_RE.test(payload.url)) return;
       const rows = collectTradeHistoryRows(payload.responseJson);
+      // The page's own Credit Details request: remember it for the proactive refresh.
+      if (payload.source !== 'trade_history_refresh' && rows.length && payload.ok !== false) {
+        rememberTradeTemplate(payload.url, payload.method);
+      }
       const parserDiagnostics = rows.parserDiagnostics || {};
       window.postMessage({
         source: SOURCE,
@@ -1389,6 +1619,8 @@
             ok: response.ok,
             httpStatus: response.status,
           });
+          noteKlingApiResponse(url, response.ok);
+          postPointBalanceTelemetry({ url: url, responseJson });
           postWalletTelemetry({
             source: 'wallet_fetch_response',
             method,
@@ -1469,6 +1701,8 @@
             ok: this.status >= 200 && this.status < 400,
             httpStatus: this.status,
           });
+          noteKlingApiResponse(this.__rmwKlingUrl || '', this.status >= 200 && this.status < 400);
+          postPointBalanceTelemetry({ url: this.__rmwKlingUrl || '', responseJson });
           postWalletTelemetry({
             source: 'wallet_xhr_response',
             method: this.__rmwKlingMethod || 'GET',

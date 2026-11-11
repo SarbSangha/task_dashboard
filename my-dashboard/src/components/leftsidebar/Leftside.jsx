@@ -213,7 +213,6 @@ const FunctionalMenu = ({ isMobileOpen = false, onMobileClose }) => {
   };
   const closeWorkSpace = () => closePanel('workspace');
 
-  const handleStartTaskFromInbox = () => navigate('/dashboard/workspace?tab=Tools');
 
   const openTrackingPanel = () => goTo('tracking');
   const closeTrackingPanel = () => closePanel('tracking');
@@ -518,7 +517,6 @@ const FunctionalMenu = ({ isMobileOpen = false, onMobileClose }) => {
       <InboxPanel
         isOpen={isPanelVisible('inbox')}
         onClose={closeInboxPanel}
-        onStartTaskToWorkspace={handleStartTaskFromInbox}
         onMinimizedChange={(isMinimized) => setPanelMinimized('inbox', isMinimized)}
         onActivate={() => activatePanel('inbox')}
       />

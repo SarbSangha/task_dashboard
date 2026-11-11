@@ -33,6 +33,7 @@ const FALLBACK_FEATURES = [
   { key: 'sheet_activity', label: 'Sheets' },
   { key: 'sheets_add', label: 'Add Sheets' },
   { key: 'ai_library', label: 'AI Library' },
+  { key: 'rmw_ai', label: 'RMW AI' },
 ];
 
 let _toastId = 0;

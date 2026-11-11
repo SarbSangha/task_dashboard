@@ -13,7 +13,7 @@ import re
 import time
 import zipfile
 from datetime import datetime, date, timezone, timedelta
-from typing import Optional
+from typing import List, Optional
 from urllib.parse import urlparse
 from xml.sax.saxutils import escape as xml_escape
 
@@ -54,6 +54,7 @@ from services.workplace_access_service import (
 from utils.client_gate import validate_client_for_generation
 from utils.credential_crypto import decrypt_secret, encrypt_secret
 from utils.generation_backfill import sync_generation_record_from_usage_event
+from utils.kling_trade_credits import is_ledger_confirmed
 from utils.permissions import get_current_user, has_any_role
 from utils.task_gate import validate_task_for_generation
 
@@ -97,6 +98,12 @@ SINGLE_SEAT_PRESENCE_RECEIVE_TIMEOUT_SEC = 45
 WEBSOCKET_CLOSE_SERVICE_RESTART = 1012
 MAX_REASONABLE_KLING_CREDIT_BURN = 3000
 MAX_EXPECTED_LOCK_AUTO_BURN = 300
+# Sources that carry what Kling itself billed for a generation, matched by task
+# id: its credit ledger and the price it lists on the generation. They replace
+# click-time estimates in _choose_usage_credits_burned. (The timing-matched
+# ledger fallback is left out: its task match is a guess.)
+KLING_BILLED_CREDIT_SOURCES = {"trade_history_reconciled", "asset_show_price_reconciled"}
+KLING_BILLED_METADATA_KEY = "klingBilledCreditSource"   # on the usage event: its credits came from one of those
 HOSTNAME_EQUIVALENT_GROUPS = (
     {"canva.com", "www.canva.com"},
     {"behance.net", "www.behance.net", "auth.services.adobe.com", "adobeid-na1.services.adobe.com", "ims-na1.adobelogin.com"},
@@ -632,10 +639,17 @@ def _build_admin_credential_summaries_by_tool(
     serialized_by_tool_and_credential_id: dict[tuple[int, int], dict] = {}
     company_credential_ids_by_tool_id: dict[int, set[int]] = {}
 
+    # Kling's own reported balance per account, in one query (utils/kling_balance.py).
+    from utils.tool_balance import safe_latest_balances, serialize_snapshot
+    live_balance_by_credential_id = safe_latest_balances(
+        db, [c.id for c in credentials if c.scope == "company"]
+    )
+
     for credential in credentials:
         serialized = _serialize_credential_summary(credential)
         if credential.scope == "company":
             _attach_tool_renew_fields(db, credential, serialized, rate=rate_by_credential_id.get(credential.id))
+            serialized["liveCredits"] = serialize_snapshot(live_balance_by_credential_id.get(credential.id))
         tool_key = f"{credential.tool_id}"
         summaries_by_tool_id.setdefault(tool_key, []).append(serialized)
         serialized_by_tool_and_credential_id[(credential.tool_id, credential.id)] = serialized
@@ -2051,6 +2065,17 @@ def _choose_usage_credits_burned(
         return existing
     if existing <= 0 and incoming > 0:
         return incoming
+    # Kling's own record of the charge (its credit ledger matched by task id, or
+    # the price it lists on the generation) beats any click-time estimate -
+    # balance drops and button readings, which can read 1-5 for a 25-50 credit
+    # job. (_usage_source_rank stays as is: it also decides the event's source
+    # label, where a history row must not outrank the click.)
+    incoming_billed = f"{incoming_source or ''}".strip().lower() in KLING_BILLED_CREDIT_SOURCES
+    existing_billed = f"{existing_source or ''}".strip().lower() in KLING_BILLED_CREDIT_SOURCES
+    if incoming_billed and not existing_billed:
+        return incoming
+    if existing_billed and not incoming_billed:
+        return existing
     if _usage_source_rank(incoming_source) > _usage_source_rank(existing_source):
         return incoming
     if (incoming_confidence or 0) > (existing_confidence or 0):
@@ -3362,6 +3387,328 @@ async def single_seat_presence_ws(websocket: WebSocket):
                 LOGGER.warning("Could not expire single-seat lock after presence drop", exc_info=True)
 
 
+class KlingTradeRowPayload(BaseModel):
+    taskId: Optional[str] = Field(None, max_length=40)
+    amount: Optional[float] = None          # hundredths of a credit, negative for a charge
+    createTime: Optional[int] = None
+    taskType: Optional[str] = Field(None, max_length=120)
+    type: Optional[str] = Field(None, max_length=40)
+
+
+class KlingTradeCreditsPayload(ExtensionCredentialPayload):
+    usage_ticket: Optional[str] = Field(None, max_length=4000)
+    rows: List[KlingTradeRowPayload] = Field(default_factory=list, max_length=200)
+
+
+@router.post("/extension/kling/trade-credits")
+def sync_kling_trade_credits(
+    payload: KlingTradeCreditsPayload,
+    request: Request,
+    db: Session = Depends(get_operational_db),
+):
+    """Kling's Credit Details ledger, forwarded by the extension whenever Kling's
+    page loads it: each charge is matched to an existing generation by task id
+    and becomes that generation's credits (utils/kling_trade_credits.py). Only
+    corrects existing records; never creates one."""
+    from utils.kling_trade_credits import apply_kling_trade_rows
+
+    tool = _find_extension_tool(db, payload)
+    if not tool or (tool.slug or "").strip().lower() not in KLING_TOOL_SLUGS:
+        raise HTTPException(status_code=404, detail="This ledger sync is for Kling only")
+    current_user = _resolve_usage_event_actor(
+        request=request,
+        db=db,
+        tool=tool,
+        usage_ticket=f"{payload.usage_ticket or ''}".strip(),
+        extension_ticket=f"{payload.extension_ticket or ''}".strip(),
+    )
+    enforce_workplace_tools_access(current_user, db)
+    summary = apply_kling_trade_rows(
+        db, [row.model_dump() for row in payload.rows], actor_id=current_user.id, tool_id=tool.id,
+    )
+    db.commit()
+    return {"success": True, **summary}
+
+
+def _store_reported_balance(db: Session, *, tool: ITPortalTool, user: User, explicit_credential_id,
+                            parsed: dict, scope: str) -> dict:
+    """Store a tool's own reported balance against the right company account
+    (one tool has many accounts) - see utils/tool_balance.resolve_balance_account
+    for the order - and answer the extension."""
+    from utils.tool_balance import record_tool_balance, resolve_balance_account, serialize_snapshot
+
+    credential, resolution = resolve_balance_account(
+        db, tool_id=tool.id, user_id=user.id, explicit_credential_id=explicit_credential_id,
+        external_account_id=parsed.get("externalAccountId"),
+        fallback=lambda credential_id: _resolve_usage_event_credential(
+            db, tool_id=tool.id, user_id=user.id, explicit_credential_id=credential_id),
+    )
+    snapshot, changed = record_tool_balance(
+        db, tool_id=tool.id, credential=credential, resolution=resolution,
+        scope=scope, parsed=parsed, user_id=user.id,
+    )
+    db.commit()
+    return {"success": True, "changed": changed, "credentialId": credential.id if credential else None,
+            "resolution": resolution, "balance": serialize_snapshot(snapshot)}
+
+
+HIGGSFIELD_TOOL_SLUGS = {"higgsfield"}
+
+
+class HiggsfieldBalancePayload(ExtensionCredentialPayload):
+    usage_ticket: Optional[str] = Field(None, max_length=4000)
+    credits: dict = Field(default_factory=dict)     # credit fields of Higgsfield's /fnf/user
+
+
+@router.post("/extension/higgsfield/balance")
+def report_higgsfield_balance(
+    payload: HiggsfieldBalancePayload,
+    request: Request,
+    db: Session = Depends(get_operational_db),
+):
+    """Higgsfield's own credit balance (monthly credits left of the plan's
+    total, plus bought / bonus / daily credits, next allocation), forwarded by
+    the extension whenever Higgsfield loads the signed-in user. Stored per
+    company account (one tool, many accounts) for the dashboard's "credits
+    left" (utils/tool_balance.py)."""
+    from utils.tool_balance import parse_higgsfield_credits
+
+    tool = _find_extension_tool(db, payload)
+    if not tool or (tool.slug or "").strip().lower() not in HIGGSFIELD_TOOL_SLUGS:
+        raise HTTPException(status_code=404, detail="This balance sync is for Higgsfield only")
+    current_user = _resolve_usage_event_actor(
+        request=request,
+        db=db,
+        tool=tool,
+        usage_ticket=f"{payload.usage_ticket or ''}".strip(),
+        extension_ticket=f"{payload.extension_ticket or ''}".strip(),
+    )
+    enforce_workplace_tools_access(current_user, db)
+    parsed = parse_higgsfield_credits(payload.credits)
+    if parsed is None:
+        raise HTTPException(status_code=400, detail="Not a Higgsfield credits response")
+    return _store_reported_balance(db, tool=tool, user=current_user, explicit_credential_id=payload.credential_id,
+                                   parsed=parsed, scope="WORKSPACE")
+
+
+FLOW_TOOL_SLUGS = {"flow"}
+
+
+class FlowBalancePayload(ExtensionCredentialPayload):
+    usage_ticket: Optional[str] = Field(None, max_length=4000)
+    credits: list = Field(default_factory=list)            # Flow's positional balance array (see parse_flow_credits)
+    account_email: Optional[str] = Field(None, max_length=320)   # the Google login signed in to Flow
+
+
+def _flow_account_for_login(db: Session, tool_id: int, login: str) -> Optional[ITPortalToolCredential]:
+    """The company Flow account whose stored Google login is `login`."""
+    for credential in _list_active_company_credential_records(db, tool_id):
+        try:
+            stored = decrypt_secret(credential.login_identifier_encrypted)
+        except RuntimeError:
+            continue
+        if stored and _normalize_login_identifier(stored) == login:
+            return credential
+    return None
+
+
+@router.post("/extension/flow/balance")
+def report_flow_balance(
+    payload: FlowBalancePayload,
+    request: Request,
+    db: Session = Depends(get_operational_db),
+):
+    """Google Flow's own credit balance ("50 AI credits" in Flow's account
+    menu), forwarded by the extension whenever Flow loads it. Flow signs in with
+    Google, so the account is the company Flow account whose login is the
+    signed-in Google account; a Google account that is no company Flow account
+    is not stored. Only a hash of the login is kept (utils/tool_balance.py)."""
+    import hashlib
+
+    from utils.tool_balance import parse_flow_credits
+
+    tool = _find_extension_tool(db, payload)
+    if not tool or (tool.slug or "").strip().lower() not in FLOW_TOOL_SLUGS:
+        raise HTTPException(status_code=404, detail="This balance sync is for Flow only")
+    current_user = _resolve_usage_event_actor(
+        request=request,
+        db=db,
+        tool=tool,
+        usage_ticket=f"{payload.usage_ticket or ''}".strip(),
+        extension_ticket=f"{payload.extension_ticket or ''}".strip(),
+    )
+    enforce_workplace_tools_access(current_user, db)
+    login = _normalize_login_identifier(payload.account_email)
+    account_key = hashlib.sha256(f"flow:{login}".encode("utf-8")).hexdigest()[:32] if login else None
+    parsed = parse_flow_credits(payload.credits, account_key)
+    if parsed is None:
+        raise HTTPException(status_code=400, detail="Not a Flow credits response")
+    explicit_credential_id = payload.credential_id
+    # The signed-in Google account decides whose balance this is, not the
+    # account launched from the dashboard: Flow can be switched to another
+    # Google profile after launch.
+    if login:
+        matched = _flow_account_for_login(db, tool.id, login)
+        if matched is None:
+            return {"success": True, "changed": False, "skipped": "Signed-in Google account is not a company Flow account"}
+        explicit_credential_id = matched.id
+    return _store_reported_balance(db, tool=tool, user=current_user, explicit_credential_id=explicit_credential_id,
+                                   parsed=parsed, scope="ACCOUNT")
+
+
+ELEVENLABS_TOOL_SLUGS = {"elevenlabs", "eleven-labs", "eleven-lab"}
+
+
+class ElevenlabsBalancePayload(ExtensionCredentialPayload):
+    usage_ticket: Optional[str] = Field(None, max_length=4000)
+    subscription: dict = Field(default_factory=dict)   # ElevenLabs' /v1/user/subscription credit fields
+    workspace_id: Optional[str] = Field(None, max_length=80)
+
+
+@router.post("/extension/elevenlabs/balance")
+def report_elevenlabs_balance(
+    payload: ElevenlabsBalancePayload,
+    request: Request,
+    db: Session = Depends(get_operational_db),
+):
+    """ElevenLabs' own credit balance (credits = characters: limit - used this
+    period, next reset), forwarded by the extension whenever ElevenLabs loads
+    it. Stored per company account (one tool, many accounts) for the
+    dashboard's "credits left" (utils/tool_balance.py)."""
+    from utils.tool_balance import parse_elevenlabs_subscription
+
+    tool = _find_extension_tool(db, payload)
+    if not tool or (tool.slug or "").strip().lower() not in ELEVENLABS_TOOL_SLUGS:
+        raise HTTPException(status_code=404, detail="This balance sync is for ElevenLabs only")
+    current_user = _resolve_usage_event_actor(
+        request=request,
+        db=db,
+        tool=tool,
+        usage_ticket=f"{payload.usage_ticket or ''}".strip(),
+        extension_ticket=f"{payload.extension_ticket or ''}".strip(),
+    )
+    enforce_workplace_tools_access(current_user, db)
+    parsed = parse_elevenlabs_subscription(payload.subscription, payload.workspace_id)
+    if parsed is None:
+        raise HTTPException(status_code=400, detail="Not an ElevenLabs subscription response")
+    return _store_reported_balance(db, tool=tool, user=current_user, explicit_credential_id=payload.credential_id,
+                                   parsed=parsed, scope="WORKSPACE")
+
+
+HEYGEN_TOOL_SLUGS = {"heygen"}
+
+
+class HeygenBalancePayload(ExtensionCredentialPayload):
+    usage_ticket: Optional[str] = Field(None, max_length=4000)
+    usage: dict = Field(default_factory=dict)      # HeyGen's /v1/space/usage.member, trimmed to plan + quotas
+
+
+@router.post("/extension/heygen/balance")
+def report_heygen_balance(
+    payload: HeygenBalancePayload,
+    request: Request,
+    db: Session = Depends(get_operational_db),
+):
+    """HeyGen's own credit balance (Settings -> Usage & History: plan credits
+    remaining of the month's total, rollover, reset date), forwarded by the
+    extension whenever HeyGen loads it. Stored per company account (one tool,
+    many accounts) for the dashboard's "credits left" (utils/tool_balance.py)."""
+    from utils.tool_balance import parse_heygen_usage
+
+    tool = _find_extension_tool(db, payload)
+    if not tool or (tool.slug or "").strip().lower() not in HEYGEN_TOOL_SLUGS:
+        raise HTTPException(status_code=404, detail="This balance sync is for HeyGen only")
+    current_user = _resolve_usage_event_actor(
+        request=request,
+        db=db,
+        tool=tool,
+        usage_ticket=f"{payload.usage_ticket or ''}".strip(),
+        extension_ticket=f"{payload.extension_ticket or ''}".strip(),
+    )
+    enforce_workplace_tools_access(current_user, db)
+    parsed = parse_heygen_usage(payload.usage)
+    if parsed is None:
+        raise HTTPException(status_code=400, detail="Not a HeyGen usage response")
+    return _store_reported_balance(db, tool=tool, user=current_user, explicit_credential_id=payload.credential_id,
+                                   parsed=parsed, scope="WORKSPACE")
+
+
+FREEPIK_TOOL_SLUGS = {"freepik", "magnific"}
+
+
+class FreepikBalancePayload(ExtensionCredentialPayload):
+    usage_ticket: Optional[str] = Field(None, max_length=4000)
+    wallet: dict = Field(default_factory=dict)     # Magnific's /app/api/wallet (credit fields only)
+
+
+@router.post("/extension/freepik/balance")
+def report_freepik_balance(
+    payload: FreepikBalancePayload,
+    request: Request,
+    db: Session = Depends(get_operational_db),
+):
+    """Freepik / Magnific's own credit wallet (credits left, credits this
+    billing period, spent, plan, next billing date), forwarded by the extension
+    whenever the page loads it. Stored per company account for the dashboard's
+    "credits left" (utils/tool_balance.py); the server parses it itself."""
+    from utils.tool_balance import parse_freepik_wallet
+
+    tool = _find_extension_tool(db, payload)
+    if not tool or (tool.slug or "").strip().lower() not in FREEPIK_TOOL_SLUGS:
+        raise HTTPException(status_code=404, detail="This balance sync is for Freepik only")
+    current_user = _resolve_usage_event_actor(
+        request=request,
+        db=db,
+        tool=tool,
+        usage_ticket=f"{payload.usage_ticket or ''}".strip(),
+        extension_ticket=f"{payload.extension_ticket or ''}".strip(),
+    )
+    enforce_workplace_tools_access(current_user, db)
+    parsed = parse_freepik_wallet(payload.wallet)
+    if parsed is None:
+        raise HTTPException(status_code=400, detail="Not a Freepik wallet response")
+    scope = f"{payload.wallet.get('spendableScope') or 'personal'}".strip().upper()[:20] or "PERSONAL"
+    return _store_reported_balance(db, tool=tool, user=current_user, explicit_credential_id=payload.credential_id,
+                                   parsed=parsed, scope=scope)
+
+
+class KlingBalancePayload(ExtensionCredentialPayload):
+    usage_ticket: Optional[str] = Field(None, max_length=4000)
+    scope: Optional[str] = Field("PERSONAL", max_length=20)
+    data: dict = Field(default_factory=dict)       # the `data` of Kling's /api/account/pointAndTicket
+
+
+@router.post("/extension/kling/balance")
+def report_kling_balance(
+    payload: KlingBalancePayload,
+    request: Request,
+    db: Session = Depends(get_operational_db),
+):
+    """Kling's own credit balance (Credit Details: remaining = membership +
+    top-up + bonus), forwarded by the extension whenever Kling's page loads it.
+    Stored per company account for the dashboard's "credits left"
+    (utils/kling_balance.py). The server parses Kling's raw response itself."""
+    from utils.kling_balance import parse_kling_points
+
+    tool = _find_extension_tool(db, payload)
+    if not tool or (tool.slug or "").strip().lower() not in KLING_TOOL_SLUGS:
+        raise HTTPException(status_code=404, detail="This balance sync is for Kling only")
+    current_user = _resolve_usage_event_actor(
+        request=request,
+        db=db,
+        tool=tool,
+        usage_ticket=f"{payload.usage_ticket or ''}".strip(),
+        extension_ticket=f"{payload.extension_ticket or ''}".strip(),
+    )
+    enforce_workplace_tools_access(current_user, db)
+    parsed = parse_kling_points(payload.data)
+    if parsed is None:
+        raise HTTPException(status_code=400, detail="Not a Kling balance response")
+    scope = (payload.scope or "PERSONAL").strip().upper()[:20] or "PERSONAL"
+    return _store_reported_balance(db, tool=tool, user=current_user, explicit_credential_id=payload.credential_id,
+                                   parsed=parsed, scope=scope)
+
+
 @router.post("/extension/usage-event")
 def report_extension_usage_event(
     payload: ExtensionUsageEventPayload,
@@ -3505,6 +3852,18 @@ def report_extension_usage_event(
                 merged_metadata["ignoredWalletDeltaReason"] = "above_single_generation_expected_delta"
                 merged_metadata["maxSingleGenerationDelta"] = max_single_generation_delta
                 credits_burned = expected_credits if expected_credits <= MAX_EXPECTED_LOCK_AUTO_BURN else None
+            elif (
+                expected_credits is not None
+                and 0 < inferred_delta < expected_credits
+                and expected_credits <= MAX_EXPECTED_LOCK_AUTO_BURN
+                and (tool.slug or "").strip().lower() in KLING_TOOL_SLUGS
+            ):
+                # The balance was read mid-update, or from a small credit pot
+                # that Kling drains first: it dropped by less than the price
+                # Kling showed on the Generate button, which is what it charges.
+                merged_metadata["ignoredWalletDelta"] = inferred_delta
+                merged_metadata["ignoredWalletDeltaReason"] = "below_generate_button_price"
+                credits_burned = expected_credits
             else:
                 credits_burned = inferred_delta
         elif normalized_status in {"settled", "completed"} and (
@@ -3745,14 +4104,31 @@ def report_extension_usage_event(
         final_status = _choose_usage_status(usage_event.status, normalized_status)
         final_source = _choose_usage_source(usage_event.source, source)
         final_confidence = _choose_usage_confidence(usage_event.confidence, confidence)
+        # The event's source label keeps the click's source (see
+        # _usage_source_rank), so whether its credits came from Kling's own
+        # billing is remembered in metadata - otherwise a later click-time
+        # update would outrank the billed value again.
+        existing_meta = usage_event.metadata_json if isinstance(usage_event.metadata_json, dict) else {}
+        existing_credit_source = existing_meta.get(KLING_BILLED_METADATA_KEY) or usage_event.source
         final_credits_burned = _choose_usage_credits_burned(
             usage_event.credits_burned,
             credits_burned,
-            usage_event.source,
+            existing_credit_source,
             source,
             usage_event.confidence,
             confidence,
         )
+        normalized_incoming_source = f"{source or ''}".strip().lower()
+        if (
+            normalized_incoming_source in KLING_BILLED_CREDIT_SOURCES
+            and credits_burned is not None
+            and final_credits_burned == credits_burned
+        ):
+            merged_metadata[KLING_BILLED_METADATA_KEY] = normalized_incoming_source
+        # Credits taken from Kling's own ledger (utils/kling_trade_credits.py)
+        # are what Kling charged: no later click-time estimate replaces them.
+        if is_ledger_confirmed(usage_event) and usage_event.credits_burned is not None:
+            final_credits_burned = usage_event.credits_burned
         if final_status != normalized_status:
             merged_metadata["ignoredStatusUpdate"] = normalized_status
             merged_metadata["ignoredStatusReason"] = "older_lifecycle_stage"

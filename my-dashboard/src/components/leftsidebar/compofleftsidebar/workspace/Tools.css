@@ -3173,3 +3173,63 @@
   outline: none;
   box-shadow: var(--shadow-focus);
 }
+
+/* ── Disabled accounts in tool assignment (see toolAssignmentUsers.js) ── */
+.it-disabled-access-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.85rem;
+  border: 1px solid var(--color-feedback-warning-border);
+  border-radius: 10px;
+  background: var(--color-feedback-warning-bg);
+  color: var(--color-feedback-warning-text);
+  font-size: 0.8rem;
+}
+
+.it-disabled-tag {
+  display: inline-block;
+  margin-top: 0.3rem;
+  padding: 0.05rem 0.45rem;
+  border: 1px solid var(--color-feedback-warning-border);
+  border-radius: 999px;
+  background: var(--color-feedback-warning-bg);
+  color: var(--color-feedback-warning-text);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.it-assignment-table tr.is-disabled-user td {
+  opacity: 0.75;
+}
+
+.it-assignment-table tr.is-disabled-user .it-user-cell {
+  opacity: 1;
+}
+
+.it-assignment-toggle:disabled {
+  cursor: not-allowed;
+}
+
+.it-user-checklist-item.is-disabled-user {
+  border-style: dashed;
+}
+
+.it-user-checklist-item.is-disabled-user .it-user-checklist-copy strong::after {
+  content: 'Disabled';
+  margin-left: 0.45rem;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  background: var(--color-feedback-warning-bg);
+  color: var(--color-feedback-warning-text);
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  vertical-align: middle;
+}

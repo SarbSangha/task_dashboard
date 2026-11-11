@@ -35,26 +35,32 @@
 }
 
 /* Chat Header */
+/* Brand-coloured header: the same green as the floating button, with its own
+   text colour, so the title reads in both light and dark themes. */
 .chat-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 16px 20px;
-  background: var(--color-navbar-surface);
+  padding: 14px 16px 14px 18px;
+  background: var(--color-button-primary-bg);
   border-radius: 16px 16px 0 0;
-  color: var(--color-text-inverse);
+  color: var(--color-button-primary-text);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.08);
 }
 
 .chat-header-info {
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
 }
 
 .chat-avatar {
-  width: 40px;
-  height: 40px;
-  background: var(--color-nav-selected);
+  width: 38px;
+  height: 38px;
+  flex: none;
+  background: rgba(255, 255, 255, 0.2);
+  border: 1px solid rgba(255, 255, 255, 0.35);
   border-radius: 50%;
   display: flex;
   align-items: center;
@@ -62,51 +68,71 @@
 }
 
 .chat-avatar svg {
-  width: 24px;
-  height: 24px;
-  fill: var(--color-text-inverse);
+  width: 22px;
+  height: 22px;
+  fill: currentColor;
 }
 
 .chat-header h3 {
-  font-size: 16px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.2;
   margin: 0;
+  color: inherit;
 }
 
 .status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
-  opacity: 0.9;
+  opacity: 0.92;
+}
+
+.status::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #bbf7d0;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.25);
 }
 
 .close-chat-btn {
   width: 32px;
   height: 32px;
-  background: var(--color-nav-hover);
+  flex: none;
+  color: inherit;
+  background: rgba(255, 255, 255, 0.16);
   border: none;
   border-radius: 50%;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: all 0.2s ease;
+  transition: background 0.2s ease;
 }
 
 .close-chat-btn:hover {
-  background: var(--color-active-surface);
-  transform: scale(1.1);
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.close-chat-btn:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
 }
 
 .close-chat-btn svg {
   width: 18px;
   height: 18px;
-  fill: var(--color-text-inverse);
+  fill: currentColor;
 }
 
 /* Chat Messages */
 .chat-messages {
   flex: 1;
   overflow-y: auto;
-  padding: 20px;
+  padding: 18px 16px 8px;
   background: var(--color-surface-muted);
 }
 
@@ -202,37 +228,59 @@
 }
 
 /* Quick Suggestions */
+/* Compact pills that wrap, under a small label, so they don't fill the window. */
 .quick-suggestions {
-  padding: 0 20px 16px;
+  padding: 4px 16px 12px;
   display: flex;
-  flex-direction: column;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
   background: var(--color-surface-muted);
 }
 
+.quick-suggestions-label {
+  flex-basis: 100%;
+  margin: 0 0 2px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-text-muted);
+}
+
 .suggestion-chip {
-  padding: 10px 14px;
+  padding: 6px 11px;
   background: var(--color-surface);
   border: 1px solid var(--color-border);
-  border-radius: 20px;
-  font-size: 13px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  line-height: 1.35;
   color: var(--color-link);
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: background 0.2s ease, color 0.2s ease, border-color 0.2s ease;
   text-align: left;
 }
 
-.suggestion-chip:hover {
+.suggestion-chip:hover:not(:disabled) {
   background: var(--color-button-primary-bg);
   color: var(--color-button-primary-text);
   border-color: transparent;
-  transform: translateX(4px);
+}
+
+.suggestion-chip:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.suggestion-chip:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
 }
 
 /* Chat Input */
 .chat-input-container {
   display: flex;
-  padding: 16px 20px;
+  align-items: center;
+  padding: 12px 16px;
   background: var(--color-surface-elevated);
   border-radius: 0 0 16px 16px;
   border-top: 1px solid var(--color-divider);
@@ -257,11 +305,13 @@
 
 .chat-input:focus {
   border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 18%, transparent);
 }
 
 .send-btn {
   width: 40px;
   height: 40px;
+  flex: none;
   background: var(--color-button-primary-bg);
   border: none;
   border-radius: 50%;
@@ -278,8 +328,13 @@
 }
 
 .send-btn:disabled {
-  opacity: 0.5;
+  opacity: 0.4;
   cursor: not-allowed;
+}
+
+.send-btn:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
 }
 
 .send-btn svg {
@@ -307,4 +362,239 @@
   .message-content {
     max-width: 85%;
   }
+}
+
+/* ── RMW AI replies (Markdown) and error notices ── */
+.message-markdown {
+  font-size: inherit;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.message-markdown p {
+  margin: 0 0 0.45rem;
+}
+
+.message-markdown p:last-child {
+  margin-bottom: 0;
+}
+
+.message-markdown ul,
+.message-markdown ol {
+  margin: 0.2rem 0 0.45rem;
+  padding-left: 1.1rem;
+}
+
+.message-markdown li {
+  margin: 0.15rem 0;
+}
+
+.message-markdown strong {
+  font-weight: 700;
+}
+
+.message-markdown code {
+  padding: 0 0.25rem;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.06);
+  font-size: 0.9em;
+}
+
+.message-markdown table {
+  width: 100%;
+  margin: 0.3rem 0;
+  border-collapse: collapse;
+  font-size: 0.85em;
+}
+
+.message-markdown th,
+.message-markdown td {
+  padding: 0.25rem 0.4rem;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  text-align: left;
+}
+
+.chat-message.error-message .message-content {
+  border: 1px solid var(--color-feedback-warning-border, #f5c97a);
+  background: var(--color-feedback-warning-bg, #fff7e6);
+  color: var(--color-feedback-warning-text, #92400e);
+}
+
+/* Notice (e.g. "RMW AI now answers with Gemini"): shown, never sent as history */
+.chat-message.notice-message .message-content {
+  border: 1px dashed var(--color-border);
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.close-chat-btn.is-active {
+  background: rgba(255, 255, 255, 0.34);
+}
+
+/* Admin switch: which AI answers RMW AI (AssistantModelSwitch.jsx) */
+.assistant-switch {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--color-surface-muted);
+  border-bottom: 1px solid var(--color-divider);
+}
+
+.assistant-switch-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.assistant-switch-head strong {
+  font-size: 13px;
+}
+
+.assistant-switch-head span {
+  font-size: 11.5px;
+  color: var(--color-text-muted);
+}
+
+.assistant-switch-providers {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.assistant-switch-provider {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface);
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.assistant-switch-provider.is-active {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 1px var(--color-primary) inset;
+}
+
+.assistant-switch-provider:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.assistant-switch-provider:focus-visible,
+.assistant-switch-field select:focus-visible,
+.assistant-switch-actions button:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+.assistant-switch-provider-name {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.assistant-switch-provider-note {
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.assistant-switch-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.assistant-switch-field select {
+  padding: 7px 8px;
+  border: 1px solid var(--color-input-border);
+  border-radius: 8px;
+  background: var(--color-input-bg);
+  color: inherit;
+  font-size: 13px;
+}
+
+.assistant-switch-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-feedback-warning-text, #92400e);
+}
+
+.assistant-switch-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.assistant-switch-actions button {
+  padding: 6px 14px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  color: inherit;
+}
+
+.assistant-switch-actions .assistant-switch-save {
+  border-color: transparent;
+  background: var(--color-button-primary-bg);
+  color: var(--color-button-primary-text);
+}
+
+.assistant-switch-actions button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Answers built from a Usage & Spend lookup: stored-output links and the Excel download */
+.message-markdown .assistant-output-link {
+  color: var(--color-link);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.assistant-export {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--color-divider);
+}
+
+.assistant-export-button {
+  padding: 6px 12px;
+  border: none;
+  border-radius: 8px;
+  background: var(--color-button-primary-bg);
+  color: var(--color-button-primary-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.assistant-export-button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.assistant-export-button:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+.assistant-export-note {
+  font-size: 11.5px;
+  color: var(--color-text-secondary, inherit);
+  opacity: 0.8;
 }

@@ -13,7 +13,13 @@ import KlingUnclaimedExplorer from './KlingUnclaimedExplorer';
 import KlingAnalyticsPanel from './KlingAnalyticsPanel';
 import KlingCardSkeletonGrid from './KlingCardSkeletonGrid';
 import { parseKlingQuery } from './klingSearchDsl';
-import { KLING_DEFAULT_FILTERS, isFilterInvalid, loadKlingFilterOptions, toKlingQueryParams } from './klingFilters';
+import {
+  KLING_DEFAULT_FILTERS,
+  isFilterInvalid,
+  loadKlingFilterOptions,
+  readSavedKlingFilterOptions,
+  toKlingQueryParams,
+} from './klingFilters';
 import './KlingTab.css';
 
 const PAGE_SIZE = 60;
@@ -33,7 +39,7 @@ export default function KlingTab({ isActive, searchInput = '', onFiltersChange }
   // What the grid actually queries: `filters` after a short pause, so typing
   // a credit range or date does not fire a request per keystroke.
   const [appliedFilters, setAppliedFilters] = useState(KLING_DEFAULT_FILTERS);
-  const [filterOptions, setFilterOptions] = useState({});
+  const [filterOptions, setFilterOptions] = useState(() => readSavedKlingFilterOptions() || {});
   const [sortBy, setSortBy] = useState('latest');
   const [collectionFilter, setCollectionFilter] = useState(null);
   const [summary, setSummary] = useState(null);

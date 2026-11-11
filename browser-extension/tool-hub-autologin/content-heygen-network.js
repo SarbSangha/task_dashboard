@@ -279,9 +279,53 @@
   // replayed by onListingRefreshRequest below. See that function for why.
   let lastListingRequest = null;
 
+  // The workspace's credit balance (Settings -> Usage & History:
+  // /v1/space/usage.member -> plan_info.available_quota_v2.plan_credit =
+  // {amount: remaining, total}). Forwarded for the dashboard's "credits
+  // left" (backend utils/tool_balance.py). Only plan and quota numbers leave
+  // the page - no member names or emails.
+  const USAGE_MEMBER_URL_RE = /\/v1\/space\/usage\.member(?:[/?#]|$)/i;
+  function postWorkspaceUsage(url, json) {
+    try {
+      const data = json?.data;
+      const plan = data?.plan_info;
+      if (!plan || typeof plan !== 'object' || !plan.available_quota_v2) return;
+      const quotas = {};
+      for (const [key, value] of Object.entries(plan.available_quota_v2 || {})) {
+        if (value && typeof value === 'object') quotas[key] = { amount: value.amount, total: value.total };
+      }
+      window.postMessage({
+        source: SOURCE,
+        type: 'HEYGEN_WORKSPACE_USAGE',
+        payload: {
+          usage: {
+            workspaceId: data.workspace_info?.id || null,
+            workspaceName: data.workspace_info?.name || null,
+            tier: plan.tier || null,
+            tierId: plan.tier_id || null,
+            planName: plan.plan_name || null,
+            price: plan.amount ?? null,
+            period: plan.period || null,
+            isPaid: plan.is_paid ?? null,
+            expiredTs: plan.expired_ts ?? null,
+            periodStart: data.period_start || null,
+            quotas,
+          },
+          sourceUrl: `${url}`.split('?')[0],
+          capturedAt: Date.now(),
+        },
+      }, location.origin);
+    } catch {}
+  }
+
   function inspectResponseText(url, text, transport, request) {
     if (!text || text.length > MAX_TEXT_LENGTH) return;
     const json = parseJson(text);
+
+    if (USAGE_MEMBER_URL_RE.test(url) && json?.data?.plan_info) {
+      postWorkspaceUsage(url, json);
+      return;
+    }
 
     const listingRows = extractListingRows(json);
     if (listingRows.length) {
@@ -454,6 +498,60 @@
   }
 
   window.addEventListener('message', onCreditLedgerFetchRequest);
+
+  // ---- Credits left, fetched proactively (2026-11-11) ----
+  //
+  // HeyGen only loads usage.member on Settings -> Usage & History, so the
+  // dashboard's "credits left" for an account only refreshed when someone
+  // happened to open that page (reported by Sarbjeet: "captured only when I
+  // browse the particular page"). This asks for it the way that page does,
+  // from inside the signed-in page: on any HeyGen page shortly after it
+  // loads, every 10 minutes while the tab is visible, and when content-heygen.js
+  // asks after a render finishes (credits just changed). Confirmed live:
+  // GET https://api2.heygen.com/v1/space/usage.member, cookie credentials,
+  // without the page's username/space_id params answers the current
+  // workspace (573 of 600, matching the page). The response goes through the
+  // same postWorkspaceUsage path; content-heygen.js only re-sends a balance
+  // that changed (or every 10 minutes).
+  const USAGE_MEMBER_ENDPOINT = 'https://api2.heygen.com/v1/space/usage.member';
+  const USAGE_REFRESH_MIN_GAP_MS = 60 * 1000;
+  const USAGE_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+  const USAGE_FIRST_REFRESH_DELAY_MS = 5000;
+  let lastUsageRefreshAt = 0;
+
+  function isHeygenAppPage() {
+    return /(^|\.)app\.heygen\.com$/i.test(location.hostname);
+  }
+
+  function refreshWorkspaceUsage(reason) {
+    if (!isHeygenAppPage()) return;
+    const now = Date.now();
+    if (now - lastUsageRefreshAt < USAGE_REFRESH_MIN_GAP_MS) return;
+    lastUsageRefreshAt = now;
+    rawFetch(USAGE_MEMBER_ENDPOINT, { credentials: 'include' })
+      .then((response) => (response.ok ? response.text() : ''))
+      .then((text) => inspectResponseText(USAGE_MEMBER_ENDPOINT, text, 'http', { method: 'GET', isReplay: true, reason }))
+      .catch(() => {});
+  }
+
+  function onWorkspaceUsageRefreshRequest(event) {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || data.source !== SOURCE || data.type !== 'HEYGEN_REQUEST_WORKSPACE_USAGE') return;
+    refreshWorkspaceUsage(`${data.payload?.reason || 'requested'}`.slice(0, 40));
+  }
+
+  window.addEventListener('message', onWorkspaceUsageRefreshRequest);
+  if (isHeygenAppPage()) {
+    setTimeout(() => refreshWorkspaceUsage('page_load'), USAGE_FIRST_REFRESH_DELAY_MS);
+    setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      refreshWorkspaceUsage('interval');
+    }, USAGE_REFRESH_INTERVAL_MS);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshWorkspaceUsage('tab_visible');
+    });
+  }
 
   // ---- Listing refresh after a render finishes (2026-11-01) ----
   //

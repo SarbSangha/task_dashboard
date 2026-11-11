@@ -313,6 +313,146 @@ async function handleFlowCaptureEventMessage(message, senderTabId = 0, openerTab
   return { ok: true, queued: true };
 }
 
+// ---- Flow files: download in the browser, upload to the dashboard ----
+// Flow's files need the Google sign-in (the server only ever gets an HTML
+// sign-in page), and the video's address redirects to a googlevideo.com link
+// bound to this computer's IP - so the dashboard can't fetch them itself.
+// content-flow.js sends the file tokens it saw; this asks the backend which
+// captured generations still lack files, downloads those here (the extension
+// may follow the redirect to googlevideo.com; the page may not) and uploads
+// the bytes (backend providers/flow/asset_upload.py). One at a time.
+const FLOW_ASSET_ORIGIN = 'https://flow.google.com';
+const FLOW_VIDEO_SUFFIX = '=mm,18,15';     // what Flow's own player asks for (360p mp4)
+const FLOW_MAX_ASSET_BYTES = 150 * 1024 * 1024;
+const FLOW_ASSET_DONE = new Set();          // `${mediaId}|${kind}` uploaded in this browser session
+let flowAssetSyncChain = Promise.resolve();
+
+// The bare /asb/<token> link is a reduced preview; Google's image links give the
+// original size with =s0. Images try that first and fall back to the bare link.
+const FLOW_IMAGE_ORIGINAL_SUFFIX = '=s0';
+
+async function downloadFlowAsset(asbPath, kind) {
+  if (kind === 'image') {
+    try {
+      return await downloadFlowAssetFrom(`${FLOW_ASSET_ORIGIN}${asbPath}${FLOW_IMAGE_ORIGINAL_SUFFIX}`, kind);
+    } catch (_error) {
+      // not served at original size: use the plain link below
+    }
+  }
+  return downloadFlowAssetFrom(`${FLOW_ASSET_ORIGIN}${asbPath}${kind === 'video' ? FLOW_VIDEO_SUFFIX : ''}`, kind);
+}
+
+async function downloadFlowAssetFrom(url, kind) {
+  const response = await fetch(url, { credentials: 'include', cache: 'no-store' });
+  if (!response.ok) throw new Error(`download ${response.status}`);
+  const blob = await response.blob();
+  const type = `${blob.type || response.headers.get('content-type') || ''}`.split(';')[0].trim().toLowerCase();
+  const expected = kind === 'video' ? 'video/' : 'image/';
+  if (!type.startsWith(expected)) throw new Error(`not a ${kind} (${type || 'no type'})`);
+  if (!blob.size || blob.size > FLOW_MAX_ASSET_BYTES) throw new Error(`bad size ${blob.size}`);
+  return { blob, type };
+}
+
+async function syncFlowAssets(items, identity) {
+  const settings = await getSettings();
+  const headers = {};
+  if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
+  const tokens = new Map(items.map((item) => [item.mediaId, item.asbPath]));
+  const neededResponse = await fetch(`${settings.apiBase}/api/providers/flow/capture/assets/needed`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ media_ids: [...tokens.keys()].slice(0, 100), ...identity }),
+  });
+  const needed = (await neededResponse.json().catch(() => ({})))?.needed || [];
+  const results = [];
+  for (const item of needed.slice(0, 10)) {
+    const asbPath = tokens.get(item.mediaId);
+    for (const kind of item.kinds || []) {
+      const doneKey = `${item.mediaId}|${kind}`;
+      if (!asbPath || FLOW_ASSET_DONE.has(doneKey)) continue;
+      try {
+        const { blob, type } = await downloadFlowAsset(asbPath, kind);
+        const form = new FormData();
+        form.append('kind', kind);
+        if (identity.usage_ticket) form.append('usage_ticket', identity.usage_ticket);
+        if (identity.extension_ticket) form.append('extension_ticket', identity.extension_ticket);
+        form.append('file', blob, `${kind}.${type.split('/')[1] || 'bin'}`);
+        const upload = await fetch(`${settings.apiBase}/api/providers/flow/capture/assets/${encodeURIComponent(item.mediaId)}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: form,
+        });
+        if (!upload.ok) throw new Error(`upload ${upload.status}`);
+        FLOW_ASSET_DONE.add(doneKey);
+        results.push({ mediaId: item.mediaId, kind, ok: true, bytes: blob.size });
+      } catch (error) {
+        results.push({ mediaId: item.mediaId, kind, ok: false, error: `${error?.message || error}`.slice(0, 120) });
+      }
+    }
+  }
+  return results;
+}
+
+async function handleFlowAssetsSyncMessage(message, senderTabId = 0, openerTabId = 0) {
+  const items = (Array.isArray(message?.items) ? message.items : [])
+    .filter((item) => item && typeof item.mediaId === 'string' && /^\/asb\/[A-Za-z0-9_-]{20,}$/.test(`${item.asbPath || ''}`))
+    .slice(0, 100);
+  if (!items.length) return { ok: true, results: [] };
+  const tabId = message.tabId || senderTabId || 0;
+  const directLaunch = await getActiveLaunch(tabId, 'flow');
+  const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'flow');
+  const activeLaunch = directLaunch || inheritedLaunch;
+  const identity = {
+    usage_ticket: activeLaunch?.usageTrackingTicket || null,
+    extension_ticket: activeLaunch?.ticket || null,
+  };
+  // Serialized: two tabs (or two project loads) never download the same file at once.
+  const run = flowAssetSyncChain.then(() => syncFlowAssets(items, identity));
+  flowAssetSyncChain = run.catch(() => null);
+  const results = await run;
+  return { ok: true, results };
+}
+
+// The account's credit balance -> backend "credits left"
+// (backend utils/tool_balance.py). Same identity as capture events: the
+// launch ticket when Flow was opened from the dashboard, else the dashboard
+// session (Flow may be opened directly - see the Task Mapping note below).
+async function handleFlowBalanceMessage(message, senderTabId = 0, openerTabId = 0) {
+  const credits = Array.isArray(message?.credits) ? message.credits : null;
+  if (!credits || typeof credits[0] !== 'number') {
+    return { ok: false, error: 'Invalid credits payload' };
+  }
+  const settings = await getSettings();
+  const tabId = message.tabId || senderTabId || 0;
+  const directLaunch = await getActiveLaunch(tabId, 'flow');
+  const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'flow');
+  const activeLaunch = directLaunch || inheritedLaunch;
+  const headers = { 'Content-Type': 'application/json' };
+  if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
+  const response = await fetch(`${settings.apiBase}/api/it-tools/extension/flow/balance`, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({
+      credential_id: Number(message.credentialId || 0) || null,
+      tool_slug: 'flow',
+      hostname: message.hostname,
+      page_url: message.pageUrl,
+      extension_ticket: activeLaunch?.ticket || null,
+      usage_ticket: activeLaunch?.usageTrackingTicket || null,
+      credits: credits.slice(0, 12),
+      account_email: typeof message.accountEmail === 'string' ? message.accountEmail.slice(0, 320) : null,
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.success) {
+    return { ok: false, error: data?.detail || `Balance sync failed (${response.status})` };
+  }
+  return { ok: true, ...data };
+}
+
 // Task Mapping: populates content-flow-task-modal.js's picker. Called from
 // labs.google/flow.google.com (a different origin than our dashboard).
 // Not queued/retried (unlike capture events): the generation is actively

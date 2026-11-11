@@ -996,6 +996,45 @@ class ITPortalToolUsageEvent(Base):
         }
 
 
+class ToolCreditBalanceSnapshot(Base):
+    """A tool account's credit balance as the tool itself reported it (Kling's
+    Credit Details: remaining = membership + top-up + bonus; Freepik/Magnific's
+    wallet: credits, plan, billing period), captured by the browser extension
+    whenever the tool's page loads it. One tool has many accounts, so rows are
+    per account. A new row is written when the balance changes; an unchanged
+    report only moves last_seen_at. See utils/tool_balance.py."""
+    __tablename__ = "tool_credit_balance_snapshots"
+
+    id = Column(Integer, primary_key=True, index=True)
+    tool_id = Column(Integer, ForeignKey("it_portal_tools.id"), nullable=False, index=True)
+    # The company account (a person's seat resolves to the account it is linked to).
+    credential_id = Column(Integer, ForeignKey("it_portal_tool_credentials.id"), index=True)
+    # How the account was worked out: explicit / account / launch / inferred (utils/tool_balance.py).
+    credential_resolution = Column(String(20))
+    scope = Column(String(20), default="PERSONAL")      # the tool's workspace: PERSONAL, TEAM, ...
+    external_account_id = Column(String(80), index=True)  # the tool's own account id (Freepik walletId)
+    total_credits = Column(Float, nullable=False)
+    membership_credits = Column(Float)
+    topup_credits = Column(Float)
+    bonus_credits = Column(Float)
+    plan_name = Column(String(80))                      # e.g. "Premium+"
+    period_total_credits = Column(Float)                # credits in the current billing period
+    period_spent_credits = Column(Float)                # spent so far in it
+    renews_at = Column(DateTime)                        # next billing / credit reset
+    soonest_expiry_at = Column(DateTime)                # first pot with credits left to expire
+    soonest_expiry_credits = Column(Float)
+    next_grant_at = Column(DateTime)                    # next free daily credits
+    pots_json = Column(JSON)                            # [{type, name, left, granted, startsAt, expiresAt}]
+    tickets_json = Column(JSON)                         # free-generation vouchers [{type, left, expiresAt}]
+    reported_by = Column(Integer, ForeignKey("users.id"), index=True)
+    captured_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    last_seen_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+    __table_args__ = (
+        Index("ix_tool_credit_balance_snapshots_credential_seen", "credential_id", "last_seen_at"),
+    )
+
+
 class ToolCreditRate(Base):
     """Credit -> currency conversion rates for cost/ROI analytics.
 

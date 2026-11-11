@@ -25,6 +25,11 @@ import ChatTranscriptModal from './usageSpend/ChatTranscriptModal';
 import OutputPreviewModal from './usageSpend/OutputPreviewModal';
 import PeopleReportModal from './usageSpend/PeopleReportModal';
 import { buildColumns, isUnusedTool, ROW_KEYS } from './usageSpend/sheetColumns';
+import useFilterHistory from './usageSpend/useFilterHistory';
+import ToolPurchasesModal from './usageSpend/ToolPurchasesModal';
+import KpiDetailModal from './usageSpend/KpiDetailModal';
+import LiveBalancesModal from './usageSpend/LiveBalancesModal';
+import { timeAgo } from './usageSpend/liveBalanceFormat';
 import {
   Avatar,
   CHART_PALETTE,
@@ -37,6 +42,7 @@ import {
   SkeletonRows,
   SortTh,
   fmtCompactINR,
+  fmtCompactNum,
   fmtINR,
   fmtNum,
   shortDate,
@@ -164,6 +170,9 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
   const [exportOpen, setExportOpen] = useState(false);
   const [colsOpen, setColsOpen] = useState(false);
   const [peopleOpen, setPeopleOpen] = useState(false);
+  const [purchasesOpen, setPurchasesOpen] = useState(false);
+  const [balancesOpen, setBalancesOpen] = useState(false);
+  const [detailKind, setDetailKind] = useState(null); // 'spend' | 'average' | 'outputs': KPI card details
   const [preview, setPreview] = useState(null);
   const [chat, setChat] = useState(null);
   const [compare, setCompare] = useState(DEFAULT_COMPARE);
@@ -199,6 +208,41 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
     if (debouncedSearch) p.search = debouncedSearch;
     return p;
   }, [dateRange, department, userId, tool, client, accounts, debouncedSearch]);
+
+  // Back: undo filter changes one step at a time (Reset clears them all).
+  const filterSnapshot = useMemo(
+    () => ({ preset, dateRange, tool, department, userId, client, accounts, search: debouncedSearch }),
+    [preset, dateRange, tool, department, userId, client, accounts, debouncedSearch]
+  );
+  const filterHistory = useFilterHistory(filterSnapshot, JSON.stringify(params));
+  const goBack = () =>
+    filterHistory.goBack((s) => {
+      setPreset(s.preset);
+      setDateRange(s.dateRange);
+      setTool(s.tool);
+      setDepartment(s.department);
+      setUserId(s.userId);
+      setClient(s.client);
+      setAccounts(s.accounts);
+      setSearch(s.search);
+      setDebouncedSearch(s.search);
+    });
+  const backTitle = filterHistory.previous
+    ? `Undo the last filter change (${
+        [
+          ['Dates', (s) => `${s.dateRange.start}|${s.dateRange.end}`],
+          ['Tool', (s) => s.tool],
+          ['Account', (s) => s.accounts.join(';')],
+          ['Department', (s) => s.department],
+          ['Person', (s) => String(s.userId)],
+          ['Client', (s) => s.client],
+          ['Search', (s) => s.search],
+        ]
+          .filter(([, read]) => read(filterHistory.previous) !== read(filterSnapshot))
+          .map(([label]) => label)
+          .join(', ') || 'filters'
+      })`
+    : 'No filter change to undo';
 
   // Set by Refresh: the server otherwise reuses a report built in the last 30 seconds.
   const freshRef = useRef(false);
@@ -237,6 +281,34 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
       setManualRefresh(false);
     }
   };
+
+  // Tool purchases: payments made in the period, on the day paid. Company-level,
+  // so only the dates, Tool and Account filters apply. A light query of its own,
+  // kept apart from the live-sheet build.
+  const purchaseParams = useMemo(
+    () => ({ start: params.start, end: params.end, tool: params.tool, account: params.account }),
+    [params.start, params.end, params.tool, params.account]
+  );
+  const purchasesQuery = useQuery({
+    queryKey: ['credit-report', 'purchases', purchaseParams],
+    queryFn: () => creditReportAPI.purchases(purchaseParams),
+    staleTime: 60_000,
+    placeholderData: (prev) => prev,
+  });
+  const purchases = purchasesQuery.data;
+  const purchasesLoading = purchasesQuery.isLoading || (purchasesQuery.isFetching && purchasesQuery.isPlaceholderData);
+  const purchasesCompanyWide = department !== 'all' || userId !== 'all' || client !== 'all';
+
+  // Credits left right now on each Kling account, as Kling reports them. Not
+  // tied to the selected dates or filters.
+  const balancesQuery = useQuery({
+    queryKey: ['credit-report', 'live-balances'],
+    queryFn: () => creditReportAPI.liveBalances(),
+    staleTime: 60_000,
+    refetchInterval: AUTO_REFRESH_MS,
+    refetchIntervalInBackground: false,
+  });
+  const balances = balancesQuery.data;
 
   const data = query.data;
   const kpis = data?.kpis || {};
@@ -604,7 +676,9 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
           label="Total spent"
           value={fmtINR(kpis.totalSpendRupees)}
           loading={loading}
-          hint="Pay-per-use usage cost plus subscription plan fees for the selected period."
+          hint="Pay-per-use usage cost plus subscription plan fees for the selected period. Click for the breakdown by tool and department."
+          onClick={() => setDetailKind('spend')}
+          action="See breakdown"
           foot={
             <>
               {changeText ? (
@@ -617,14 +691,81 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
           }
         />
         <Kpi
+          tone="blue"
+          icon={ICONS.briefcase}
+          label="Tool purchases"
+          value={purchasesQuery.isError ? '—' : fmtINR(purchases?.paidRupees || 0)}
+          loading={purchasesLoading}
+          hint={
+            'What was actually paid for tool accounts in the selected dates, on the day it was paid ' +
+            '(purchase, renewal or credit pack), from each account\'s cost in IT Tools. ' +
+            'Total spent spreads plan fees over the period instead. Company-wide: only the Tool and Account filters apply.'
+          }
+          foot={
+            purchasesQuery.isError ? (
+              <span>Could not load purchases</span>
+            ) : (
+              <>
+                <span>
+                  {fmtNum(purchases?.paidCount || 0)} {purchases?.paidCount === 1 ? 'purchase' : 'purchases'}
+                  {purchases?.tools?.length ? ` · ${purchases.tools.slice(0, 3).join(', ')}${purchases.tools.length > 3 ? '…' : ''}` : ''}
+                </span>
+                {purchases?.dueCount ? <span>+ {fmtINR(purchases.dueRupees)} due later in period</span> : null}
+                {purchasesCompanyWide ? <span>Company-wide (not split by person)</span> : null}
+              </>
+            )
+          }
+          onClick={() => setPurchasesOpen(true)}
+          action="See purchases"
+        />
+        <Kpi
+          tone="cyan"
+          icon={ICONS.coin}
+          label="Credits left"
+          value={
+            balancesQuery.isError || !balances?.accountsReported ? (
+              '—'
+            ) : (
+              <span className="zlb-kpi-value">
+                {(balances.tools || []).filter((t) => t.accountsReported).map((t) => (
+                  <span key={t.tool}>
+                    <small>{t.tool}</small>
+                    {fmtCompactNum(t.totalCredits)}
+                  </span>
+                ))}
+              </span>
+            )
+          }
+          loading={balancesQuery.isLoading}
+          hint={
+            "Each tool's own remaining credits (Kling, Freepik, HeyGen, ElevenLabs, Higgsfield, Flow), summed over the tool's accounts, as the tool last reported them. " +
+            'Updated whenever the tool is opened through the dashboard. Current balance: not tied to the selected dates.'
+          }
+          foot={
+            balancesQuery.isError ? (
+              <span>Could not load balances</span>
+            ) : !balances?.accountsReported ? (
+              <span>Not reported yet: open a tool (Kling, Freepik, HeyGen, ElevenLabs, Higgsfield, Flow) from the dashboard</span>
+            ) : (
+              <span>
+                {balances.accountsReported} of {balances.accounts} accounts · updated {timeAgo(balances.lastSeenAt)}
+              </span>
+            )
+          }
+          onClick={() => setBalancesOpen(true)}
+          action="See accounts"
+        />
+        <Kpi
           tone="violet"
           icon={ICONS.bars}
           label="Average spend"
           value={fmtINR(avgs.spendPerDay)}
           unit=" / day"
           loading={loading}
-          hint="Total spend divided by calendar days in the period."
+          hint="Total spend divided by calendar days in the period. Click for every average and the day-by-day breakdown."
           foot={`${fmtINR(avgs.spendPerMonth)} / month · ${period.days || 0} days`}
+          onClick={() => setDetailKind('average')}
+          action="See day-by-day"
         />
         <Kpi
           tone="amber"
@@ -634,8 +775,8 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
           loading={loading}
           hint="Every image, video, audio, chat or asset generated through the AI tools."
           foot={`${fmtNum(avgs.generationsPerDay)} / day · ${fmtINR(avgs.spendPerOutput)} each · ${fmtNum(kpis.totalCredits)} credits`}
-          onClick={() => openCompare('generations')}
-          action="Compare generations"
+          onClick={() => setDetailKind('outputs')}
+          action="See outputs"
         />
         <Kpi
           tone="pink"
@@ -711,6 +852,19 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
             </button>
           )}
         </label>
+        <button
+          type="button"
+          className="zrs-reset zrs-back"
+          onClick={goBack}
+          disabled={!filterHistory.canGoBack}
+          title={backTitle}
+          aria-label={backTitle}
+        >
+          <svg viewBox="0 0 24 24" width={14} height={14} aria-hidden="true">
+            <path d="M20 11H7.8l5.6-5.6L12 4l-8 8 8 8 1.4-1.4L7.8 13H20v-2z" fill="currentColor" />
+          </svg>
+          Back
+        </button>
         <button type="button" className="zrs-reset" onClick={resetFilters}>
           Reset{activeFilters ? ` (${activeFilters})` : ''}
         </button>
@@ -1050,6 +1204,36 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
           </div>
         )}
       </section>
+
+      <LiveBalancesModal
+        open={balancesOpen}
+        onClose={() => setBalancesOpen(false)}
+        data={balances}
+        loading={balancesQuery.isLoading}
+        error={balancesQuery.isError}
+      />
+
+      <KpiDetailModal
+        kind={detailKind}
+        onClose={() => setDetailKind(null)}
+        kpis={kpis}
+        avgs={avgs}
+        period={period}
+        sheets={sheets}
+        loading={loading}
+        onDrill={drill}
+        onCompare={() => openCompare('generations')}
+      />
+
+      <ToolPurchasesModal
+        open={purchasesOpen}
+        onClose={() => setPurchasesOpen(false)}
+        data={purchases}
+        loading={purchasesLoading}
+        error={purchasesQuery.isError}
+        period={period}
+        companyWide={purchasesCompanyWide}
+      />
 
       <PeopleReportModal
         open={peopleOpen}

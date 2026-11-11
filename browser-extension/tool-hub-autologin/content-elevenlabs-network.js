@@ -223,9 +223,46 @@
     } catch {}
   }
 
+  // The account's credit balance (credits are "characters": used =
+  // character_count, of character_limit, resetting at
+  // next_character_count_reset_unix) from /v1/user/subscription, or from
+  // /v1/user/internal, which carries the same subscription plus the
+  // workspace id that tells accounts apart. Forwarded for the dashboard's
+  // "credits left" (backend utils/tool_balance.py). Only these fields leave
+  // the page - never the name or email.
+  const SUBSCRIPTION_URL_RE = /\/v1\/user\/(?:subscription|internal)(?:[/?#]|$)/i;
+  const SUBSCRIPTION_FIELDS = [
+    'tier', 'status', 'character_count', 'character_limit', 'next_character_count_reset_unix',
+    'billing_period', 'character_refresh_period', 'currency', 'max_credit_limit_extension',
+  ];
+  function postSubscription(url, json) {
+    try {
+      const source = json.subscription && typeof json.subscription === 'object' ? json.subscription : json;
+      const subscription = {};
+      for (const key of SUBSCRIPTION_FIELDS) if (source[key] !== undefined) subscription[key] = source[key];
+      window.postMessage({
+        source: SOURCE,
+        type: 'ELEVENLABS_SUBSCRIPTION',
+        payload: {
+          subscription,
+          workspaceId: typeof json.workspace_id === 'string' ? json.workspace_id : null,
+          sourceUrl: `${url}`.split('?')[0],
+          capturedAt: Date.now(),
+        },
+      }, location.origin);
+    } catch {}
+  }
+
   function inspectResponseText(url, method, text, transport) {
     if (!text || text.length > MAX_TEXT_LENGTH) return;
     const json = parseJson(text);
+    if (SUBSCRIPTION_URL_RE.test(url) && json && typeof json === 'object') {
+      const sub = json.subscription && typeof json.subscription === 'object' ? json.subscription : json;
+      if (typeof sub.character_limit === 'number') {
+        postSubscription(url, json);
+        return;
+      }
+    }
     const rows = extractHistoryRows(json);
     if (rows.length) {
       console.debug('[RMW ElevenLabs Network] found history row(s) in response', { url, count: rows.length, transport });

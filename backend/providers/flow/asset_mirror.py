@@ -69,6 +69,30 @@ def _guess_extension(url: str, content_type: Optional[str]) -> str:
     return ".bin"
 
 
+def _sniff_media_type(data: bytes) -> Optional[str]:
+    """The media type a file's first bytes show, for responses served without a
+    useful content-type. None when it isn't a recognised image or video."""
+    head = bytes(data[:16]) if data else b""
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in (b"avif", b"avis"):
+            return "image/avif"
+        if brand in (b"heic", b"heix", b"mif1", b"msf1"):
+            return "image/heic"
+        return "video/quicktime" if brand.startswith(b"qt") else "video/mp4"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    return None
+
+
 def _mirror_one_asset(http_client: httpx.Client, r2_client, *, source_url: str, key_prefix: str) -> str:
     """Returns the R2 object KEY, not a URL - the bucket is private (see
     utils/r2_storage.py), so nothing should ever store a "permanent" link to
@@ -80,6 +104,16 @@ def _mirror_one_asset(http_client: httpx.Client, r2_client, *, source_url: str, 
     finally:
         time.sleep(REQUEST_PACING_SECONDS)
     content_type = response.headers.get("content-type", "application/octet-stream")
+    # A generation's asset is an image or a video. Anything else - typically
+    # an HTML sign-in or app page answered for a link that was never a media
+    # file (seen 2026-11-06, row 44) - is a failure, not something to store.
+    # A generic or missing type is judged by the file's own first bytes.
+    declared = content_type.split(";")[0].strip().lower()
+    if not declared.startswith(("image/", "video/")):
+        sniffed = _sniff_media_type(response.content) if declared in ("", "application/octet-stream", "binary/octet-stream") else None
+        if not sniffed:
+            raise ValueError(f"not an image or video (content-type {declared or 'missing'})")
+        content_type = sniffed
     key = f"{key_prefix}{_guess_extension(source_url, content_type)}"
     r2_storage.put_object(key, response.content, content_type=content_type, client=r2_client)
     return key

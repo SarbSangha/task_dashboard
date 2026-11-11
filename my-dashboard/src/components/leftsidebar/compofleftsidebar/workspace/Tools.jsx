@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { authAPI, isRequestCanceled, itToolsAPI } from '../../../../services/api';
+import { isDisabledUser, pickerUsers, selectAllIds } from './toolAssignmentUsers';
 import './Tools.css';
 
 const EXTENSION_LAUNCH_EVENT = 'rmw:tool-hub-extension-launch';
@@ -1235,6 +1236,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
   const [assignmentLoading, setAssignmentLoading] = useState(false);
   const [assignmentSavingKey, setAssignmentSavingKey] = useState('');
   const [assignmentUserPage, setAssignmentUserPage] = useState(0);
+  const [showDisabledUsers, setShowDisabledUsers] = useState(false);
   const [sharedCredentialAssignmentPicker, setSharedCredentialAssignmentPicker] = useState(null);
   const [usageFilters, setUsageFilters] = useState(EMPTY_USAGE_FILTERS);
   const [usageUserDayChartDate, setUsageUserDayChartDate] = useState(EMPTY_USAGE_FILTERS.dateTo || EMPTY_USAGE_FILTERS.dateFrom);
@@ -2360,20 +2362,6 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
     return matchingTools.length > 0 || matchingUsers.length === 0 ? matchingTools : tools;
   }, [searchQuery, tools, sortedUsers]);
 
-  const accessMatrixUsers = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    if (!query) return sortedUsers;
-    const matchingUsers = sortedUsers.filter((user) => (
-      user.name?.toLowerCase().includes(query)
-      || user.email?.toLowerCase().includes(query)
-    ));
-    const matchingTools = tools.filter((tool) => (
-      tool.name?.toLowerCase().includes(query)
-      || tool.category?.toLowerCase().includes(query)
-    ));
-    return matchingUsers.length > 0 || matchingTools.length === 0 ? matchingUsers : sortedUsers;
-  }, [searchQuery, sortedUsers, tools]);
-
   const activeCredentialTool = useMemo(() => {
     const toolId = `${credentialForm.toolId || selectedTool?.id || ''}`.trim();
     if (!toolId) return null;
@@ -2709,6 +2697,35 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
       setAssignmentSavingKey('');
     }
   };
+
+  // Disabled accounts are left out of the grid; the ones that still hold a
+  // tool seat (disabling keeps seats, deleting releases them) can be shown
+  // so their access can be removed.
+  const disabledUsersWithAccess = useMemo(
+    () => sortedUsers.filter((user) => isDisabledUser(user) && tools.some((tool) => isUserAssignedToTool(tool.id, user.id))),
+    // isUserAssignedToTool reads credentialDirectory and toolById.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sortedUsers, tools, credentialDirectory, toolById],
+  );
+  const matrixUsers = useMemo(() => {
+    if (!showDisabledUsers) return sortedUsers.filter((user) => !isDisabledUser(user));
+    const withAccess = new Set(disabledUsersWithAccess.map((user) => user.id));
+    return sortedUsers.filter((user) => !isDisabledUser(user) || withAccess.has(user.id));
+  }, [sortedUsers, showDisabledUsers, disabledUsersWithAccess]);
+
+  const accessMatrixUsers = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    if (!query) return matrixUsers;
+    const matchingUsers = matrixUsers.filter((user) => (
+      user.name?.toLowerCase().includes(query)
+      || user.email?.toLowerCase().includes(query)
+    ));
+    const matchingTools = tools.filter((tool) => (
+      tool.name?.toLowerCase().includes(query)
+      || tool.category?.toLowerCase().includes(query)
+    ));
+    return matchingUsers.length > 0 || matchingTools.length === 0 ? matchingUsers : matrixUsers;
+  }, [searchQuery, matrixUsers, tools]);
 
   const assignmentColumns = useMemo(() => accessMatrixTools, [accessMatrixTools]);
   const assignmentColumnKey = useMemo(
@@ -3638,7 +3655,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                         className="it-link-btn"
                         onClick={() => setCredentialForm((current) => ({
                           ...current,
-                          assigned_user_ids: sortedUsers.map((user) => `${user.id}`),
+                          assigned_user_ids: selectAllIds(sortedUsers, current.assigned_user_ids),
                         }))}
                       >
                         Select all
@@ -3655,11 +3672,16 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                       </button>
                     </div>
                     <div className="it-user-checklist" role="group" aria-label={`Select users for this ${activeCredentialTool?.name || 'tool'} credential`}>
-                      {sortedUsers.map((user) => {
+                      {pickerUsers(sortedUsers, credentialForm.assigned_user_ids).map((user) => {
                         const userId = `${user.id}`;
                         const checked = credentialForm.assigned_user_ids.includes(userId);
+                        const userDisabled = isDisabledUser(user);
                         return (
-                          <label key={`shared-company-${activeCredentialToolSlug}-${user.id}`} className={`it-user-checklist-item ${checked ? 'is-selected' : ''}`}>
+                          <label
+                            key={`shared-company-${activeCredentialToolSlug}-${user.id}`}
+                            className={`it-user-checklist-item ${checked ? 'is-selected' : ''}${userDisabled ? ' is-disabled-user' : ''}`}
+                            title={userDisabled ? 'This account is disabled. Untick to remove its access.' : undefined}
+                          >
                             <input
                               type="checkbox"
                               checked={checked}
@@ -3692,7 +3714,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                         className="it-link-btn"
                         onClick={() => setCredentialForm((current) => ({
                           ...current,
-                          user_ids: sortedUsers.map((user) => `${user.id}`),
+                          user_ids: selectAllIds(sortedUsers, current.user_ids),
                         }))}
                       >
                         Select all
@@ -3709,11 +3731,16 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                       </button>
                     </div>
                     <div className="it-user-checklist" role="group" aria-label="Select users for this credential">
-                      {sortedUsers.map((user) => {
+                      {pickerUsers(sortedUsers, credentialForm.user_ids).map((user) => {
                         const userId = `${user.id}`;
                         const checked = credentialForm.user_ids.includes(userId);
+                        const userDisabled = isDisabledUser(user);
                         return (
-                          <label key={user.id} className={`it-user-checklist-item ${checked ? 'is-selected' : ''}`}>
+                          <label
+                            key={user.id}
+                            className={`it-user-checklist-item ${checked ? 'is-selected' : ''}${userDisabled ? ' is-disabled-user' : ''}`}
+                            title={userDisabled ? 'This account is disabled. Untick to remove its access.' : undefined}
+                          >
                             <input
                               type="checkbox"
                               checked={checked}
@@ -4017,6 +4044,17 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                 Company credentials can now be stored as a shared library for every tool, then assigned safely per user whenever a tool has multiple saved logins or explicit user-level routing.
               </p>
             </div>
+            {disabledUsersWithAccess.length > 0 && (
+              <div className="it-disabled-access-note" role="status">
+                <span>
+                  {disabledUsersWithAccess.length} disabled {disabledUsersWithAccess.length === 1 ? 'account still holds' : 'accounts still hold'} tool
+                  access. Disabled accounts can&apos;t sign in, but their seats stay assigned until removed.
+                </span>
+                <button type="button" className="it-link-btn" onClick={() => setShowDisabledUsers((value) => !value)}>
+                  {showDisabledUsers ? 'Hide them' : 'Show them'}
+                </button>
+              </div>
+            )}
             <div className="it-assignment-table-wrap">
               <table className="it-assignment-table">
                 <thead>
@@ -4048,7 +4086,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                         Loading tool assignments...
                       </td>
                     </tr>
-                  ) : !sortedUsers.length ? (
+                  ) : !matrixUsers.length ? (
                     <tr>
                       <td className="it-assignment-empty" colSpan={Math.max(assignmentColumns.length + 1, 2)}>
                         No active users found.
@@ -4068,14 +4106,17 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                     </tr>
                   ) : (
                     assignmentVisibleUsers.map((user) => (
-                      <tr key={user.id}>
+                      <tr key={user.id} className={isDisabledUser(user) ? 'is-disabled-user' : undefined}>
                         <td className="it-user-cell">
                           <strong>{user.name || user.email}</strong>
                           <small>{user.email}</small>
+                          {isDisabledUser(user) && <span className="it-disabled-tag">Disabled</span>}
                         </td>
                         {assignmentColumns.map((tool) => {
                           const checked = isUserAssignedToTool(tool.id, user.id);
                           const savingKey = `${tool.id}:${user.id}`;
+                          // A disabled account can lose access here, never gain it.
+                          const grantBlocked = isDisabledUser(user) && !checked;
                           const normalizedToolSlug = normalizeToolSlug(tool?.slug);
                           const assignedSharedCredential = supportsSharedCompanyCredentialAssignments(normalizedToolSlug)
                             ? getAssignedSharedCredentialSummary(tool.id, user.id)
@@ -4086,9 +4127,11 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                                 type="button"
                                 className={`it-assignment-toggle ${checked ? 'is-checked' : ''}`}
                                 onClick={() => handleToggleAssignment(tool, user)}
-                                disabled={assignmentSavingKey === savingKey}
+                                disabled={assignmentSavingKey === savingKey || grantBlocked}
                                 aria-pressed={checked}
-                                title={supportsSharedCompanyCredentialAssignments(normalizedToolSlug)
+                                title={grantBlocked
+                                  ? `${user.name || user.email} is disabled. Enable the account in Admin Queue to give it access.`
+                                  : supportsSharedCompanyCredentialAssignments(normalizedToolSlug)
                                   ? `${checked ? 'Change or remove' : 'Choose'} the ${tool.name} ${getSharedCredentialLabels(tool).singular} for ${user.name || user.email}`
                                   : `${checked ? 'Remove' : 'Grant'} ${tool.name} access for ${user.name || user.email}`}
                               >

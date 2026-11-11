@@ -2,6 +2,16 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { itToolsAPI } from '../../../../services/api';
 import Menu from '../../../ui/Menu';
 import ConfigureToolAccountModal from './ConfigureToolAccountModal';
+import ToolRenewFilterBar from './ToolRenewFilterBar';
+import {
+  DEFAULT_FILTERS,
+  DEFAULT_SORT,
+  SORTABLE,
+  applyFilters,
+  countActiveFilters,
+  monthlyCost,
+  sortRows,
+} from './toolRenewFilters';
 import {
   ATTENTION_STATUSES,
   PERIOD_TEXT,
@@ -21,7 +31,7 @@ const FILTERS = [
   { key: 'free', label: 'Free', match: (row) => row.renewalType === 'FREE' },
 ];
 
-function EmptyState({ message }) {
+function EmptyState({ message, action }) {
   return (
     <div className="act-empty">
       <svg className="act-empty-icon" viewBox="0 0 48 48" fill="none" aria-hidden="true">
@@ -29,7 +39,49 @@ function EmptyState({ message }) {
         <path d="M24 14v12l8 6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" opacity=".4" />
       </svg>
       <p className="act-empty-text">{message}</p>
+      {action}
     </div>
+  );
+}
+
+// Filter and sort choices survive switching tabs and reloads, for this browser tab.
+const VIEW_STORAGE_KEY = 'rmw_tool_renew_view_v1';
+const readSavedView = () => {
+  try {
+    const saved = JSON.parse(window.sessionStorage.getItem(VIEW_STORAGE_KEY) || 'null');
+    return saved && typeof saved === 'object' ? saved : {};
+  } catch {
+    return {};
+  }
+};
+
+const COLUMNS = [
+  { key: 'tool', label: 'Tool / plan' },
+  { key: 'account', label: 'Account' },
+  { key: 'assigned', label: 'Assigned' },
+  { key: 'purchase', label: 'Purchase date' },
+  { key: 'renewal', label: 'Renewal date' },
+  { key: 'credits', label: 'Credits left' },
+  { key: 'cost', label: 'Cost' },
+  { key: 'status', label: 'Status' },
+];
+
+function SortHeader({ column, sort, onSort }) {
+  const active = sort.key === column.key;
+  const ariaSort = active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
+  if (!SORTABLE.has(column.key)) return <th scope="col">{column.label}</th>;
+  return (
+    <th scope="col" aria-sort={ariaSort}>
+      <button
+        type="button"
+        className={`art-sort${active ? ' is-active' : ''}`}
+        onClick={() => onSort(column.key)}
+        title={`Sort by ${column.label.toLowerCase()}`}
+      >
+        {column.label}
+        <span className="art-sort-icon" aria-hidden="true">{active ? (sort.dir === 'asc' ? '▲' : '▼') : '↕'}</span>
+      </button>
+    </th>
   );
 }
 
@@ -74,7 +126,52 @@ function RenewalCell({ row }) {
   );
 }
 
+function liveAge(iso) {
+  const minutes = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (!Number.isFinite(minutes)) return '';
+  if (minutes < 60) return minutes < 1 ? 'just now' : `${minutes}m ago`;
+  const hours = Math.round(minutes / 60);
+  return hours < 48 ? `${hours}h ago` : `${Math.round(hours / 24)}d ago`;
+}
+
+// What the tool itself reported (Kling's Credit Details, Freepik's wallet)
+// wins over the computed figure.
+function LiveCreditsCell({ live, toolName }) {
+  const shortDay = (iso) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const parts = [
+    live.plan || null,
+    live.membership ? `Membership ${formatNumber(live.membership)}` : null,
+    live.topup ? `Top-up ${formatNumber(live.topup)}` : null,
+    live.bonus ? `Bonus ${formatNumber(live.bonus)}` : null,
+    live.tickets?.length ? `${live.tickets.reduce((s, t) => s + (t.left || 0), 0)} free video tickets` : null,
+  ].filter(Boolean);
+  return (
+    <div className="art-credits" title={parts.join(' · ') || undefined}>
+      <span>
+        {formatNumber(live.total)}{' '}
+        <small className="art-muted">
+          {live.periodTotal != null ? `of ${formatNumber(live.periodTotal)} ` : ''}left · {toolName}
+        </small>
+      </span>
+      {live.periodTotal > 0 && (
+        <div className="art-credit-bar art-credit-bar--ok" aria-hidden="true">
+          <span style={{ width: `${Math.max(0, Math.min(1, live.total / live.periodTotal)) * 100}%` }} />
+        </div>
+      )}
+      <small className={live.stale ? 'art-live art-live--stale' : 'art-live'}>
+        {live.stale ? 'stale · ' : ''}updated {liveAge(live.lastSeenAt)}
+      </small>
+      {live.renewsAt ? (
+        <small className="art-muted">{live.plan ? `${live.plan} · ` : ''}renews {shortDay(live.renewsAt)}</small>
+      ) : live.soonestExpiryAt ? (
+        <small className="art-muted">{formatNumber(live.soonestExpiryCredits)} expire {shortDay(live.soonestExpiryAt)}</small>
+      ) : null}
+    </div>
+  );
+}
+
 function CreditsCell({ row }) {
+  if (row.liveCredits) return <LiveCreditsCell live={row.liveCredits} toolName={row.toolName} />;
   if (row.renewalType === 'NOT_PURCHASED' || !row.creditEnabled) return <span className="art-muted">Off</span>;
   if (row.totalCredits == null) return <span className="art-muted">Not set</span>;
   const left = row.remainingCredits ?? row.totalCredits;
@@ -109,7 +206,22 @@ export default function AdminToolRenewalsTab({ search }) {
   const [message, setMessage] = useState('');
   const [removingId, setRemovingId] = useState(null);
   const [configuringRow, setConfiguringRow] = useState(null);
-  const [filterKey, setFilterKey] = useState('all');
+  const [filterKey, setFilterKey] = useState(() => readSavedView().chip || 'all');
+  const [filters, setFilters] = useState(() => ({ ...DEFAULT_FILTERS, ...(readSavedView().filters || {}) }));
+  const [sort, setSort] = useState(() => readSavedView().sort || DEFAULT_SORT);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(VIEW_STORAGE_KEY, JSON.stringify({ chip: filterKey, filters, sort }));
+    } catch {
+      // Storage blocked: the view just won't be remembered.
+    }
+  }, [filterKey, filters, sort]);
+
+  // Same column again flips the direction; a new column starts ascending
+  // (status: most urgent first).
+  const toggleSort = (key) =>
+    setSort((prev) => (prev.key === key ? { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: 'asc' }));
 
   const loadAccounts = async () => {
     setLoading(true);
@@ -143,6 +255,7 @@ export default function AdminToolRenewalsTab({ search }) {
             renewalStatus: summary.renewalStatus || 'not_applicable',
             daysToRenewal: summary.daysToRenewal ?? null,
             toolCost: summary.toolCost ?? null,
+            liveCredits: summary.liveCredits || null,   // the tool's own reported balance (Kling)
           });
         }
       }
@@ -164,12 +277,32 @@ export default function AdminToolRenewalsTab({ search }) {
     return rows.filter((row) => `${row.toolName} ${row.account}`.toLowerCase().includes(q));
   }, [rows, search]);
 
+  // Search -> quick chip -> filter bar -> sort. Chip counts reflect the
+  // filter bar; the filter bar's counts reflect the chip.
+  const refined = useMemo(() => applyFilters(searched, filters), [searched, filters]);
   const counts = useMemo(
-    () => Object.fromEntries(FILTERS.map((f) => [f.key, searched.filter(f.match).length])),
-    [searched],
+    () => Object.fromEntries(FILTERS.map((f) => [f.key, refined.filter(f.match).length])),
+    [refined],
   );
   const activeFilter = FILTERS.find((f) => f.key === filterKey) || FILTERS[0];
-  const filtered = useMemo(() => searched.filter(activeFilter.match), [searched, activeFilter]);
+  const chipRows = useMemo(() => searched.filter(activeFilter.match), [searched, activeFilter]);
+  const filtered = useMemo(
+    () => sortRows(refined.filter(activeFilter.match), sort),
+    [refined, activeFilter, sort],
+  );
+  const shownMonthlyCost = useMemo(
+    () => filtered.reduce((sum, row) => sum + (monthlyCost(row) || 0), 0),
+    [filtered],
+  );
+  const shownAttention = useMemo(
+    () => filtered.filter((row) => ATTENTION_STATUSES.has(row.renewalStatus)).length,
+    [filtered],
+  );
+  const activeFilterCount = countActiveFilters(filters);
+  const clearAll = () => {
+    setFilters({ ...DEFAULT_FILTERS });
+    setFilterKey('all');
+  };
 
   const removeRow = async (row) => {
     const confirmed = window.confirm(
@@ -199,19 +332,30 @@ export default function AdminToolRenewalsTab({ search }) {
       {message && <div className="act-message" role="alert">{message}</div>}
 
       {!loading && rows.length > 0 && (
-        <div className="art-filters" role="tablist" aria-label="Filter tool accounts">
-          {FILTERS.map((f) => (
-            <button
-              key={f.key}
-              type="button"
-              role="tab"
-              aria-selected={filterKey === f.key}
-              className={`art-filter${filterKey === f.key ? ' is-active' : ''}${f.key === 'attention' && counts.attention ? ' has-alert' : ''}`}
-              onClick={() => setFilterKey(f.key)}
-            >
-              {f.label} <span className="art-filter-count">{counts[f.key]}</span>
-            </button>
-          ))}
+        <div className="art-sticky">
+          <div className="art-filters" role="tablist" aria-label="Filter tool accounts">
+            {FILTERS.map((f) => (
+              <button
+                key={f.key}
+                type="button"
+                role="tab"
+                aria-selected={filterKey === f.key}
+                className={`art-filter${filterKey === f.key ? ' is-active' : ''}${f.key === 'attention' && counts.attention ? ' has-alert' : ''}`}
+                onClick={() => setFilterKey(f.key)}
+              >
+                {f.label} <span className="art-filter-count">{counts[f.key]}</span>
+              </button>
+            ))}
+          </div>
+          <ToolRenewFilterBar
+            rows={chipRows}
+            filters={filters}
+            onChange={setFilters}
+            shown={filtered.length}
+            total={rows.length}
+            monthlyCost={shownMonthlyCost}
+            attention={shownAttention}
+          />
         </div>
       )}
 
@@ -219,22 +363,21 @@ export default function AdminToolRenewalsTab({ search }) {
         <EmptyState message="Loading tool accounts…" />
       ) : filtered.length === 0 ? (
         <EmptyState
-          message={search ? 'No tool accounts match the search.'
-            : rows.length ? `No accounts under “${activeFilter.label}”.` : 'No shared tool accounts saved yet.'}
+          message={!rows.length ? 'No shared tool accounts saved yet.'
+            : activeFilterCount || filterKey !== 'all' ? 'No accounts match these filters.'
+              : search ? 'No tool accounts match the search.' : `No accounts under “${activeFilter.label}”.`}
+          action={rows.length > 0 && (activeFilterCount > 0 || filterKey !== 'all') ? (
+            <button type="button" className="art-clear" onClick={clearAll}>Clear filters</button>
+          ) : null}
         />
       ) : (
-        <div className="act-table-wrap">
+        <div className="act-table-wrap art-table-scroll">
           <table className="act-table" aria-label="Tool renewal and credit configuration">
             <thead>
               <tr>
-                <th scope="col">Tool / plan</th>
-                <th scope="col">Account</th>
-                <th scope="col">Assigned</th>
-                <th scope="col">Purchase date</th>
-                <th scope="col">Renewal date</th>
-                <th scope="col">Credits left</th>
-                <th scope="col">Cost</th>
-                <th scope="col">Status</th>
+                {COLUMNS.map((column) => (
+                  <SortHeader key={column.key} column={column} sort={sort} onSort={toggleSort} />
+                ))}
                 <th scope="col" aria-label="Actions" />
               </tr>
             </thead>

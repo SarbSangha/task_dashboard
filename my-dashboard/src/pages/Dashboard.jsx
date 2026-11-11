@@ -5,6 +5,7 @@ import AIAssistant from '../components/aiAssistant/AIAssistant';
 import AIHubHome from '../components/home/AIHubHome';
 import useBackgroundRealtimeAlerts from '../hooks/useBackgroundRealtimeAlerts';
 import useWebPushNotifications from '../hooks/useWebPushNotifications';
+import { usePermissions } from '../hooks/usePermissions';
 
 const PUSH_STATUS_LABELS = {
   active: 'Active',
@@ -20,6 +21,8 @@ const PUSH_STATUS_LABELS = {
 const Dashboard = () => {
   useBackgroundRealtimeAlerts();
   const pushStatus = useWebPushNotifications();
+  // RMW AI: granted per user in Admin Queue -> Section Access (admins always).
+  const { can } = usePermissions();
   const pushCode = PUSH_STATUS_LABELS[pushStatus?.code] ? pushStatus.code : 'checking';
   const pushMeta = { code: pushCode, label: PUSH_STATUS_LABELS[pushCode] };
 
@@ -38,7 +41,7 @@ const Dashboard = () => {
       <Topnavbar onHamburgerClick={handleHamburgerClick} isMobileMenuOpen={isMobileMenuOpen} />
 
       <FunctionalMenu isMobileOpen={isMobileMenuOpen} onMobileClose={handleMobileMenuClose} />
-      <AIAssistant />
+      {can('use_rmw_ai') && <AIAssistant />}
       <main className="App-content">
         <AIHubHome pushMeta={pushMeta} pushDetail={pushStatus?.detail} />
       </main>

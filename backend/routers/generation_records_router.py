@@ -1,12 +1,15 @@
 import os
 import re
+import threading
+import time
 from datetime import date, datetime, timedelta
 from typing import Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import Text, and_, case, cast, func, or_
+from sqlalchemy import Text, and_, case, cast, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -151,11 +154,125 @@ def list_ungrouped_generations(
     }
 
 
+# The /filters payload is the same for every signed-in user and changes
+# slowly, but building it scans every Kling row. One build is shared by all
+# callers for FILTER_OPTIONS_TTL_SECONDS, and callers arriving while it is
+# being built wait for it instead of starting their own scan.
+FILTER_OPTIONS_TTL_SECONDS = 60
+_filter_options_cache = {"at": 0.0, "payload": None}
+_filter_options_build_lock = threading.Lock()
+
+
+def _cached_filter_options() -> Optional[dict]:
+    hit = _filter_options_cache
+    if hit["payload"] is not None and time.monotonic() - hit["at"] < FILTER_OPTIONS_TTL_SECONDS:
+        return hit["payload"]
+    return None
+
+
 @router.get("/filters")
 def get_generation_filters(
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(require_user),
 ):
+    payload = _cached_filter_options()
+    if payload is not None:
+        return payload
+    # Hand the auth check's connection back before possibly waiting on another
+    # request's build; the session reconnects on its next query if we build.
+    db.close()
+    with _filter_options_build_lock:
+        payload = _cached_filter_options()
+        if payload is None:
+            payload = _build_generation_filters(db)
+            _filter_options_cache.update(at=time.monotonic(), payload=payload)
+    return payload
+
+
+def _kling_account_and_stats(db: Session):
+    """The Kling account list and the whole-set counts in one pass.
+
+    metadata_json is a `json` column, which Postgres re-parses from text on
+    every field read. Parsing it to jsonb once per row (the inner subquery;
+    OFFSET 0 stops the planner from inlining it and re-parsing per use)
+    and grouping with ROLLUP (one row per account plus the grand total) reads
+    each row once instead of once per account and once more per counted flag.
+    """
+    parsed = (
+        select(
+            GenerationRecord.id.label("id"),
+            kling_effective_credits().label("credits"),
+            GenerationRecord.created_at.label("created_at"),
+            GenerationRecord.linked_task_id.label("linked_task_id"),
+            GenerationRecord.linked_client_id.label("linked_client_id"),
+            kling_missing_prompt_expr().label("no_prompt"),
+            GenerationRecord.canonical_asset_url.is_(None).label("no_file"),
+            GenerationRecord.is_favorite.label("is_favorite"),
+            cast(GenerationRecord.metadata_json, JSONB).label("meta"),
+        )
+        .where(GenerationRecord.provider == KLING_PROVIDER, GenerationRecord.archived_at.is_(None))
+        .offset(0)
+        .subquery("parsed")
+    )
+    meta = parsed.c.meta
+    k = (
+        select(
+            parsed,
+            meta["klingAccountLabel"].as_string().label("account"),
+            func.coalesce(cast(meta["mediaAssets"], Text), "").label("media"),
+            meta["crossUserDuplicate"].as_string().label("cross_user_duplicate"),
+            meta["source"].as_string().label("source"),
+        )
+        .offset(0)
+        .subquery("k")
+    )
+
+    def flag(condition):
+        return func.sum(case((condition, 1), else_=0))
+
+    missing_credits = k.c.credits.is_(None)
+    rows = db.execute(
+        select(
+            func.grouping(k.c.account).label("is_total"),
+            k.c.account,
+            func.count(k.c.id),
+            func.sum(k.c.credits),
+            func.min(k.c.credits),
+            func.max(k.c.credits),
+            func.min(k.c.created_at),
+            func.max(k.c.created_at),
+            flag(_media_is_video(k.c.media)),
+            flag(_media_is_image(k.c.media)),
+            flag(k.c.linked_task_id.isnot(None)),
+            flag(k.c.linked_client_id.isnot(None)),
+            flag(and_(k.c.linked_task_id.is_(None), k.c.linked_client_id.is_(None))),
+            flag(missing_credits),
+            flag(k.c.no_prompt),
+            flag(k.c.no_file),
+            flag(or_(missing_credits, k.c.no_prompt, k.c.no_file)),
+            flag(_is_duplicate_flag(k.c.cross_user_duplicate)),
+            flag(k.c.source == KLING_HISTORY_SOURCE),
+            flag(k.c.is_favorite.is_(True)),
+        ).group_by(func.rollup(k.c.account))
+    ).all()
+
+    accounts = sorted(
+        (
+            {"value": row[1], "count": int(row[2]), "credits": float(row[3] or 0)}
+            for row in rows
+            if row[0] == 0 and row[1] is not None
+        ),
+        key=lambda account: -account["count"],
+    )
+    total_row = next((row for row in rows if row[0] == 1), None)
+    if total_row is None:  # no Kling rows at all: ROLLUP still returns the total, but be safe
+        stats = (0, None, None, None, None, None) + (0,) * 12
+    else:
+        stats = tuple(total_row[2:])
+    return accounts, stats
+
+
+def _build_generation_filters(db: Session) -> dict:
     base_query = db.query(GenerationRecord).filter(
         GenerationRecord.provider == KLING_PROVIDER, GenerationRecord.archived_at.is_(None)
     )
@@ -193,7 +310,6 @@ def get_generation_filters(
     )
     owners = [{"userId": user_id, "name": name} for user_id, name in owner_rows]
 
-    credits = kling_effective_credits()
     active = (GenerationRecord.provider == KLING_PROVIDER, GenerationRecord.archived_at.is_(None))
     owner_counts = dict(
         db.query(GenerationRecord.owner_user_id, func.count(GenerationRecord.id))
@@ -204,15 +320,7 @@ def get_generation_filters(
     for owner in owners:
         owner["count"] = int(owner_counts.get(owner["userId"], 0))
 
-    account = kling_account_expr()
-    accounts = [
-        {"value": label, "count": int(count), "credits": float(credit_sum or 0)}
-        for label, count, credit_sum in db.query(account, func.count(GenerationRecord.id), func.sum(credits))
-        .filter(*active, account.isnot(None))
-        .group_by(account)
-        .order_by(func.count(GenerationRecord.id).desc())
-        .all()
-    ]
+    accounts, stats = _kling_account_and_stats(db)
     clients = [
         {"id": client_id, "name": name or f"Client {client_id}", "count": int(count)}
         for client_id, name, count in db.query(
@@ -233,32 +341,6 @@ def get_generation_filters(
         .all()
     ]
 
-    def flag(condition):
-        return func.sum(case((condition, 1), else_=0))
-
-    missing_credits = credits.is_(None)
-    missing_prompt = kling_missing_prompt_expr()
-    missing_file = GenerationRecord.canonical_asset_url.is_(None)
-    stats = db.query(
-        func.count(GenerationRecord.id),
-        func.sum(credits),
-        func.min(credits),
-        func.max(credits),
-        func.min(GenerationRecord.created_at),
-        func.max(GenerationRecord.created_at),
-        flag(kling_is_video_expr()),
-        flag(kling_is_image_expr()),
-        flag(GenerationRecord.linked_task_id.isnot(None)),
-        flag(GenerationRecord.linked_client_id.isnot(None)),
-        flag(and_(GenerationRecord.linked_task_id.is_(None), GenerationRecord.linked_client_id.is_(None))),
-        flag(missing_credits),
-        flag(missing_prompt),
-        flag(missing_file),
-        flag(or_(missing_credits, missing_prompt, missing_file)),
-        flag(kling_is_duplicate_expr()),
-        flag(_kling_meta_text("source") == KLING_HISTORY_SOURCE),
-        flag(GenerationRecord.is_favorite.is_(True)),
-    ).filter(*active).one()
     (total, total_credits, credit_min, credit_max, first_at, last_at, video, image, linked_task, linked_client, unlinked,
      no_credits, no_prompt, no_file, any_missing, duplicates, history, favorites) = stats
     total = int(total or 0)
@@ -337,19 +419,36 @@ def _kling_media_assets_text():
     return func.coalesce(cast(GenerationRecord.metadata_json["mediaAssets"], Text), "")
 
 
-def kling_is_video_expr():
+# The rules below take the value they test as an argument, so the search
+# filters (reading GenerationRecord directly) and the /filters counts (reading
+# a once-parsed copy of metadata_json) always classify a row the same way.
+def _media_is_video(media_text):
     # mediaAssets is a list of {"assetType": "video" | "image" | "media"};
     # a generation counts as video when any captured output is a video.
-    return _kling_media_assets_text().like('%"assetType": "video"%')
+    return media_text.like('%"assetType": "video"%')
+
+
+def _media_is_image(media_text):
+    return and_(
+        ~_media_is_video(media_text),
+        or_(media_text.like('%"assetType": "image"%'), media_text.like('%"assetType": "media"%')),
+    )
+
+
+def _is_duplicate_flag(cross_user_duplicate_text):
+    return func.coalesce(cross_user_duplicate_text, "false") == "true"
+
+
+def kling_is_video_expr():
+    return _media_is_video(_kling_media_assets_text())
 
 
 def kling_is_image_expr():
-    text = _kling_media_assets_text()
-    return and_(~kling_is_video_expr(), or_(text.like('%"assetType": "image"%'), text.like('%"assetType": "media"%')))
+    return _media_is_image(_kling_media_assets_text())
 
 
 def kling_is_duplicate_expr():
-    return func.coalesce(_kling_meta_text("crossUserDuplicate"), "false") == "true"
+    return _is_duplicate_flag(_kling_meta_text("crossUserDuplicate"))
 
 
 def kling_missing_prompt_expr():

@@ -3000,6 +3000,71 @@ async function handleKlingFetchActiveClientsMessage(message, senderTabId = 0, op
   }
 }
 
+// Kling's Credit Details ledger rows -> backend, which records each charge on
+// the generation it belongs to (backend utils/kling_trade_credits.py).
+async function syncKlingLedger(message, senderTabId = 0, openerTabId = 0) {
+  const settings = await getSettings();
+  const tabId = message.tabId || senderTabId || 0;
+  const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
+  const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
+  const activeLaunch = directLaunch || inheritedLaunch;
+  const headers = { 'Content-Type': 'application/json' };
+  if (settings.sessionToken) {
+    headers['X-Session-Id'] = settings.sessionToken;
+  }
+  const response = await fetch(`${settings.apiBase}/api/it-tools/extension/kling/trade-credits`, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({
+      tool_slug: toBackendToolSlug(message.toolSlug),
+      hostname: message.hostname,
+      page_url: message.pageUrl,
+      extension_ticket: `${message.extensionTicket || activeLaunch?.ticket || ''}`.trim() || null,
+      usage_ticket: `${message.usageTicket || activeLaunch?.usageTrackingTicket || ''}`.trim() || null,
+      rows: Array.isArray(message.rows) ? message.rows.slice(0, 200) : [],
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.success) {
+    throw new Error(buildApiErrorMessage(data, response, 'Kling ledger sync failed', settings));
+  }
+  return data;
+}
+
+// Kling's credit balance -> backend "credits left" (backend utils/kling_balance.py).
+async function syncKlingBalance(message, senderTabId = 0, openerTabId = 0) {
+  const settings = await getSettings();
+  const tabId = message.tabId || senderTabId || 0;
+  const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
+  const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
+  const activeLaunch = directLaunch || inheritedLaunch;
+  const headers = { 'Content-Type': 'application/json' };
+  if (settings.sessionToken) {
+    headers['X-Session-Id'] = settings.sessionToken;
+  }
+  const response = await fetch(`${settings.apiBase}/api/it-tools/extension/kling/balance`, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({
+      credential_id: Number(message.credentialId || 0) || null,
+      tool_slug: toBackendToolSlug(message.toolSlug),
+      hostname: message.hostname,
+      page_url: message.pageUrl,
+      extension_ticket: `${message.extensionTicket || activeLaunch?.ticket || ''}`.trim() || null,
+      usage_ticket: `${message.usageTicket || activeLaunch?.usageTrackingTicket || ''}`.trim() || null,
+      scope: `${message.scope || 'PERSONAL'}`.slice(0, 20),
+      data: message.data || {},
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.success) {
+    throw new Error(buildApiErrorMessage(data, response, 'Kling balance sync failed', settings));
+  }
+  return data;
+}
+
 async function reportUsageEvent(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
   const tabId = message.tabId || senderTabId || 0;
@@ -3299,6 +3364,20 @@ function handleRuntimeMessage(message, sender, sendResponse) {
     return true;
   }
 
+  if (message?.type === 'TOOL_HUB_SYNC_KLING_BALANCE') {
+    syncKlingBalance(message, senderTabId, senderOpenerTabId)
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message?.type === 'TOOL_HUB_SYNC_KLING_LEDGER') {
+    syncKlingLedger(message, senderTabId, senderOpenerTabId)
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
   if (message?.type === 'TOOL_HUB_UPLOAD_CAPTURED_MEDIA') {
     uploadCapturedMedia(message)
       .then((uploaded) => sendResponse({ ok: true, uploaded }))
@@ -3341,6 +3420,13 @@ function handleRuntimeMessage(message, sender, sendResponse) {
     return true;
   }
 
+  if (message?.type === 'FREEPIK_SYNC_BALANCE') {
+    handleFreepikBalanceMessage(message, senderTabId, senderOpenerTabId)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
   if (message?.type === 'FREEPIK_CAPTURE_EVENT') {
     handleFreepikCaptureEventMessage(message, senderTabId, senderOpenerTabId)
       .then((result) => sendResponse(result))
@@ -3376,6 +3462,20 @@ function handleRuntimeMessage(message, sender, sendResponse) {
     return true;
   }
 
+  if (message?.type === 'FLOW_SYNC_ASSETS') {
+    handleFlowAssetsSyncMessage(message, senderTabId, senderOpenerTabId)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message?.type === 'FLOW_SYNC_BALANCE') {
+    handleFlowBalanceMessage(message, senderTabId, senderOpenerTabId)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
   if (message?.type === 'FLOW_FETCH_MY_ACTIVE_TASKS') {
     handleFlowFetchMyActiveTasksMessage(message, senderTabId, senderOpenerTabId)
       .then((result) => sendResponse(result))
@@ -3385,6 +3485,13 @@ function handleRuntimeMessage(message, sender, sendResponse) {
 
   if (message?.type === 'FLOW_FETCH_ACTIVE_CLIENTS') {
     handleFlowFetchActiveClientsMessage(message, senderTabId, senderOpenerTabId)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message?.type === 'ELEVENLABS_SYNC_BALANCE') {
+    handleElevenlabsBalanceMessage(message, senderTabId, senderOpenerTabId)
       .then((result) => sendResponse(result))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
@@ -3446,6 +3553,13 @@ function handleRuntimeMessage(message, sender, sendResponse) {
     return true;
   }
 
+  if (message?.type === 'HEYGEN_SYNC_BALANCE') {
+    handleHeygenBalanceMessage(message, senderTabId, senderOpenerTabId)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
   if (message?.type === 'HEYGEN_CAPTURE_EVENT') {
     handleHeygenCaptureEventMessage(message, senderTabId, senderOpenerTabId)
       .then((result) => sendResponse(result))
@@ -3469,6 +3583,13 @@ function handleRuntimeMessage(message, sender, sendResponse) {
 
   if (message?.type === 'HEYGEN_FETCH_ACTIVE_CLIENTS') {
     handleHeygenFetchActiveClientsMessage(message, senderTabId, senderOpenerTabId)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message?.type === 'HIGGSFIELD_SYNC_BALANCE') {
+    handleHiggsfieldBalanceMessage(message, senderTabId, senderOpenerTabId)
       .then((result) => sendResponse(result))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;

@@ -177,9 +177,35 @@
     return parseJson(json.data);
   }
 
+  // The account's credit wallet (Magnific /app/api/wallet: credits available,
+  // credits this billing period, spent, plan, next billing date). Forwarded
+  // for the dashboard's "credits left" (backend utils/tool_balance.py). Only
+  // the credit fields leave the page.
+  const WALLET_URL_RE = /\/(?:app\/)?api\/wallet(?:[/?#]|$)/i;
+  const WALLET_FIELDS = [
+    'walletId', 'status', 'product', 'productName', 'credits', 'creditsAvailableWithoutOverage', 'totalCredits',
+    'creditsSpend', 'totalPoolCredits', 'availablePoolCredits', 'spendableCredits', 'spendableScope',
+    'hasExtraCredits', 'nextBillingDate', 'creditsNextReset',
+  ];
+  function postWallet(url, json) {
+    try {
+      const wallet = {};
+      for (const key of WALLET_FIELDS) if (json[key] !== undefined) wallet[key] = json[key];
+      window.postMessage({
+        source: SOURCE,
+        type: 'FREEPIK_WALLET',
+        payload: { wallet, sourceUrl: `${url}`.split('?')[0], capturedAt: Date.now() },
+      }, location.origin);
+    } catch {}
+  }
+
   function inspectResponseText(url, text, transport) {
     if (!text || text.length > MAX_TEXT_LENGTH) return;
     const json = parseJson(text);
+    if (WALLET_URL_RE.test(url) && json && typeof json === 'object' && typeof json.credits === 'number') {
+      postWallet(url, json);
+      return;
+    }
     let rows = extractFileObjects(json);
     if (!rows.length) {
       const unwrapped = unwrapPusherEnvelope(json);

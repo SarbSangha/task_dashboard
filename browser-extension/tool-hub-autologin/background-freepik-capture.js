@@ -409,6 +409,41 @@ async function maybeReportFreepikCaptureHealth(force = false) {
   }
 }
 
+// The account's credit wallet -> backend "credits left"
+// (backend utils/tool_balance.py). Same ticket resolution as capture events.
+async function handleFreepikBalanceMessage(message, senderTabId = 0, openerTabId = 0) {
+  const wallet = message?.wallet;
+  if (!wallet || typeof wallet.credits !== 'number') {
+    return { ok: false, error: 'Invalid wallet payload' };
+  }
+  const settings = await getSettings();
+  const tabId = message.tabId || senderTabId || 0;
+  const directLaunch = await getActiveLaunch(tabId, 'freepik');
+  const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'freepik');
+  const activeLaunch = directLaunch || inheritedLaunch;
+  const headers = { 'Content-Type': 'application/json' };
+  if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
+  const response = await fetch(`${settings.apiBase}/api/it-tools/extension/freepik/balance`, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({
+      credential_id: Number(message.credentialId || 0) || null,
+      tool_slug: 'freepik',
+      hostname: message.hostname,
+      page_url: message.pageUrl,
+      extension_ticket: activeLaunch?.ticket || null,
+      usage_ticket: activeLaunch?.usageTrackingTicket || null,
+      wallet,
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.success) {
+    return { ok: false, error: data?.detail || `Balance sync failed (${response.status})` };
+  }
+  return { ok: true, ...data };
+}
+
 async function handleFreepikCaptureEventMessage(message, senderTabId = 0, openerTabId = 0) {
   const event = message?.event;
   if (!event || typeof event !== 'object' || !event.event_type || !event.client_event_id) {

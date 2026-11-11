@@ -374,6 +374,41 @@ async function maybeReportHiggsfieldCaptureHealth(force = false) {
   }
 }
 
+// The account's credit balance -> backend "credits left"
+// (backend utils/tool_balance.py). Same ticket resolution as capture events.
+async function handleHiggsfieldBalanceMessage(message, senderTabId = 0, openerTabId = 0) {
+  const credits = message?.credits;
+  if (!credits || typeof credits.subscription_credits !== 'number') {
+    return { ok: false, error: 'Invalid credits payload' };
+  }
+  const settings = await getSettings();
+  const tabId = message.tabId || senderTabId || 0;
+  const directLaunch = await getActiveLaunch(tabId, 'higgsfield');
+  const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'higgsfield');
+  const activeLaunch = directLaunch || inheritedLaunch;
+  const headers = { 'Content-Type': 'application/json' };
+  if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
+  const response = await fetch(`${settings.apiBase}/api/it-tools/extension/higgsfield/balance`, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({
+      credential_id: Number(message.credentialId || 0) || null,
+      tool_slug: 'higgsfield',
+      hostname: message.hostname,
+      page_url: message.pageUrl,
+      extension_ticket: activeLaunch?.ticket || null,
+      usage_ticket: activeLaunch?.usageTrackingTicket || null,
+      credits,
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.success) {
+    return { ok: false, error: data?.detail || `Balance sync failed (${response.status})` };
+  }
+  return { ok: true, ...data };
+}
+
 async function handleHiggsfieldCaptureEventMessage(message, senderTabId = 0, openerTabId = 0) {
   const event = message?.event;
   if (!event || typeof event !== 'object' || !event.event_type || !event.client_event_id) {
