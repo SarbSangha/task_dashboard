@@ -309,6 +309,10 @@ def list_generations(
     )
     items, total = heygen_queries.list_generations(db, filters=filters, limit=limit, offset=offset)
     data = heygen_queries.attach_owner_summaries(db, [item.to_dict() for item in items])
+    # The cards never read the raw capture payload (~5 KB a row); the detail
+    # panel loads it with GET /generations/{id}.
+    for row in data:
+        row.pop("metadata", None)
     return GenerationListOut(
         data=data,
         pagination=PaginationOut(limit=limit, offset=offset, total=total),

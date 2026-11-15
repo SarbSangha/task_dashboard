@@ -1,4 +1,6 @@
-from sqlalchemy import text
+import re
+
+from sqlalchemy import event, text
 from providers.chatgpt.migrations import ensure_chatgpt_postgres_schema, ensure_chatgpt_sqlite_schema
 from providers.elevenlabs.migrations import ensure_elevenlabs_postgres_schema, ensure_elevenlabs_sqlite_schema
 from providers.envato.migrations import ensure_envato_postgres_schema, ensure_envato_sqlite_schema
@@ -189,6 +191,96 @@ def _pg_add_column_if_missing(conn, table_name: str, column_name: str, sql_type:
     if _pg_column_exists(conn, table_name, column_name):
         return
     conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {sql_type}"))
+
+
+def _pg_column_is_not_null(conn, table_name: str, column_name: str) -> bool:
+    row = conn.execute(
+        text(
+            """
+            SELECT is_nullable
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = :table_name AND column_name = :column_name
+            """
+        ),
+        {"table_name": table_name, "column_name": column_name},
+    ).first()
+    return bool(row) and row[0] == "NO"
+
+
+# --- Deploy-time locking -----------------------------------------------------
+# The whole Postgres migration runs in ONE transaction, and a CREATE INDEX
+# takes a lock that blocks every write to its table until that transaction
+# commits - even with IF NOT EXISTS, because Postgres locks the table before it
+# checks whether the index exists. With ~500 such statements, every deploy
+# froze writes to most tables for the full run (measured: activity heartbeats
+# waiting up to 116 s). An index that already exists is now skipped before the
+# statement reaches Postgres, so only genuinely new indexes lock anything.
+_CREATE_INDEX_IF_NOT_EXISTS = re.compile(
+    r'^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?IF\s+NOT\s+EXISTS\s+'
+    r'("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)\s+ON\s',
+    re.IGNORECASE,
+)
+
+
+def _skip_existing_index(connection, cursor, statement, parameters, context, executemany):  # noqa: ANN001
+    if executemany or parameters:
+        return statement, parameters
+    match = _CREATE_INDEX_IF_NOT_EXISTS.match(statement)
+    if not match:
+        return statement, parameters
+    # to_regclass resolves the name exactly as CREATE INDEX would (quoting and
+    # case folding included) and takes no lock. Postgres skips an existing
+    # relation of that name too, so the outcome is the same, minus the lock.
+    cursor.execute("SELECT to_regclass(%s) IS NOT NULL", (match.group(1),))
+    if cursor.fetchone()[0]:
+        return "SELECT 1", parameters
+    return statement, parameters
+
+
+# Indexes that cost more than they give: dropped CONCURRENTLY after the main
+# transaction, so neither reads nor writes on the table are blocked.
+_UNUSED_INDEXES_TO_DROP = (
+    # user_activities.status / last_seen change on every activity heartbeat;
+    # indexing them made each heartbeat rewrite all six indexes on the table
+    # (0% in-place updates). Used 1 and 0 times; readers filter by date.
+    "ix_user_activities_status",
+    "ix_user_activities_last_seen",
+)
+
+
+def _drop_unused_indexes(engine) -> None:
+    """Best effort: a failure is printed and retried on the next deploy, never
+    fatal. lock_timeout keeps it from queueing behind a long transaction."""
+    # DROP INDEX CONCURRENTLY cannot run inside a transaction. SQLAlchemy's
+    # AUTOCOMMIT option fails here ("connection in transaction status
+    # INTRANS": database_config's connect hook leaves one open), so the
+    # driver connection is switched to autocommit directly and restored after.
+    try:
+        pooled = engine.raw_connection()
+    except Exception as exc:  # noqa: BLE001
+        print(f"Skipped dropping unused indexes (will retry next deploy): {exc}", flush=True)
+        return
+    try:
+        driver = pooled.driver_connection
+        driver.rollback()
+        driver.autocommit = True
+        try:
+            with driver.cursor() as cursor:
+                cursor.execute("SET lock_timeout = '5s'")
+                try:
+                    for index_name in _UNUSED_INDEXES_TO_DROP:
+                        cursor.execute("SELECT to_regclass(%s) IS NOT NULL", (index_name,))
+                        if cursor.fetchone()[0]:
+                            cursor.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+                            print(f"Dropped unused index {index_name}", flush=True)
+                finally:
+                    cursor.execute("RESET lock_timeout")
+        finally:
+            driver.autocommit = False
+    except Exception as exc:  # noqa: BLE001
+        print(f"Skipped dropping unused indexes (will retry next deploy): {exc}", flush=True)
+    finally:
+        pooled.close()
 
 
 # Provider generations tables whose Capture Center cards admins can edit - see
@@ -796,6 +888,14 @@ def _ensure_postgres_schema(conn) -> None:
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_generation_records_project_created_at ON generation_records(project_id, created_at DESC)"))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_generation_records_ingestion_created_at ON generation_records(ingestion_source, created_at DESC)"))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_generation_records_favorite_created_at ON generation_records(is_favorite, created_at DESC)"))
+    # RMW Data -> Kling -> account filter: the account lives in metadata_json,
+    # so without this every filtered search parsed all Kling rows' JSON
+    # (6-7 s in production). Same expression as kling_account_expr() in
+    # routers/generation_records_router.py, so the planner uses it.
+    conn.execute(text(
+        "CREATE INDEX IF NOT EXISTS ix_generation_records_kling_account "
+        "ON generation_records ((metadata_json ->> 'klingAccountLabel'))"
+    ))
     conn.execute(
         text(
             """
@@ -977,6 +1077,14 @@ def _ensure_postgres_schema(conn) -> None:
 
     # ---- Flow Generation Capture System (see providers/flow/migrations.py) ----
     ensure_flow_postgres_schema(conn)
+
+    # Account (credential) lookups on every tool's tables. The models declare
+    # credential_id index=True, but these tables were created by hand-written
+    # CREATE TABLE in their provider migrations, which left the index out.
+    for table in ("freepik_capture_events", "freepik_capture_health", "freepik_recovery_audits",
+                  "envato_capture_events", "envato_capture_health", "envato_recovery_audits"):
+        if _table_exists(conn, table):
+            conn.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{table}_credential_id ON {table}(credential_id)"))
 
     _ensure_card_admin_columns(conn)
 
@@ -1393,7 +1501,10 @@ def _ensure_postgres_schema(conn) -> None:
     if _table_exists(conn, "request_events") and _table_exists(conn, "keywords"):
         _pg_add_column_if_missing(conn, "request_events", "keyword_id",
                                   "INTEGER REFERENCES keywords(id) ON DELETE CASCADE")
-        conn.execute(text("ALTER TABLE request_events ALTER COLUMN request_id DROP NOT NULL"))
+        # Only when still NOT NULL: an ALTER locks the whole table even when
+        # there is nothing to change, and this used to run on every deploy.
+        if _pg_column_is_not_null(conn, "request_events", "request_id"):
+            conn.execute(text("ALTER TABLE request_events ALTER COLUMN request_id DROP NOT NULL"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_request_events_keyword_id ON request_events(keyword_id)"))
 
     for index_sql in (
@@ -1423,12 +1534,22 @@ def _ensure_postgres_schema(conn) -> None:
     _pg_add_column_if_missing(conn, "task_stages", "approval_mode", "VARCHAR(10) NOT NULL DEFAULT 'any'")
     _pg_add_column_if_missing(conn, "task_stage_assignees", "approved_at", "TIMESTAMP")
 
+    # Per-browser activity counters - see routers/activity_router.py's
+    # apply_activity_counters. Nullable, so adding it is metadata-only.
+    if _table_exists(conn, "user_activities"):
+        _pg_add_column_if_missing(conn, "user_activities", "device_counters_json", "JSON")
+
 
 def ensure_operational_schema(engine) -> None:
     """Best-effort additive migrations for existing SQLite databases."""
     if engine.dialect.name == "postgresql":
         with engine.begin() as conn:
-            _ensure_postgres_schema(conn)
+            event.listen(conn, "before_cursor_execute", _skip_existing_index, retval=True)
+            try:
+                _ensure_postgres_schema(conn)
+            finally:
+                event.remove(conn, "before_cursor_execute", _skip_existing_index)
+        _drop_unused_indexes(engine)
         return
 
     if engine.dialect.name != "sqlite":
@@ -1859,6 +1980,8 @@ def ensure_operational_schema(engine) -> None:
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_activities_user_id ON user_activities(user_id)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_activities_date ON user_activities(date)"))
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_user_activities_user_date ON user_activities(user_id, date)"))
+        if "device_counters_json" not in _table_columns(conn, "user_activities"):
+            conn.execute(text("ALTER TABLE user_activities ADD COLUMN device_counters_json JSON"))
 
         conn.execute(
             text(

@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { reportsAPI } from '../../../services/reports';
 import { formatNumber, formatFull, initialsOf } from '../utils/format';
 import { ToCanvasButton } from './ExecutiveDashboard';
+import { normalizeAvatarSrc } from '../../../utils/avatar';
 
 const when = (iso) => (iso
   ? new Date(iso).toLocaleString(undefined, { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
@@ -174,7 +175,7 @@ const PromptDetailModal = ({ promptHash, promptText, filters, onClose, onAddToCa
                         <td style={{ padding: '6px 4px' }}>
                           <span className="rpt-user-cell">
                             {u.avatar
-                              ? <img className="rpt-user-av" src={u.avatar} alt="" />
+                              ? <img className="rpt-user-av" src={normalizeAvatarSrc(u.avatar)} alt="" />
                               : <span className="rpt-user-av">{initialsOf(u.name)}</span>}
                             <span>{u.name}</span>
                           </span>

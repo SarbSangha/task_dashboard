@@ -12,11 +12,12 @@ import InsightBanner from '../primitives/InsightBanner';
 import ChartFrame, { ChartTooltip } from '../primitives/ChartFrame';
 import DataTable from '../primitives/DataTable';
 import { formatNumber, formatFull, formatDayLabel, formatHour, initialsOf } from '../utils/format';
+import { normalizeAvatarSrc } from '../../../utils/avatar';
 
 const UserCell = ({ row }) => (
   <span className="rpt-user-cell">
     {row.avatar
-      ? <img className="rpt-user-av" src={row.avatar} alt="" />
+      ? <img className="rpt-user-av" src={normalizeAvatarSrc(row.avatar)} alt="" />
       : <span className="rpt-user-av">{initialsOf(row.name)}</span>}
     <span>{row.name}</span>
   </span>

@@ -152,7 +152,10 @@ export default function AIHubHome({ pushMeta, pushDetail }) {
 
   const sheetQuery = useQuery({
     queryKey: ['credit-report', 'live-sheet', 'home', range],
-    queryFn: () => creditReportAPI.liveSheet({ ...range, limit: 50 }),
+    // allowStale: the server answers at once with its last report (up to 15
+    // minutes old) and rebuilds it in the background, so Home never waits
+    // the ~7 s a full build takes. The Usage & Spend page stays strictly live.
+    queryFn: () => creditReportAPI.liveSheet({ ...range, limit: 50, allowStale: true }),
     enabled: canSeeSpend,
     staleTime: 60_000,
     placeholderData: (prev) => prev,
@@ -160,7 +163,8 @@ export default function AIHubHome({ pushMeta, pushDetail }) {
 
   const toolsQuery = useQuery({
     queryKey: ['it-tools', 'home-launcher'],
-    queryFn: () => itToolsAPI.listTools(),
+    // The launcher only lists the tools: skip the admin credential summaries (~340 KB).
+    queryFn: () => itToolsAPI.listTools({ params: { includeCredentials: false } }),
     staleTime: 5 * 60_000,
     retry: false,
   });

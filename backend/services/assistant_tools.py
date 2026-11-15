@@ -80,6 +80,35 @@ def _period(args: dict) -> tuple:
     return start, end
 
 
+def _weekday(value) -> Optional[str]:
+    """"2026-11-09" -> "Monday"; None for anything that isn't a date."""
+    try:
+        return datetime.strptime(str(value).strip()[:10], "%Y-%m-%d").strftime("%A")
+    except (TypeError, ValueError):
+        return None
+
+
+def calendar_note(today: date, days: int = 21) -> str:
+    """The last `days` days with their weekdays, for the system prompt."""
+    return ", ".join(f"{d:%a} {d.day} {d:%b}" for d in (today - timedelta(days=i) for i in range(days)))
+
+
+def _note_export(start_iso: str, end_iso: str, **filters) -> None:
+    """Remember this lookup for the answer's Excel download. An answer built
+    from several lookups (one per day of a week, say) downloads all of them:
+    the period stretches over every lookup, and a filter stays only while
+    every lookup used the same value."""
+    user_name = filters.pop("user_name", None)
+    prev = SPEND_EXPORT.get()
+    if prev:
+        start_iso, end_iso = min(prev["start"], start_iso), max(prev["end"], end_iso)
+        filters = {k: (v if prev.get(k) == v else None) for k, v in filters.items()}
+        if filters["user"] is None:
+            user_name = None
+    label = ", ".join(x for x in (user_name, filters["tool"], filters["client"]) if x) or "All usage"
+    SPEND_EXPORT.set({"start": start_iso, "end": end_iso, **filters, "excludeTestAccounts": False, "label": label})
+
+
 def _clean_tool(value) -> Optional[str]:
     text = (value or "").strip() if isinstance(value, str) else ""
     return None if text.lower() in ("", "all", "any") else text
@@ -252,6 +281,66 @@ def _match_client(db, text: str) -> list:
     return exact or names
 
 
+BY_DAY_MAX_DAYS = 31
+BY_DAY_PEOPLE = 3
+
+
+def _by_day(db, start_iso: str, end_iso: str, *, department, user_id, tool, client, names: dict) -> list:
+    """Each day of the period with its outputs, credits, spend and top people,
+    from the same day groups the Usage & Spend page's Daily sheet sums (only
+    charged outputs count, as there). Days with no usage are listed too, so
+    the answer can say so instead of skipping them.
+
+    Spend here is credit usage only (pay-per-use tools: credits x the
+    account's rate), which belongs to its day. A plan-fee tool's rupees are a
+    share of the whole period's fee, so they change with the period chosen
+    and are left out of the daily figures."""
+    from utils.credit_report.costing import PAY_PER_USE_TOOLS
+    from utils.credit_report.facts import CHARGED, UNASSIGNED_USER_ID, ReportFilters, load_day_groups
+
+    filters = ReportFilters.build(start=start_iso, end=end_iso, department=department, user_id=user_id,
+                                  tool=tool, client=client, accounts=None, exclude_test_accounts=False)
+    per_day: dict = {}
+    for g in load_day_groups(db, filters):
+        if g.charge_status != CHARGED or not g.day:
+            continue
+        person = per_day.setdefault(g.day, {}).setdefault(g.user_id, {"outputs": 0, "credits": 0.0, "rupees": 0.0,
+                                                                      "clients": {}})
+        person["outputs"] += g.rows
+        if g.tool in PAY_PER_USE_TOOLS:
+            person["credits"] += g.credits
+            person["rupees"] += g.rupees
+        person["clients"][g.client] = person["clients"].get(g.client, 0) + g.rows
+
+    def name_of(uid):
+        if uid in names:
+            return names[uid]
+        return filters.display.person_name(uid, None) or f"User {uid}"
+
+    out = []
+    day = date.fromisoformat(start_iso)
+    while day <= date.fromisoformat(end_iso):
+        people = per_day.get(day.isoformat(), {})
+        ranked = sorted(people.items(), key=lambda kv: (-kv[1]["rupees"], -kv[1]["outputs"]))
+        out.append({
+            "date": day.isoformat(),
+            "weekday": day.strftime("%A"),
+            "outputs": sum(p["outputs"] for p in people.values()),
+            "creditsUsed": round(sum(p["credits"] for p in people.values()), 2),
+            "creditUsageRupees": round(sum(p["rupees"] for p in people.values()), 2),
+            "activePeople": len([uid for uid in people if uid != UNASSIGNED_USER_ID]),
+            # by credit usage spend; ties (e.g. plan-fee tools only) go to more outputs
+            "topPeople": [
+                {"name": name_of(uid), "outputs": p["outputs"], "creditsUsed": round(p["credits"], 2),
+                 "creditUsageRupees": round(p["rupees"], 2),
+                 "topClient": max(p["clients"].items(), key=lambda kv: kv[1])[0] if p["clients"] else None}
+                for uid, p in ranked[:BY_DAY_PEOPLE]
+            ],
+        })
+        day += timedelta(days=1)
+    return out
+
+
 def get_spend_report(user: AssistantUser, args: dict) -> dict:
     _require_spend(user)
     from utils.credit_report.live_cache import shared_build
@@ -303,20 +392,32 @@ def get_spend_report(user: AssistantUser, args: dict) -> dict:
             start_iso = (end - timedelta(days=WIDEST_PERIOD_DAYS)).isoformat()
             payload = build(start_iso)
             widened = True
+        by_day = None
+        days = (end - date.fromisoformat(start_iso)).days + 1
+        if 1 < days <= BY_DAY_MAX_DAYS:
+            names = {u.get("userId"): u.get("userName") for u in (payload.get("sheets") or {}).get("users") or []}
+            by_day = _by_day(db, start_iso, end_iso, department=department, user_id=user_id, tool=tool,
+                             client=client, names=names)
     finally:
         db.rollback()
         db.close()
-    SPEND_EXPORT.set({"start": start_iso, "end": end_iso, "department": department, "user": user_id,
-                      "tool": tool, "client": client, "excludeTestAccounts": False,
-                      "label": ", ".join(x for x in (person_name, tool, client) if x) or "All usage"})
+    _note_export(start_iso, end_iso, department=department, user=user_id, user_name=person_name,
+                 tool=tool, client=client)
     k = payload.get("kpis", {})
     avgs = k.get("averages", {})
     sheets = payload.get("sheets", {})
     return {
         "period": payload.get("period", {}).get("label") or f"{start_iso} to {end_iso}",
+        # Weekdays worked out here, not by the model (it guesses them wrong).
+        "periodDays": {"start": f"{start_iso} ({_weekday(start_iso)})", "end": f"{end_iso} ({_weekday(end_iso)})"},
         "periodWidened": ("Nothing in the last 30 days, so this covers the last 13 months instead."
                           if widened else None),
         "filters": {"tool": tool, "department": department, "person": person_name, "client": client},
+        # Every day of the period (up to a month), oldest first, with its top
+        # people: answers "each day" questions in this one lookup.
+        "byDay": by_day,
+        "byDayNote": ("Daily spend is credit usage (Kling, HeyGen, Splice); plan fees of other tools are not split "
+                      "by day.") if by_day else None,
         "totals": {
             "totalSpentRupees": k.get("totalSpendRupees"),
             "creditUsageRupees": k.get("payPerUseRupees"),
@@ -363,7 +464,8 @@ def get_spend_report(user: AssistantUser, args: dict) -> dict:
         # One person or one client asked about: the outputs themselves, newest
         # first, so "which client was X working for" has its answer.
         "outputs": [
-            {"date": r.get("date"), "time": r.get("time"), "person": r.get("userName"), "tool": r.get("tool"),
+            {"date": r.get("date"), "weekday": _weekday(r.get("date")), "time": r.get("time"),
+             "person": r.get("userName"), "tool": r.get("tool"),
              "what": r.get("whatGenerated"), "client": r.get("client"), "task": r.get("task"),
              "credits": r.get("credits"), "spendRupees": r.get("spendRupees"),
              "link": f"rmw-output://{quote(str(r.get('tool') or ''))}/{r.get('recordId')}" if r.get("recordId") else None}
@@ -496,7 +598,12 @@ TOOL_DEFINITIONS = [
             "by tool, department, person and/or client; when a person or client is given it also lists the outputs "
             "themselves (date, time, person, tool, client, task, link), which answers 'which client did X use Flow for "
             "today'. Each output's link opens its stored file in RMW Eye. Outputs with no client mapped show as 'No "
-            "client'. If the result has needsChoice, ask the user which person or client they mean. A person or client "
+            "client'. For a period of 2 to 31 days it also has byDay: every day (with its weekday) and that day's "
+            "outputs (all tools), credit usage (credits and rupees of the pay-per-use tools Kling, HeyGen and "
+            "Splice) and top 3 people by credit usage spend; answer 'each day', 'day by day' or 'which day' "
+            "questions from byDay with one call for the whole period, never one call per day. Plan fees of other "
+            "tools are not split by day: when asked for a day's spend, give the credit usage and say plan fees "
+            "are not included. If the result has needsChoice, ask the user which person or client they mean. A person or client "
             "with nothing in the default 30 days is looked up over the last 13 months (periodWidened says so). Every "
             "call also puts a Download Excel button under your answer with the same filters. Needs the Usage & Spend "
             "permission. Dates are IST, YYYY-MM-DD; default is the last 30 days; for 'today' pass today's date as "

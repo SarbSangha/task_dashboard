@@ -6,6 +6,7 @@ import KpiCard from '../primitives/KpiCard';
 import InsightBanner from '../primitives/InsightBanner';
 import DataTable from '../primitives/DataTable';
 import { formatNumber, formatFull, initialsOf } from '../utils/format';
+import { normalizeAvatarSrc } from '../../../utils/avatar';
 
 const levelClass = (lvl) =>
   lvl === 'AI Champion' ? 'champion' : lvl === 'Practitioner' ? 'practitioner' : lvl === 'Explorer' ? 'explorer' : 'beginner';
@@ -13,7 +14,7 @@ const levelClass = (lvl) =>
 const UserCell = ({ row }) => (
   <span className="rpt-user-cell">
     {row.avatar
-      ? <img className="rpt-user-av" src={row.avatar} alt="" />
+      ? <img className="rpt-user-av" src={normalizeAvatarSrc(row.avatar)} alt="" />
       : <span className="rpt-user-av">{initialsOf(row.name)}</span>}
     <span>{row.name}</span>
   </span>

@@ -4,6 +4,7 @@ import { generationRecordsAPI } from '../../../services/api';
 import { reportsAPI } from '../../../services/reports';
 import { formatNumber, formatFull, formatCost, initialsOf } from '../utils/format';
 import { ToCanvasButton } from './ExecutiveDashboard';
+import { normalizeAvatarSrc } from '../../../utils/avatar';
 
 const daysSince = (iso) => {
   if (!iso) return Infinity;
@@ -77,7 +78,7 @@ const UserDetail = ({ userId, userName, onBack, onAddToCanvas, mode = 'activity'
         <>
           <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 18 }}>
             {p.avatar
-              ? <img className="rpt-user-av" style={{ width: 52, height: 52 }} src={p.avatar} alt="" />
+              ? <img className="rpt-user-av" style={{ width: 52, height: 52 }} src={normalizeAvatarSrc(p.avatar)} alt="" />
               : <span className="rpt-user-av" style={{ width: 52, height: 52, fontSize: 18 }}>{initialsOf(p.name)}</span>}
             <div>
               <h2 className="rpt-sec-title" style={{ fontSize: 22 }}>{p.name}</h2>

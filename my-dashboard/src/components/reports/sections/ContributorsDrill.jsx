@@ -5,6 +5,7 @@ import SectionHeader from '../primitives/SectionHeader';
 import DataTable from '../primitives/DataTable';
 import { formatNumber, formatFull, formatCost, initialsOf } from '../utils/format';
 import { ToCanvasButton } from './ExecutiveDashboard';
+import { normalizeAvatarSrc } from '../../../utils/avatar';
 
 export const PROVIDER_LABELS = { kling: 'Kling', chatgpt: 'ChatGPT', freepik: 'Freepik' };
 
@@ -40,7 +41,7 @@ export const CONTRIBUTOR_METRICS = {
 const UserCell = ({ row }) => (
   <span className="rpt-user-cell">
     {row.avatar
-      ? <img className="rpt-user-av" src={row.avatar} alt="" />
+      ? <img className="rpt-user-av" src={normalizeAvatarSrc(row.avatar)} alt="" />
       : <span className="rpt-user-av">{initialsOf(row.name)}</span>}
     <span>{row.name}</span>
   </span>

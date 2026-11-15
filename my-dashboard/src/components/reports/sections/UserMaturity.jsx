@@ -7,6 +7,7 @@ import SectionHeader from '../primitives/SectionHeader';
 import InsightBanner from '../primitives/InsightBanner';
 import ChartFrame, { ChartTooltip } from '../primitives/ChartFrame';
 import { initialsOf } from '../utils/format';
+import { normalizeAvatarSrc } from '../../../utils/avatar';
 
 const LEVEL_COLOR = (theme) => ({
   'AI Champion': theme.primary,
@@ -26,7 +27,7 @@ const COMPONENTS = [
 const ChampionCard = ({ user, primary }) => (
   <div className="rpt-champ">
     <div className="rpt-champ-head">
-      {user.avatar ? <img className="rpt-user-av" src={user.avatar} alt="" /> : <span className="rpt-user-av">{initialsOf(user.name)}</span>}
+      {user.avatar ? <img className="rpt-user-av" src={normalizeAvatarSrc(user.avatar)} alt="" /> : <span className="rpt-user-av">{initialsOf(user.name)}</span>}
       <div style={{ minWidth: 0 }}>
         <div className="rpt-champ-name">{user.name}</div>
         <div className="rpt-champ-dept">{user.department}</div>

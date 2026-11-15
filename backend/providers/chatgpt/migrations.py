@@ -34,6 +34,33 @@ def _pg_add_column_if_missing(conn, table_name: str, column_name: str, sql_type:
     conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {sql_type}"))
 
 
+def _pg_column_facts(conn, table_name: str, column_name: str):
+    return conn.execute(
+        text(
+            """
+            SELECT is_nullable, data_type, character_maximum_length
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = :table_name AND column_name = :column_name
+            """
+        ),
+        {"table_name": table_name, "column_name": column_name},
+    ).first()
+
+
+def _pg_column_is_not_null(conn, table_name: str, column_name: str) -> bool:
+    facts = _pg_column_facts(conn, table_name, column_name)
+    return bool(facts) and facts[0] == "NO"
+
+
+def _pg_varchar_length(conn, table_name: str, column_name: str):
+    """The declared length of a VARCHAR column; None when the column is
+    missing or is not a length-limited VARCHAR (TEXT, unbounded VARCHAR)."""
+    facts = _pg_column_facts(conn, table_name, column_name)
+    if not facts or facts[1] != "character varying":
+        return None
+    return facts[2]
+
+
 def _sqlite_column_exists(conn, table_name: str, column_name: str) -> bool:
     rows = conn.execute(text(f"PRAGMA table_info('{table_name}')")).mappings().all()
     return any(row["name"] == column_name for row in rows)
@@ -145,16 +172,21 @@ def ensure_chatgpt_postgres_schema(conn) -> None:
     _pg_add_column_if_missing(conn, "conversation_capture_events", "session_id", "VARCHAR(512)")
     # session_id holds the app's signed session token (itsdangerous), which
     # runs well past 160 chars in practice - widen it if an earlier version of
-    # this migration already created it too narrow. Growing a VARCHAR is a
-    # metadata-only change in Postgres, safe to run on every startup.
-    conn.execute(text("ALTER TABLE conversation_capture_events ALTER COLUMN session_id TYPE VARCHAR(512)"))
+    # this migration already created it too narrow. Growing a VARCHAR is
+    # metadata-only, but the ALTER still locks the whole table (reads too)
+    # until the deploy's migration commits - measured up to 81 s per deploy -
+    # so it only runs while the column is still narrower than 512.
+    # TEXT or an unbounded VARCHAR (length None) is already wide enough.
+    session_id_length = _pg_varchar_length(conn, "conversation_capture_events", "session_id")
+    if session_id_length is not None and session_id_length < 512:
+        conn.execute(text("ALTER TABLE conversation_capture_events ALTER COLUMN session_id TYPE VARCHAR(512)"))
     # "status" is a leftover column from the pre-Capture-Contract table shape
     # (not part of this schema at all - see the legacy columns like
     # text_content/role/sequence_index still sitting alongside it). It was
     # NOT NULL with no default, which blocked every insert since the current
     # ORM model never populates it. Only present in environments that carried
     # over the old table, so guard existence before altering it.
-    if _pg_column_exists(conn, "conversation_capture_events", "status"):
+    if _pg_column_is_not_null(conn, "conversation_capture_events", "status"):
         conn.execute(text("ALTER TABLE conversation_capture_events ALTER COLUMN status DROP NOT NULL"))
     # Two more leftover constraints from the pre-Capture-Contract table shape.
     # The old design used provider_message_id (and a fingerprint fallback) as

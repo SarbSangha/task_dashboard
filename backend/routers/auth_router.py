@@ -48,6 +48,7 @@ from auth import (
     get_request_session_token,
 )
 from utils import cache as cache_utils
+from utils.avatar_urls import shrink_avatar
 from services.admin_workflow_service import (
     pending_password_change_for_request,
     push_admin_realtime_event,
@@ -1092,7 +1093,8 @@ def upload_avatar(
     if _avatar_size_bytes(avatar) > 3_000_000:
         raise HTTPException(status_code=400, detail="Avatar image is too large")
 
-    current_user.avatar = avatar
+    # Stored at most 256 px (see utils/avatar_urls.shrink_avatar).
+    current_user.avatar = shrink_avatar(avatar)
     db.commit()
     db.refresh(current_user)
     resolved_session_id = get_request_session_token(session_id, x_session_id)
@@ -1147,7 +1149,7 @@ def update_profile(
             raise HTTPException(status_code=400, detail="A valid avatar image is required")
         if normalized_avatar and _avatar_size_bytes(normalized_avatar) > 3_000_000:
             raise HTTPException(status_code=400, detail="Avatar image is too large")
-        current_user.avatar = normalized_avatar
+        current_user.avatar = shrink_avatar(normalized_avatar)
         updated = True
 
     if payload.name is not None:

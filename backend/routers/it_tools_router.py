@@ -17,7 +17,7 @@ from typing import List, Optional
 from urllib.parse import urlparse
 from xml.sax.saxutils import escape as xml_escape
 
-from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, func, case
@@ -2882,6 +2882,9 @@ def get_tools_access_status(
 
 @router.get("/tools")
 def list_tools(
+    # Off for callers that only list the tools (Home's launcher): an admin's
+    # credential summaries are ~340 KB and take their own queries.
+    includeCredentials: bool = Query(True),
     current_user: User = Depends(get_current_user_with_workplace_tools_access),
     db: Session = Depends(get_operational_db),
 ):
@@ -2914,7 +2917,7 @@ def list_tools(
         ],
         "isAdmin": is_admin,
     }
-    if is_admin:
+    if is_admin and includeCredentials:
         response["credentialSummariesByToolId"] = _build_admin_credential_summaries_by_tool(db, tools, actor_id=current_user.id)
     return response
 

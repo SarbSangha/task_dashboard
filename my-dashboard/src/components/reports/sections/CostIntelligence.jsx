@@ -18,6 +18,7 @@ import GenerationPricesAdmin from './GenerationPricesAdmin';
 import FlowPricingAdmin from './FlowPricingAdmin';
 import { formatNumber, formatFull, formatDayLabel, initialsOf } from '../utils/format';
 import { chartClick as rawChartClick } from '../utils/chartClick';
+import { normalizeAvatarSrc } from '../../../utils/avatar';
 
 const VIEW_META = {
   'credit-usage': { title: 'Credit Usage', subtitle: 'Where AI credits are spent — by department, tool and user — and how much is lost to failed work.' },
@@ -28,7 +29,7 @@ const VIEW_META = {
 const UserCell = ({ row }) => (
   <span className="rpt-user-cell">
     {row.avatar
-      ? <img className="rpt-user-av" src={row.avatar} alt="" />
+      ? <img className="rpt-user-av" src={normalizeAvatarSrc(row.avatar)} alt="" />
       : <span className="rpt-user-av">{initialsOf(row.name)}</span>}
     <span>{row.name}</span>
   </span>

@@ -267,8 +267,12 @@ function isGoogleLoginCredential(credential) {
 
 function descriptorText(element) {
   const parts = [
-    element?.innerText,
-    element?.textContent,
+    // The text a person sees. textContent also holds hidden text: Claude's
+    // "Continue with email" button carries a hidden "Continue with SSO" label
+    // for its SSO mode, and that "sso" made the button look like an SSO one
+    // to skip (2026-11: "continue button not found"). textContent only when
+    // nothing is rendered (e.g. an icon-only button).
+    normalizeText(element?.innerText) || element?.textContent,
     element?.value,
     element?.getAttribute?.('aria-label'),
     element?.getAttribute?.('title'),
@@ -386,15 +390,104 @@ function looksLikeWaitingForEmail() {
     'we sent a login link',
     'email me a login link',
     'open the link in your email',
+    // Claude's wording since 2026-11: "To continue, click the link sent to
+    // <email>" with "Enter verification code / Resend email / Use a different
+    // email" below it.
+    'click the link sent to',
+    'enter verification code',
+    'resend email',
   ].some((phrase) => text.includes(phrase));
 }
 
 function findContinueButton() {
   return findActionByText({
-    exact: ['continue', 'email me a login link', 'send link', 'send sign in link'],
+    exact: ['continue', 'continue with email', 'email me a login link', 'send link', 'send sign in link'],
     partial: ['continue', 'email me a login link', 'send link', 'send sign in link', 'email me a secure link'],
     exclude: ['google', 'apple', 'github', 'enterprise', 'sso'],
   });
+}
+
+function extensionVersion() {
+  try {
+    return chrome.runtime.getManifest().version;
+  } catch {
+    // The extension was reloaded while this page stayed open: this copy of
+    // the script is orphaned and the page must be reloaded to get the new one.
+    return 'old - reload this page';
+  }
+}
+
+let continueDiagnosticsLogged = false;
+
+// When no continue button is found, log once what the script can see around
+// the email box (no email or other values), so the cause is visible in the
+// page's DevTools console: [RMW Claude Auto Login] continue button diagnostics.
+function logContinueButtonDiagnostics(emailInput) {
+  if (continueDiagnosticsLogged) return;
+  continueDiagnosticsLogged = true;
+  try {
+    const card = emailInput.closest('form') || emailInput.parentElement?.parentElement?.parentElement || document.body;
+    const describe = (element) => {
+      const rect = element.getBoundingClientRect();
+      return {
+        tag: element.tagName.toLowerCase(),
+        type: element.getAttribute('type'),
+        role: element.getAttribute('role'),
+        text: normalizeText(element.innerText || element.textContent).slice(0, 40),
+        disabled: isDisabled(element),
+        visible: isVisible(element),
+        size: `${Math.round(rect.width)}x${Math.round(rect.height)}`,
+        afterEmailBox: Boolean(emailInput.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING),
+      };
+    };
+    const clickable = Array.from(card.querySelectorAll('button, a, input:not([type="email"]), [role], [tabindex]'))
+      .slice(0, 20).map(describe);
+    const shadowHosts = Array.from(document.querySelectorAll('*')).filter((element) => element.shadowRoot).length;
+    console.warn('[RMW Claude Auto Login] continue button diagnostics', {
+      version: extensionVersion(),
+      url: window.location.pathname,
+      emailBoxInForm: Boolean(emailInput.closest('form')),
+      emailBoxInShadowDom: emailInput.getRootNode() !== document,
+      shadowHosts,
+      iframes: document.querySelectorAll('iframe').length,
+      clickableNearEmailBox: clickable,
+    });
+  } catch (error) {
+    console.warn('[RMW Claude Auto Login] diagnostics failed', error);
+  }
+}
+
+const OTHER_SIGN_IN_WORDS = ['google', 'apple', 'github', 'microsoft', 'enterprise', 'sso', 'download', 'cookie'];
+
+// The button that submits the email box itself, found by where it sits rather
+// than by its wording: the submit button of the input's form, or else the
+// first button after the input inside its card. Used when findContinueButton
+// (text search) finds nothing, e.g. the label changed or the button is not a
+// plain <button>. `includeDisabled` is for telling "not there" from "there but
+// not enabled yet".
+function findEmailSubmitButton(emailInput, { includeDisabled = false } = {}) {
+  if (!emailInput) return null;
+  const usable = (element) => isVisible(element) && (includeDisabled || !isDisabled(element))
+    && !OTHER_SIGN_IN_WORDS.some((word) => descriptorText(element).includes(word));
+  const selector = `${ACTION_SELECTORS.join(',')},[type="submit"],[tabindex="0"][class*="button" i]`;
+
+  const form = emailInput.closest('form');
+  if (form) {
+    const submit = Array.from(form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])'))
+      .find(usable);
+    if (submit) return submit;
+  }
+
+  let container = emailInput.parentElement;
+  for (let depth = 0; container && depth < 6; depth += 1, container = container.parentElement) {
+    const after = Array.from(container.querySelectorAll(selector)).filter((element) => (
+      // eslint-disable-next-line no-bitwise
+      emailInput.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING
+    ) && !element.contains(emailInput));
+    const match = after.find(usable);
+    if (match) return match;
+  }
+  return null;
 }
 
 function findGoogleOptionAction() {
@@ -727,9 +820,37 @@ function submitClaudeEmail(emailInput) {
     setInputValue(emailInput, STATE.credential.loginIdentifier);
   }
 
-  const continueButton = findContinueButton();
+  const continueButton = findContinueButton() || findEmailSubmitButton(emailInput);
   if (!continueButton) {
-    setStatus('Email filled, continue button not found');
+    // Say which it is: the button exists but the page has not enabled it
+    // yet (try again shortly), or there is no such button at all.
+    if (findEmailSubmitButton(emailInput, { includeDisabled: true })) {
+      setStatus(`Email filled, waiting for the continue button to be enabled (v${extensionVersion()})`);
+      scheduleAttempt(1200);
+      return true;
+    }
+    logContinueButtonDiagnostics(emailInput);
+    // Last resort: submit the email box's own form, as pressing Enter would.
+    const form = emailInput.closest('form');
+    const now = Date.now();
+    if (form && typeof form.requestSubmit === 'function' && canActNow() && now - STATE.lastSubmitAt >= 3000) {
+      markActionTaken();
+      STATE.lastSubmitAt = now;
+      STATE.emailSubmittedAt = now;
+      persistEmailSubmittedAt();
+      setStatus(`Email filled, submitting the sign-in form (v${extensionVersion()})`);
+      window.setTimeout(() => {
+        try { form.requestSubmit(); } catch {}
+      }, 250);
+      scheduleAttempt(800);
+      return true;
+    }
+    // Just submitted: the page is still switching to "check your email", so
+    // don't report the (now irrelevant) button as missing.
+    setStatus(STATE.emailSubmittedAt && now - STATE.emailSubmittedAt < 15000
+      ? `Email submitted, waiting for Claude (v${extensionVersion()})`
+      : `Email filled, continue button not found (v${extensionVersion()})`);
+    scheduleAttempt(2000);
     return true;
   }
 

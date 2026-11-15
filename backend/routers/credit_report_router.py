@@ -146,6 +146,12 @@ def credit_report_options(
     return {"success": True, "dashboardUrl": public_dashboard_url(), **load_options(db)}
 
 
+# Home's spend cards (allowStale): a report up to this old is shown at once
+# while a fresh one is built in the background. The Usage & Spend page
+# itself never takes a stale report: it says "Live" and refreshes itself.
+LIVE_SHEET_STALE_SECONDS = 15 * 60
+
+
 @router.get("/live-sheet")
 def credit_report_live_sheet(
     start: Optional[str] = Query(None, description="YYYY-MM-DD"),
@@ -160,6 +166,8 @@ def credit_report_live_sheet(
     excludeTestAccounts: bool = Query(False),
     limit: int = Query(800, ge=50, le=3000),
     fresh: bool = Query(False, description="Skip a report finished in the last few seconds (Refresh)"),
+    allowStale: bool = Query(False, description="Home: a report up to LIVE_SHEET_STALE_SECONDS old is "
+                                                "returned at once and rebuilt in the background"),
     db: Session = Depends(get_operational_db),
     _: User = Depends(require_credit_report_access),
 ):
@@ -178,20 +186,33 @@ def credit_report_live_sheet(
     build_limit = limit if scan else max(limit, 800)
     key = (start_iso, end_iso, department, user, tool, client, tuple(accounts), outputType, search,
            excludeTestAccounts, build_limit)
-    payload = shared_build(key, lambda: build_live_sheet(
-        db,
-        start=start_iso,
-        end=end_iso,
-        department=department,
-        user_id=user,
-        tool=tool,
-        client=client,
-        accounts=accounts,
-        output_type=outputType,
-        search=search,
-        exclude_test_accounts=excludeTestAccounts,
-        log_limit=build_limit,
-    ), fresh=fresh)
+
+    def build() -> dict:
+        # Its own session: with allowStale the build may run in the
+        # background, after this request's session has closed.
+        build_db = OperationalSessionLocal()
+        try:
+            return build_live_sheet(
+                build_db,
+                start=start_iso,
+                end=end_iso,
+                department=department,
+                user_id=user,
+                tool=tool,
+                client=client,
+                accounts=accounts,
+                output_type=outputType,
+                search=search,
+                exclude_test_accounts=excludeTestAccounts,
+                log_limit=build_limit,
+            )
+        finally:
+            build_db.rollback()
+            build_db.close()
+
+    # Hand the auth check's connection back before the long build.
+    db.close()
+    payload = shared_build(key, build, fresh=fresh, stale=LIVE_SHEET_STALE_SECONDS if allowStale else 0.0)
     if limit >= build_limit:
         return payload
     return {**payload, "sheets": {**payload["sheets"], "log": payload["sheets"]["log"][:limit]}}

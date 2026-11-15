@@ -1,7 +1,5 @@
 import os
 import re
-import threading
-import time
 from datetime import date, datetime, timedelta
 from typing import Optional
 from uuid import uuid4
@@ -13,7 +11,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from database_config import get_operational_db
+from database_config import OperationalSessionLocal, get_operational_db
+from utils.avatar_urls import avatar_url
 from models_new import (
     GenerationCollectionMember,
     GenerationProject,
@@ -96,7 +95,7 @@ def _serialize_generation_row(
 ) -> dict:
     payload = generation.to_dict()
     payload["ownerName"] = owner.name if owner else None
-    payload["ownerAvatar"] = owner.avatar if owner else None
+    payload["ownerAvatar"] = avatar_url(owner.avatar) if owner else None
     payload["ownerDepartment"] = owner.department if owner else None
     payload["projectName"] = project.name if project else None
     payload["tags"] = tags or []
@@ -155,19 +154,26 @@ def list_ungrouped_generations(
 
 
 # The /filters payload is the same for every signed-in user and changes
-# slowly, but building it scans every Kling row. One build is shared by all
-# callers for FILTER_OPTIONS_TTL_SECONDS, and callers arriving while it is
-# being built wait for it instead of starting their own scan.
+# slowly, but building it scans every Kling row (~10 s in production). One
+# build is shared by all callers (callers arriving while it is being built
+# wait for it), reused for FILTER_OPTIONS_TTL_SECONDS, and after that served
+# at once while a fresh one is built in the background, for up to
+# FILTER_OPTIONS_STALE_SECONDS: only the first visit after a quiet half hour
+# waits for a build. The counts beside the dropdown options may lag a little.
 FILTER_OPTIONS_TTL_SECONDS = 60
-_filter_options_cache = {"at": 0.0, "payload": None}
-_filter_options_build_lock = threading.Lock()
+FILTER_OPTIONS_STALE_SECONDS = 30 * 60
+_FILTER_OPTIONS_KEY = ("kling-generation-filter-options",)
 
 
-def _cached_filter_options() -> Optional[dict]:
-    hit = _filter_options_cache
-    if hit["payload"] is not None and time.monotonic() - hit["at"] < FILTER_OPTIONS_TTL_SECONDS:
-        return hit["payload"]
-    return None
+def _build_generation_filters_own_session() -> dict:
+    # Its own session: the build may run in the background after the
+    # request's session has closed.
+    build_db = OperationalSessionLocal()
+    try:
+        return _build_generation_filters(build_db)
+    finally:
+        build_db.rollback()
+        build_db.close()
 
 
 @router.get("/filters")
@@ -175,18 +181,14 @@ def get_generation_filters(
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(require_user),
 ):
-    payload = _cached_filter_options()
-    if payload is not None:
-        return payload
-    # Hand the auth check's connection back before possibly waiting on another
-    # request's build; the session reconnects on its next query if we build.
+    # Imported here: utils.credit_report's package imports reach back into
+    # report modules that are not safe to load at this router's import time.
+    from utils.credit_report.live_cache import shared_build
+
+    # Hand the auth check's connection back before possibly waiting on a build.
     db.close()
-    with _filter_options_build_lock:
-        payload = _cached_filter_options()
-        if payload is None:
-            payload = _build_generation_filters(db)
-            _filter_options_cache.update(at=time.monotonic(), payload=payload)
-    return payload
+    return shared_build(_FILTER_OPTIONS_KEY, _build_generation_filters_own_session,
+                        ttl=FILTER_OPTIONS_TTL_SECONDS, stale=FILTER_OPTIONS_STALE_SECONDS)
 
 
 def _kling_account_and_stats(db: Session):
@@ -681,6 +683,11 @@ def apply_kling_filters(query, f: KlingFilterParams):
     return query
 
 
+# The metadata fields a search result keeps (the card, and the drawer until
+# its own GET /{id} returns the full record).
+SEARCH_CARD_METADATA_KEYS = ("klingAccountLabel", "adminCredits", "adminVideo", "crossUserDuplicate", "source")
+
+
 @router.get("/search")
 def search_generations(
     filters: KlingFilterParams = Depends(),
@@ -724,12 +731,19 @@ def search_generations(
 
     tags_map = _tags_by_generation_id(db, [generation.id for generation, _owner, _project in rows])
 
+    # A card does not need the capture diagnostics in metadata (~30 KB a
+    # row); the drawer reloads the full record from GET /{id}. (The owner's
+    # photo is a short link, see _serialize_generation_row.)
+    data = []
+    for generation, owner, project in rows:
+        row = _serialize_generation_row(generation, owner, project, tags_map.get(generation.id))
+        meta = row.get("metadata") or {}
+        row["metadata"] = {k: meta[k] for k in SEARCH_CARD_METADATA_KEYS if k in meta}
+        data.append(row)
+
     return {
         "success": True,
-        "data": [
-            _serialize_generation_row(generation, owner, project, tags_map.get(generation.id))
-            for generation, owner, project in rows
-        ],
+        "data": data,
         "summary": summary,
         "pagination": {
             "limit": resolved_limit,
@@ -812,7 +826,7 @@ def list_generation_users_directory(
         data.append({
             "userId": user.id,
             "name": user.name,
-            "avatar": user.avatar,
+            "avatar": avatar_url(user.avatar),
             "department": user.department,
             "totalGenerations": total,
             "imageCount": total - video_count,
@@ -894,7 +908,7 @@ def get_generation_user_profile(
         "data": {
             "userId": user.id,
             "name": user.name,
-            "avatar": user.avatar,
+            "avatar": avatar_url(user.avatar),
             "department": user.department,
             "totalGenerations": total,
             "imageCount": total - video_count,
@@ -956,7 +970,7 @@ def get_generation_analytics(
         .all()
     )
     top_users = [
-        {"userId": uid, "name": name, "avatar": avatar, "count": int(count)}
+        {"userId": uid, "name": name, "avatar": avatar_url(avatar), "count": int(count)}
         for uid, name, avatar, count in top_users_rows
     ]
 

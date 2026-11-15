@@ -329,6 +329,11 @@ def list_generations(
     )
     items, total = freepik_queries.list_generations(db, filters=filters, limit=limit, offset=offset)
     data = freepik_queries.attach_owner_summaries(db, [item.to_dict() for item in items])
+    # The cards never read the raw capture payloads (~4 KB a row); the detail
+    # panel loads them with GET /generations/{id}.
+    for row in data:
+        row.pop("metadata", None)
+        row.pop("sourceMetadata", None)
     return GenerationListOut(
         data=data,
         pagination=PaginationOut(limit=limit, offset=offset, total=total),

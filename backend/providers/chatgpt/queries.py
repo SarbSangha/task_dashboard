@@ -46,6 +46,7 @@ from providers.chatgpt.models import (
     ConversationResponse,
 )
 from models_new import User
+from utils.avatar_urls import avatar_url
 from utils.datetime_utils import serialize_utc_datetime
 
 # Event types that make up a conversation's chat flow (as opposed to lifecycle
@@ -679,7 +680,7 @@ def list_users(
                 "name": user.name if user else f"User #{row.user_id}",
                 "email": user.email if user else None,
                 "department": user.department if user else None,
-                "avatar": user.avatar if user else None,
+                "avatar": avatar_url(user.avatar) if user else None,
                 "conversationsCount": row.conversation_count,
                 "eventCount": row.event_count,
                 "messagesCount": prompts + responses,
@@ -766,7 +767,7 @@ def get_user_detail(db: Session, user_id: int) -> Optional[dict]:
         "name": user.name,
         "email": user.email,
         "department": user.department,
-        "avatar": user.avatar,
+        "avatar": avatar_url(user.avatar),
         "conversationsCount": len(conv_map),
         "messagesCount": prompts_total + responses_total,
         "promptsCount": prompts_total,

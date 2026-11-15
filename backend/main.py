@@ -62,6 +62,8 @@ from routers import activity_router
 from routers import admin_router
 from routers import buffer_router
 from routers import clients_router
+from routers import avatar_router
+from routers import state_machines_router
 from routers import groups_router
 from routers import direct_messages_router
 from routers import it_tools_router
@@ -814,6 +816,17 @@ def global_exception_handler(request: Request, exc: Exception):
 # ==================== REGISTER ROUTERS ====================
 # Authentication & User Management
 app.include_router(auth_router.router)
+# Profile photos by short link (utils/avatar_urls.py)
+app.include_router(avatar_router.router)
+# Declared lifecycles and what broke them (backend/state_machines/)
+app.include_router(state_machines_router.router)
+try:
+    # Observe only: logs writes a declared state machine does not allow,
+    # blocks none (see state_machines/observe.py). Must never stop startup.
+    import state_machines
+    state_machines.install()
+except Exception as exc:  # noqa: BLE001
+    _safe_print(f"State machine observer not installed: {exc}")
 
 # Task Management
 app.include_router(tasks_router)

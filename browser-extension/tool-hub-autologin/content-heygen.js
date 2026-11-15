@@ -27,6 +27,7 @@ const STATE = {
   passwordSavingSuppressed: false,
   passwordSavingRestoreTimer: null,
   passwordSwitchTimer: null,
+  launchKeepAliveTimer: null,
   status: 'Waiting for HeyGen login form',
 };
 
@@ -971,12 +972,42 @@ async function loadLaunchState() {
   STATE.launchPrepared = Boolean(response?.ok && response.authorized && response.prepared);
 }
 
+// HeyGen is a single-page app, so this script usually checks the launch only
+// once. But a real page load (refresh, a HeyGen link opened in a new tab,
+// HeyGen's own reload) checks it again, against the launch's 20-minute
+// dashboard ticket. Nothing renewed that ticket, so a user signed in for more
+// than 20 minutes looked like an unauthorized visit on the next page load:
+// enforceDashboardOnlyAccess wiped the HeyGen cookies and every HeyGen tab
+// was signed out mid-use (reported 2026-11-13). Same fix as Freepik, Semrush
+// and Figma: once signed in, keep renewing this tab's launch while it is
+// open. It only extends a launch that is still valid, so a tab that was
+// never opened from the dashboard still gets nothing.
+const LAUNCH_KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000;
+
+function startLaunchKeepAlive() {
+  if (STATE.launchKeepAliveTimer) return;
+  const extend = () => {
+    try {
+      chrome.runtime.sendMessage({ type: 'TOOL_HUB_EXTEND_SIGNED_IN_LAUNCH', toolSlug: TOOL_SLUG }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {
+      // Extension reloaded while this page stayed open: nothing to renew.
+    }
+  };
+  extend();
+  STATE.launchKeepAliveTimer = window.setInterval(extend, LAUNCH_KEEPALIVE_INTERVAL_MS);
+}
+
+// `reason` lands in the extension's session-wipe log (rmw_session_wipe_log),
+// so a reported logout can be traced to the rule that caused it.
 async function clearToolSession(options = {}) {
   clearPageStorage();
   await sendRuntimeMessage({
     type: 'TOOL_HUB_CLEAR_TOOL_SESSION',
     toolSlug: TOOL_SLUG,
     preserveLaunch: Boolean(options.preserveLaunch),
+    reason: options.reason || 'heygen_content_script',
   });
 }
 
@@ -985,7 +1016,7 @@ async function enforceDashboardOnlyAccess() {
   releasePasswordSavingSuppressed(0);
 
   if (!isLoginPage()) {
-    await clearToolSession();
+    await clearToolSession({ reason: 'heygen_page_without_dashboard_launch' });
     window.sessionStorage.setItem(BLOCKED_NOTICE_KEY, '1');
     window.location.replace(LOGIN_URL);
     return false;
@@ -1009,7 +1040,7 @@ async function ensureFreshLaunchSession() {
     return true;
   }
 
-  await clearToolSession({ preserveLaunch: true });
+  await clearToolSession({ preserveLaunch: true, reason: 'heygen_fresh_launch' });
   const preparedResponse = await sendRuntimeMessage({
     type: 'TOOL_HUB_MARK_FRESH_SESSION_PREPARED',
     toolSlug: TOOL_SLUG,
@@ -1385,6 +1416,7 @@ function attemptFill() {
 
   if (looksLikeAuthenticatedWorkspace()) {
     debugLog('attemptFill EXIT looks authenticated');
+    startLaunchKeepAlive();
     stopAutomation('Signed in successfully');
     return;
   }

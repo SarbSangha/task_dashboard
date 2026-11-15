@@ -5,6 +5,7 @@ import { chatgptCaptureAPI } from '../../../../../../services/api';
 import { useElementSize } from '../../../../../../hooks/useElementSize';
 import { useDebouncedValue } from './useDebouncedValue';
 import { formatCount, formatRelativeTime, getHealthStatusMeta, normalizeApiError } from './chatgptCaptureUtils';
+import { normalizeAvatarSrc } from '../../../../../../utils/avatar';
 
 const USER_PAGE_SIZE = 20;
 const USER_CARD_HEIGHT = 140;
@@ -56,7 +57,7 @@ function UserCard({ ariaAttributes, index, style, users, selectedUserId, onSelec
       >
         <div className="chatgpt-capture-user-card-avatar" aria-hidden="true">
           {user.avatar ? (
-            <img src={user.avatar} alt="" />
+            <img src={normalizeAvatarSrc(user.avatar)} alt="" />
           ) : (
             <span>{initialsFor(user.name)}</span>
           )}

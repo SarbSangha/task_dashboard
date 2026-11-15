@@ -72,6 +72,7 @@ export const AuthProvider = ({ children }) => {
   const activity = useActivityTracker({
     enabled: !!user,
     onAuthFailure: handleActivityAuthFailure,
+    userId: user?.id,
   });
 
   // Check authentication on mount

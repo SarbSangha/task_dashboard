@@ -15,11 +15,12 @@ import DataTable from '../primitives/DataTable';
 import KlingAccountsPanel from './KlingAccountsPanel';
 import { formatNumber, formatFull, formatDayLabel, formatHour, initialsOf } from '../utils/format';
 import { chartClick as rawChartClick } from '../utils/chartClick';
+import { normalizeAvatarSrc } from '../../../utils/avatar';
 
 const UserCell = ({ row }) => (
   <span className="rpt-user-cell">
     {row.avatar
-      ? <img className="rpt-user-av" src={row.avatar} alt="" />
+      ? <img className="rpt-user-av" src={normalizeAvatarSrc(row.avatar)} alt="" />
       : <span className="rpt-user-av">{initialsOf(row.name)}</span>}
     <span>{row.name}</span>
   </span>

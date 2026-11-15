@@ -137,11 +137,17 @@ export default function KlingTab({ isActive, searchInput = '', onFiltersChange }
   useEffect(() => {
     if (!isActive || subView !== 'all' || filtersInvalid) return undefined;
     let cancelled = false;
+    // A filter change drops the previous search's download instead of
+    // letting it finish in the background.
+    const controller = new AbortController();
     setLoading(true);
     setLoadError('');
     (async () => {
       try {
-        const response = await generationRecordsAPI.search(buildSearchParams(0), { timeout: REQUEST_TIMEOUT_MS });
+        const response = await generationRecordsAPI.search(buildSearchParams(0), {
+          timeout: REQUEST_TIMEOUT_MS,
+          signal: controller.signal,
+        });
         if (cancelled) return;
         const rows = Array.isArray(response?.data) ? response.data : [];
         setGenerations(rows);
@@ -159,6 +165,7 @@ export default function KlingTab({ isActive, searchInput = '', onFiltersChange }
     })();
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [isActive, subView, buildSearchParams, filtersInvalid]);
 

@@ -1,48 +1,89 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { activityAPI } from '../services/api';
+import {
+  STATUS,
+  STATUS_RETRY_MS,
+  advanceClock,
+  clockCounters,
+  heartbeatDue,
+  makeDeviceId,
+  normalizeClock,
+  offsetFromServer,
+  otherTabsAlive,
+  removeTab,
+  statusToPost,
+  touchTab,
+  DEVICE_ID_PATTERN,
+} from '../utils/activityClock';
 
-const IDLE_TIMEOUT_MS = 5 * 60 * 1000;
-const HEARTBEAT_MS = 30 * 1000;
-const HEARTBEAT_MIN_GAP_MS = 25 * 1000;
+// How the counting works (one clock per browser, shared by all dashboard
+// tabs, kept across reloads) is described in utils/activityClock.js.
+
+const TICK_MS = 1000;
+// Heartbeats carry running totals, so a longer gap loses no accuracy. One per
+// browser, not per tab. Not longer than 40 s: presence (direct messages,
+// groups, the activity "active now" count) treats last_seen older than 90 s
+// as offline, so even one missed heartbeat (80 s) must stay inside that.
+const HEARTBEAT_MS = 40 * 1000;
+const HEARTBEAT_MIN_GAP_MS = 35 * 1000;
 const THROTTLE_MS = 5 * 1000;
-const HEARTBEAT_LEADER_KEY = 'rmw_activity_heartbeat_leader_v1';
-const HEARTBEAT_LEADER_TTL_MS = 45 * 1000;
+const TAB_CHECK_IN_MS = 5 * 1000;
 const ACTIVITY_AUTH_BLOCK_KEY = 'rmw_activity_auth_block_until_v1';
 const ACTIVITY_AUTH_BLOCK_MS = 60 * 1000;
 const START_SESSION_DELAY_MS = 2500;
-
-const STATUS = {
-  ACTIVE: 'ACTIVE',
-  IDLE: 'IDLE',
-  AWAY: 'AWAY',
-  OFFLINE: 'OFFLINE',
-};
+const CLOCK_KEY_PREFIX = 'rmw_activity_clock_v2:';
+const TABS_KEY_PREFIX = 'rmw_activity_tabs_v2:';
+const DEVICE_KEY = 'rmw_activity_device_v1';
+// The per-tab leader lock the previous version used; removed on start.
+const OLD_LEADER_KEY = 'rmw_activity_heartbeat_leader_v1';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
-export default function useActivityTracker({ enabled, onAuthFailure }) {
+// Throws only when storage itself is unavailable; an unreadable value is
+// treated as missing (the clock then starts fresh) rather than as broken
+// storage.
+function readJson(key) {
+  const raw = localStorage.getItem(key);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export default function useActivityTracker({ enabled, onAuthFailure, userId }) {
   const [status, setStatus] = useState(STATUS.ACTIVE);
   const [loginTime, setLoginTime] = useState(null);
   const [activeTime, setActiveTime] = useState(0);
   const [idleTime, setIdleTime] = useState(0);
   const [awayTime, setAwayTime] = useState(0);
 
+  const userKey = `${userId ?? 'anon'}`;
+  const userKeyRef = useRef(userKey);
+  userKeyRef.current = userKey;
+  // Read in the effect cleanup: false there means the user logged out.
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+
   const lastInteractionRef = useRef(Date.now());
-  const lastTickRef = useRef(Date.now());
   const statusRef = useRef(STATUS.ACTIVE);
-  const activeTimeRef = useRef(0);
-  const idleTimeRef = useRef(0);
-  const awayTimeRef = useRef(0);
   const startedRef = useRef(false);
   const lastActivitySignalRef = useRef(0);
-  const lastServerSyncAtRef = useRef(0);
   const heartbeatBackoffUntilRef = useRef(0);
   const heartbeatInFlightRef = useRef(false);
   const heartbeatIntervalRef = useRef(null);
   const timerIntervalRef = useRef(null);
   const serverSessionStartedRef = useRef(false);
   const authFailedRef = useRef(false);
+  const lastTabCheckInRef = useRef(0);
   const tabIdRef = useRef(`tab-${Math.random().toString(36).slice(2)}-${Date.now()}`);
+  // Fallbacks when localStorage is unavailable (blocked, private mode, full):
+  // the tab then counts on its own, like before, and reports as its own device.
+  const storageBrokenRef = useRef(false);
+  const memoryClockRef = useRef(null);
+  const memoryTabsRef = useRef({});
+  const deviceIdRef = useRef(null);
 
   const markAuthFailed = useCallback(() => {
     authFailedRef.current = true;
@@ -66,87 +107,118 @@ export default function useActivityTracker({ enabled, onAuthFailure }) {
     }
   }, []);
 
-  const isHeartbeatLeader = useCallback(() => {
+  const getDeviceId = useCallback(() => {
+    if (deviceIdRef.current) return deviceIdRef.current;
+    let id = null;
     try {
-      const raw = localStorage.getItem(HEARTBEAT_LEADER_KEY);
-      if (!raw) return false;
-      const parsed = JSON.parse(raw);
-      if (!parsed?.tabId || !parsed?.expiresAt) return false;
-      if (Date.now() > Number(parsed.expiresAt)) return false;
-      return parsed.tabId === tabIdRef.current;
+      id = localStorage.getItem(DEVICE_KEY);
+      if (!id || !DEVICE_ID_PATTERN.test(id)) {
+        id = makeDeviceId();
+        localStorage.setItem(DEVICE_KEY, id);
+      }
     } catch {
-      return false;
+      id = makeDeviceId(); // this page only
+    }
+    deviceIdRef.current = id;
+    return id;
+  }, []);
+
+  // `forUser` defaults to the current user; the effect cleanup passes the
+  // user it started for, because on logout the current one is already gone.
+  const loadClock = useCallback((now, forUser = userKeyRef.current) => {
+    let raw = memoryClockRef.current;
+    if (!storageBrokenRef.current) {
+      try {
+        raw = readJson(`${CLOCK_KEY_PREFIX}${forUser}`);
+      } catch {
+        storageBrokenRef.current = true;
+      }
+    }
+    return normalizeClock(raw, forUser, now);
+  }, []);
+
+  const saveClock = useCallback((clock) => {
+    memoryClockRef.current = clock;
+    if (storageBrokenRef.current) return;
+    try {
+      localStorage.setItem(`${CLOCK_KEY_PREFIX}${clock.userKey}`, JSON.stringify(clock));
+    } catch {
+      storageBrokenRef.current = true;
     }
   }, []);
 
-  const tryAcquireHeartbeatLeadership = useCallback(() => {
-    const now = Date.now();
-    const next = {
-      tabId: tabIdRef.current,
-      expiresAt: now + HEARTBEAT_LEADER_TTL_MS,
-    };
-
+  const loadTabs = useCallback((forUser = userKeyRef.current) => {
+    if (storageBrokenRef.current) return memoryTabsRef.current;
     try {
-      const raw = localStorage.getItem(HEARTBEAT_LEADER_KEY);
-      if (!raw) {
-        localStorage.setItem(HEARTBEAT_LEADER_KEY, JSON.stringify(next));
-        return true;
-      }
-
-      const current = JSON.parse(raw);
-      const expired = !current?.expiresAt || now > Number(current.expiresAt);
-      const mine = current?.tabId === tabIdRef.current;
-
-      if (expired || mine) {
-        localStorage.setItem(HEARTBEAT_LEADER_KEY, JSON.stringify(next));
-        return true;
-      }
-
-      return false;
+      return readJson(`${TABS_KEY_PREFIX}${forUser}`) || {};
     } catch {
-      return true;
+      return memoryTabsRef.current;
     }
   }, []);
 
-  const releaseHeartbeatLeadership = useCallback(() => {
+  const saveTabs = useCallback((tabs, forUser = userKeyRef.current) => {
+    memoryTabsRef.current = tabs;
+    if (storageBrokenRef.current) return;
     try {
-      const raw = localStorage.getItem(HEARTBEAT_LEADER_KEY);
-      if (!raw) return;
-      const current = JSON.parse(raw);
-      if (current?.tabId === tabIdRef.current) {
-        localStorage.removeItem(HEARTBEAT_LEADER_KEY);
-      }
+      localStorage.setItem(`${TABS_KEY_PREFIX}${forUser}`, JSON.stringify(tabs));
     } catch {
-      // no-op
+      // the in-memory copy is enough for this tab
     }
   }, []);
 
-  const sessionDuration = useMemo(() => {
-    if (!loginTime) return 0;
-    return Math.max(0, Math.floor((Date.now() - loginTime) / 1000));
-  }, [loginTime, activeTime, idleTime, awayTime]);
+  const canTalkToServer = useCallback(() => (
+    !authFailedRef.current && !isActivityBlockedByAuth()
+  ), [isActivityBlockedByAuth]);
 
-  const syncStatus = useCallback(async (nextStatus) => {
-    if (!enabled) return;
-    if (authFailedRef.current) return;
-    if (isActivityBlockedByAuth()) return;
-    if (statusRef.current === nextStatus) return;
-    statusRef.current = nextStatus;
-    setStatus(nextStatus);
+  const sendStatus = useCallback(async (nextStatus) => {
     try {
-      await activityAPI.updateStatus({
-        status: nextStatus,
-        timestamp: new Date().toISOString(),
-      });
-      lastServerSyncAtRef.current = Date.now();
+      await activityAPI.updateStatus({ status: nextStatus, timestamp: new Date().toISOString() });
     } catch (error) {
       if (error?.response?.status === 401) {
         markAuthFailed();
         return;
       }
+      // Let a later tick (from any tab) retry, but not before STATUS_RETRY_MS.
+      const now = Date.now();
+      const latest = loadClock(now);
+      if (latest.postedStatus === nextStatus) {
+        saveClock({ ...latest, postedStatus: null, statusRetryAt: now + STATUS_RETRY_MS });
+      }
       console.warn('Activity status sync failed:', error?.message || error);
     }
-  }, [enabled, markAuthFailed, isActivityBlockedByAuth]);
+  }, [loadClock, saveClock, markAuthFailed]);
+
+  // Count the time since the last tick into the shared clock, update this
+  // tab's display, and send a status change if the browser's status changed.
+  const tick = useCallback(() => {
+    const now = Date.now();
+    const clock = advanceClock(loadClock(now), {
+      now,
+      visible: document.visibilityState === 'visible',
+      lastInteractionAt: lastInteractionRef.current,
+    });
+
+    const toPost = serverSessionStartedRef.current && canTalkToServer() ? statusToPost(clock, now) : null;
+    saveClock(toPost ? { ...clock, postedStatus: toPost } : clock);
+    if (toPost) void sendStatus(toPost);
+
+    if (now - lastTabCheckInRef.current >= TAB_CHECK_IN_MS) {
+      lastTabCheckInRef.current = now;
+      saveTabs(touchTab(loadTabs(), tabIdRef.current, now));
+    }
+
+    statusRef.current = clock.bucket;
+    setStatus(clock.bucket);
+    setActiveTime(Math.floor(clock.active));
+    setIdleTime(Math.floor(clock.idle));
+    setAwayTime(Math.floor(clock.away));
+    return clock;
+  }, [loadClock, saveClock, loadTabs, saveTabs, sendStatus, canTalkToServer]);
+
+  const sessionDuration = useMemo(() => {
+    if (!loginTime) return 0;
+    return Math.max(0, Math.floor((Date.now() - loginTime) / 1000));
+  }, [loginTime, activeTime, idleTime, awayTime]);
 
   const onUserActivity = useCallback(() => {
     if (!enabled) return;
@@ -154,22 +226,39 @@ export default function useActivityTracker({ enabled, onAuthFailure }) {
     if (now - lastActivitySignalRef.current < THROTTLE_MS) return;
     lastActivitySignalRef.current = now;
     lastInteractionRef.current = now;
+    // Coming back from idle: report ACTIVE now rather than on the next tick.
     if (document.visibilityState === 'visible' && statusRef.current !== STATUS.ACTIVE) {
-      void syncStatus(STATUS.ACTIVE);
+      tick();
     }
-  }, [enabled, syncStatus]);
+  }, [enabled, tick]);
+
+  // The browser's final counters, sent when the last dashboard tab closes.
+  const endSessionPayload = useCallback((clock) => ({
+    status: STATUS.OFFLINE,
+    timestamp: new Date().toISOString(),
+    device_id: getDeviceId(),
+    ...clockCounters(clock),
+  }), [getDeviceId]);
+
+  // Leaves the tab registry; true when no other dashboard tab of this
+  // browser is still open (only then does closing end the session).
+  const leaveAndCheckLast = useCallback((forUser = userKeyRef.current) => {
+    const now = Date.now();
+    const tabs = removeTab(loadTabs(forUser), tabIdRef.current);
+    saveTabs(tabs, forUser);
+    return !otherTabsAlive(tabs, tabIdRef.current, now);
+  }, [loadTabs, saveTabs]);
 
   const flushEndSessionBeacon = useCallback(() => {
     if (!enabled || !startedRef.current) return;
-    if (authFailedRef.current) return;
-    if (isActivityBlockedByAuth()) return;
-    const payload = JSON.stringify({
-      status: STATUS.OFFLINE,
-      timestamp: new Date().toISOString(),
-    });
-    const blob = new Blob([payload], { type: 'application/json' });
+    const clock = tick(); // count up to this moment
+    const isLastTab = leaveAndCheckLast();
+    if (!isLastTab) return;
+    if (!canTalkToServer()) return;
+    saveClock({ ...clock, postedStatus: STATUS.OFFLINE });
+    const blob = new Blob([JSON.stringify(endSessionPayload(clock))], { type: 'application/json' });
     navigator.sendBeacon(`${API_BASE}/api/activity/end-session`, blob);
-  }, [enabled, isActivityBlockedByAuth]);
+  }, [enabled, tick, leaveAndCheckLast, canTalkToServer, saveClock, endSessionPayload]);
 
   useEffect(() => {
     if (!enabled) {
@@ -178,23 +267,20 @@ export default function useActivityTracker({ enabled, onAuthFailure }) {
 
     let disposed = false;
     let startSessionTimerId = null;
+    let firstHeartbeatTimerId = null;
+    const effectUserKey = userKey;
+
+    try {
+      localStorage.removeItem(OLD_LEADER_KEY);
+    } catch {
+      // no-op
+    }
 
     const start = async () => {
       if (startedRef.current) return;
       if (isActivityBlockedByAuth()) return;
       startedRef.current = true;
-      const now = Date.now();
-      activeTimeRef.current = 0;
-      idleTimeRef.current = 0;
-      awayTimeRef.current = 0;
-      setActiveTime(0);
-      setIdleTime(0);
-      setAwayTime(0);
-      setLoginTime(now);
-      lastInteractionRef.current = now;
-      lastTickRef.current = now;
-      statusRef.current = document.visibilityState === 'hidden' ? STATUS.AWAY : STATUS.ACTIVE;
-      setStatus(statusRef.current);
+      setLoginTime(Date.now());
 
       try {
         await activityAPI.startSession();
@@ -206,6 +292,9 @@ export default function useActivityTracker({ enabled, onAuthFailure }) {
         serverSessionStartedRef.current = true;
         authFailedRef.current = false;
         startedRef.current = true;
+        // start-session sets the server status to ACTIVE.
+        saveClock({ ...loadClock(Date.now()), postedStatus: STATUS.ACTIVE });
+        if (!disposed) tick();
       } catch (error) {
         if (error?.response?.status === 401) {
           markAuthFailed();
@@ -215,63 +304,31 @@ export default function useActivityTracker({ enabled, onAuthFailure }) {
       }
     };
 
-    const tick = () => {
-      const now = Date.now();
-      const deltaSec = Math.max(0, Math.floor((now - lastTickRef.current) / 1000));
-      lastTickRef.current = now;
-      if (deltaSec <= 0) return;
-
-      const hidden = document.visibilityState === 'hidden';
-      const idle = now - lastInteractionRef.current >= IDLE_TIMEOUT_MS;
-
-      if (hidden) {
-        if (statusRef.current !== STATUS.AWAY) {
-          void syncStatus(STATUS.AWAY);
-        }
-        awayTimeRef.current += deltaSec;
-        setAwayTime(awayTimeRef.current);
-        return;
-      }
-
-      if (idle) {
-        if (statusRef.current !== STATUS.IDLE) {
-          void syncStatus(STATUS.IDLE);
-        }
-        idleTimeRef.current += deltaSec;
-        setIdleTime(idleTimeRef.current);
-        return;
-      }
-
-      if (statusRef.current !== STATUS.ACTIVE) {
-        void syncStatus(STATUS.ACTIVE);
-      }
-      activeTimeRef.current += deltaSec;
-      setActiveTime(activeTimeRef.current);
-    };
-
     const sendHeartbeat = async () => {
       if (disposed) return;
-      if (authFailedRef.current) return;
-      if (isActivityBlockedByAuth()) return;
+      if (!canTalkToServer()) return;
       if (document.visibilityState !== 'visible') return;
-      const becameLeader = tryAcquireHeartbeatLeadership();
-      if (!becameLeader && !isHeartbeatLeader()) return;
-
       const now = Date.now();
       if (heartbeatInFlightRef.current) return;
       if (now < heartbeatBackoffUntilRef.current) return;
-      if (now - lastServerSyncAtRef.current < HEARTBEAT_MIN_GAP_MS) return;
+
+      // Shared spacing: whichever visible tab gets here first sends it.
+      const clock = tick();
+      if (!heartbeatDue(clock, now, HEARTBEAT_MIN_GAP_MS)) return;
+      saveClock({ ...loadClock(now), heartbeatAt: now });
 
       heartbeatInFlightRef.current = true;
       try {
-        await activityAPI.heartbeat({
-          status: statusRef.current,
-          active_seconds: activeTimeRef.current,
-          idle_seconds: idleTimeRef.current,
-          away_seconds: awayTimeRef.current,
+        const response = await activityAPI.heartbeat({
+          status: clock.bucket || STATUS.ACTIVE,
           timestamp: new Date().toISOString(),
+          device_id: getDeviceId(),
+          ...clockCounters(clock),
         });
-        lastServerSyncAtRef.current = Date.now();
+        // Correct for a PC clock that is off, so the day matches the server's.
+        const latest = loadClock(Date.now());
+        const offsetMs = offsetFromServer(response?.serverTime, Date.now(), latest.offsetMs);
+        if (offsetMs !== latest.offsetMs) saveClock({ ...latest, offsetMs });
       } catch (error) {
         if (error?.response?.status === 401) {
           markAuthFailed();
@@ -288,13 +345,10 @@ export default function useActivityTracker({ enabled, onAuthFailure }) {
     };
 
     const handleVisibility = () => {
-      if (document.visibilityState === 'hidden') {
-        void syncStatus(STATUS.AWAY);
-      } else {
-        void tryAcquireHeartbeatLeadership();
+      if (document.visibilityState === 'visible') {
         lastInteractionRef.current = Date.now();
-        void syncStatus(STATUS.ACTIVE);
       }
+      tick();
     };
 
     const handleBeforeUnload = () => {
@@ -311,33 +365,46 @@ export default function useActivityTracker({ enabled, onAuthFailure }) {
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('beforeunload', handleBeforeUnload);
 
-    timerIntervalRef.current = window.setInterval(tick, 1000);
+    tick();
+    timerIntervalRef.current = window.setInterval(tick, TICK_MS);
     heartbeatIntervalRef.current = window.setInterval(sendHeartbeat, HEARTBEAT_MS);
-    window.setTimeout(() => {
+    firstHeartbeatTimerId = window.setTimeout(() => {
       void sendHeartbeat();
     }, 3000 + Math.floor(Math.random() * 4000));
 
     return () => {
       disposed = true;
+      const loggingOut = !enabledRef.current;
       const shouldEndServerSession = startedRef.current && serverSessionStartedRef.current && !authFailedRef.current;
       events.forEach((eventName) => window.removeEventListener(eventName, onUserActivity));
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('beforeunload', handleBeforeUnload);
       if (startSessionTimerId) window.clearTimeout(startSessionTimerId);
+      if (firstHeartbeatTimerId) window.clearTimeout(firstHeartbeatTimerId);
       if (timerIntervalRef.current) window.clearInterval(timerIntervalRef.current);
       if (heartbeatIntervalRef.current) window.clearInterval(heartbeatIntervalRef.current);
       timerIntervalRef.current = null;
       heartbeatIntervalRef.current = null;
       heartbeatInFlightRef.current = false;
       heartbeatBackoffUntilRef.current = 0;
-      lastServerSyncAtRef.current = 0;
-      releaseHeartbeatLeadership();
 
+      // Count this user's last seconds. Not via tick(): on logout the current
+      // user key is already 'anon', and tick() would count into that clock.
+      let clock = null;
       if (shouldEndServerSession) {
-        void activityAPI.endSession({
-          status: STATUS.OFFLINE,
-          timestamp: new Date().toISOString(),
-        }).catch(() => {});
+        const now = Date.now();
+        clock = advanceClock(loadClock(now, effectUserKey), {
+          now,
+          visible: document.visibilityState === 'visible',
+          lastInteractionAt: lastInteractionRef.current,
+        });
+        saveClock(clock);
+      }
+      const isLastTab = leaveAndCheckLast(effectUserKey);
+      // Logging out always ends the session; otherwise only the last tab does.
+      if (clock && (loggingOut || isLastTab)) {
+        saveClock({ ...clock, postedStatus: STATUS.OFFLINE });
+        void activityAPI.endSession(endSessionPayload(clock)).catch(() => {});
       }
       serverSessionStartedRef.current = false;
       authFailedRef.current = false;
@@ -346,7 +413,7 @@ export default function useActivityTracker({ enabled, onAuthFailure }) {
       setStatus(STATUS.OFFLINE);
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, onUserActivity, syncStatus, flushEndSessionBeacon, isHeartbeatLeader, tryAcquireHeartbeatLeadership, releaseHeartbeatLeadership, markAuthFailed]);
+  }, [enabled, userKey, onUserActivity, flushEndSessionBeacon, tick, markAuthFailed]);
 
   return {
     status,
@@ -355,9 +422,11 @@ export default function useActivityTracker({ enabled, onAuthFailure }) {
     idleTime,
     awayTime,
     sessionDuration,
+    // Kept for compatibility (nothing calls it today). As before, the next
+    // tick replaces it with the measured status.
     setBreakMode: (away = true) => {
-      if (!enabled) return;
-      void syncStatus(away ? STATUS.AWAY : STATUS.ACTIVE);
+      if (!enabled || !canTalkToServer()) return;
+      void sendStatus(away ? STATUS.AWAY : STATUS.ACTIVE);
     },
   };
 }

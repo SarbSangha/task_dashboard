@@ -831,11 +831,18 @@ class UserActivity(Base):
             values_callable=enum_values,
             validate_strings=True,
         ),
+        # Not indexed: status and last_seen change on every heartbeat, and an
+        # index on either makes each heartbeat rewrite every index on the
+        # table instead of updating the row in place. Readers filter by date.
         default=ActivityStatus.ACTIVE,
-        index=True,
     )
-    last_seen = Column(DateTime, default=datetime.utcnow, index=True)
+    last_seen = Column(DateTime, default=datetime.utcnow)
     heartbeat_count = Column(Integer, default=0)
+    # Today's counters per browser, so active/idle/away add up across page
+    # reloads and devices instead of keeping only the largest one:
+    # {device_id: [active, idle, away, last_update_epoch_s]}. The *_time
+    # columns above are the sums - see routers/activity_router.py.
+    device_counters_json = Column(JSON)
 
 
 # ==================== IT PROFILE / TOOL VAULT MODELS ====================

@@ -6,6 +6,7 @@ import SectionHeader from '../primitives/SectionHeader';
 import KpiCard from '../primitives/KpiCard';
 import { formatNumber, formatFull, initialsOf } from '../utils/format';
 import { ToCanvasButton } from './ExecutiveDashboard';
+import { normalizeAvatarSrc } from '../../../utils/avatar';
 
 const plain = (v, unit) => ({ value: v, unit, deltaPct: null, direction: 'flat' });
 
@@ -105,7 +106,7 @@ const GoldenCard = ({ g, onOpen }) => {
       <div className="rpt-golden-meta">
         <span className="rpt-user-cell">
           {g.creator?.avatar
-            ? <img className="rpt-user-av" src={g.creator.avatar} alt="" style={{ width: 22, height: 22 }} />
+            ? <img className="rpt-user-av" src={normalizeAvatarSrc(g.creator.avatar)} alt="" style={{ width: 22, height: 22 }} />
             : <span className="rpt-user-av" style={{ width: 22, height: 22, fontSize: 10 }}>{initialsOf(g.creator?.name)}</span>}
           <span>{g.creator?.name || 'Unknown'}</span>
         </span>

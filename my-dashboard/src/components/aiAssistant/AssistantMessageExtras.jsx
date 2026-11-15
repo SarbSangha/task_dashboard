@@ -53,27 +53,39 @@ export function AssistantMarkdown({ text }) {
 
 export function AssistantExportButton({ exportParams }) {
   const [state, setState] = useState('idle');
+  const [reason, setReason] = useState('');
   if (!exportParams) return null;
   const download = async () => {
     setState('loading');
     try {
-      const { label, ...filters } = exportParams;
-      const params = Object.fromEntries(Object.entries(filters).filter(([, v]) => v !== null && v !== undefined && v !== ''));
-      const res = await creditReportAPI.exportXlsx(params);
-      downloadBlobResponse(res, `RMW usage ${label || ''} ${params.start || ''} to ${params.end || ''}.xlsx`.replace(/\s+/g, ' ').trim());
+      const params = Object.fromEntries(Object.entries(exportParams)
+        .filter(([k, v]) => k !== 'label' && v !== null && v !== undefined && v !== ''));
+      // The interactive dashboard, as Usage & Spend downloads it: the answer's
+      // filters are its starting filter values (macro-enabled .xlsm).
+      const res = await creditReportAPI.exportXlsx({ ...params, version: 'dashboard', format: 'xlsx' });
+      downloadBlobResponse(res, `RMW-AI-Dashboard_${params.start || ''}_to_${params.end || ''}.xlsm`);
       setState('idle');
     } catch (error) {
-      setState(error?.response?.status === 403 ? 'denied' : 'failed');
+      const status = error?.response?.status;
+      // A blob request's error body is a Blob: read the server's reason from it.
+      let detail = '';
+      try {
+        detail = JSON.parse(await error?.response?.data?.text?.())?.detail || '';
+      } catch {
+        // not a JSON error body
+      }
+      setReason(typeof detail === 'string' ? detail : '');
+      setState(status === 403 ? 'denied' : 'failed');
     }
   };
   return (
     <div className="assistant-export">
       <button type="button" className="assistant-export-button" onClick={download} disabled={state === 'loading'}>
-        {state === 'loading' ? 'Preparing Excel…' : 'Download Excel'}
+        {state === 'loading' ? 'Preparing dashboard…' : 'Download Excel dashboard'}
       </button>
       <span className="assistant-export-note">
         {state === 'denied' ? 'You need Usage & Spend access to download this.'
-          : state === 'failed' ? 'The download failed. Please try again.'
+          : state === 'failed' ? (reason || 'The download failed. Please try again.')
             : `${exportParams.label || 'Usage & Spend'} · ${exportParams.start} to ${exportParams.end}`}
       </span>
     </div>

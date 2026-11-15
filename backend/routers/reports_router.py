@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 from database_config import get_operational_db
 from models_new import ActivityStatus, GenerationRecord, GenerationTag, ITPortalTool, ITPortalToolCredential, ITPortalToolUsageEvent, ParticipantRole, Task, TaskParticipant, TaskStatus, TaskStatusHistory, ToolCreditRate, User, UserActivity
 from providers.chatgpt.models import ConversationCaptureEvent, ConversationPrompt, ConversationRecord, ConversationResponse
+from utils.avatar_urls import avatar_url
 from utils.credential_crypto import decrypt_secret
 from providers.elevenlabs.models import ElevenlabsGeneration
 from providers.flow.models import FlowGeneration
@@ -760,7 +761,7 @@ def kling_users(
             "rank": rank,
             "userId": uid,
             "name": name or "Unknown",
-            "avatar": avatar,
+            "avatar": avatar_url(avatar),
             "department": dept or "Unassigned",
             "videos": videos,
             "successRate": round((success / videos) * 100.0, 1) if videos else 0.0,
@@ -1034,7 +1035,7 @@ def freepik_users(
             "rank": rank,
             "userId": uid,
             "name": name or "Unknown",
-            "avatar": avatar,
+            "avatar": avatar_url(avatar),
             "department": dept or "Unassigned",
             "generations": generations,
             "successRate": round((success / generations) * 100.0, 1) if generations else 0.0,
@@ -1783,7 +1784,7 @@ def chatgpt_user_timeline(
 
     return {
         "success": True,
-        "user": {"userId": u.id, "name": u.name, "department": u.department, "avatar": u.avatar},
+        "user": {"userId": u.id, "name": u.name, "department": u.department, "avatar": avatar_url(u.avatar)},
         "totals": {
             "days": len(timeline),
             "conversations": sum(t["conversations"] for t in timeline),
@@ -1987,7 +1988,7 @@ def chatgpt_users(
             "rank": rank,
             "userId": uid,
             "name": name or "Unknown",
-            "avatar": avatar,
+            "avatar": avatar_url(avatar),
             "department": dept or "Unassigned",
             "conversations": conversations,
             "prompts": prompts,
@@ -2203,7 +2204,7 @@ def cost_breakdown(
             "rank": rank,
             "userId": uid,
             "name": name or "Unknown",
-            "avatar": avatar,
+            "avatar": avatar_url(avatar),
             "department": dept or "Unassigned",
             "credits": float(credits),
             "cost": _money(cost),
@@ -2580,7 +2581,7 @@ def users_power_users(
         users.append({
             "userId": uid,
             "name": name or "Unknown",
-            "avatar": avatar,
+            "avatar": avatar_url(avatar),
             "department": dept or "Unassigned",
             "generations": gens,
             "credits": float(credits),
@@ -2680,7 +2681,7 @@ def users_active(
             "rank": rank,
             "userId": uid,
             "name": name or "Unknown",
-            "avatar": avatar,
+            "avatar": avatar_url(avatar),
             "department": dept or "Unassigned",
             "email": email,
             "activeDays": int(days or 0),
@@ -2780,7 +2781,7 @@ def users_contributors(
             "rank": rank,
             "userId": uid,
             "name": name or "Unknown",
-            "avatar": avatar,
+            "avatar": avatar_url(avatar),
             "department": dept or "Unassigned",
             "generations": gens,
             "videos": videos,
@@ -2892,7 +2893,7 @@ def user_generation_timeline(
         "provider": provider or "all",
         "user": {
             "userId": u.id, "name": u.name, "email": u.email,
-            "department": u.department, "avatar": u.avatar,
+            "department": u.department, "avatar": avatar_url(u.avatar),
         },
         "totals": {
             "days": len(timeline),
@@ -2946,7 +2947,7 @@ def user_timeline(
         "success": True,
         "user": {
             "userId": u.id, "name": u.name, "email": u.email,
-            "department": u.department, "avatar": u.avatar,
+            "department": u.department, "avatar": avatar_url(u.avatar),
         },
         "totals": {
             "days": len(timeline),
@@ -3152,7 +3153,7 @@ def user_day(
         "success": True,
         "date": day.isoformat(),
         "currency": currency,
-        "user": {"userId": u.id, "name": u.name, "email": u.email, "department": u.department, "avatar": u.avatar},
+        "user": {"userId": u.id, "name": u.name, "email": u.email, "department": u.department, "avatar": avatar_url(u.avatar)},
         "activity": activity,
         "tasksCreated": tasks_created,
         "taskActions": task_actions,
@@ -3421,7 +3422,7 @@ def prompts_contributors(
             if owner_id is None:
                 unattributed += 1
                 continue
-            u = per.setdefault(owner_id, {"name": name, "avatar": avatar, "dept": dept, "total": 0, "norms": set(), "success": 0, "len": 0, "days": set()})
+            u = per.setdefault(owner_id, {"name": name, "avatar": avatar_url(avatar), "dept": dept, "total": 0, "norms": set(), "success": 0, "len": 0, "days": set()})
             u["total"] += 1
             u["norms"].add(_norm_prompt(text_value))
             u["success"] += 1 if ok else 0
@@ -3433,7 +3434,7 @@ def prompts_contributors(
         for rank, (uid, u) in enumerate(ordered, start=1):
             total, uniq = u["total"], len(u["norms"])
             users.append({
-                "rank": rank, "userId": uid, "name": u["name"] or "Unknown", "avatar": u["avatar"],
+                "rank": rank, "userId": uid, "name": u["name"] or "Unknown", "avatar": avatar_url(u["avatar"]),
                 "department": u["dept"] or "Unassigned", "prompts": total, "uniquePrompts": uniq,
                 "reusedPrompts": total - uniq,
                 "reuseRate": round((1 - uniq / total) * 100, 1) if total else 0.0,
@@ -3490,7 +3491,7 @@ def prompts_contributors(
             "rank": rank,
             "userId": uid,
             "name": name or "Unknown",
-            "avatar": avatar,
+            "avatar": avatar_url(avatar),
             "department": dept or "Unassigned",
             "prompts": total,
             "uniquePrompts": uniq,
@@ -3562,7 +3563,7 @@ def prompts_user_timeline(
             })
         return {
             "success": True,
-            "user": {"userId": u.id, "name": u.name, "department": u.department, "avatar": u.avatar},
+            "user": {"userId": u.id, "name": u.name, "department": u.department, "avatar": avatar_url(u.avatar)},
             "totals": {
                 "days": len(timeline),
                 "prompts": len(rows),
@@ -3607,7 +3608,7 @@ def prompts_user_timeline(
 
     return {
         "success": True,
-        "user": {"userId": u.id, "name": u.name, "department": u.department, "avatar": u.avatar},
+        "user": {"userId": u.id, "name": u.name, "department": u.department, "avatar": avatar_url(u.avatar)},
         "totals": {
             "days": len(timeline),
             "prompts": sum(t["prompts"] for t in timeline),
@@ -3815,7 +3816,7 @@ def _chat_prompt_detail(db: Session, prompt_hash, start_dt, end_exclusive, depar
         success_total += 1 if ok else 0
         ts = prompt.prompt_timestamp or prompt.created_at
         u = by_user.setdefault(usr.id, {
-            "userId": usr.id, "name": usr.name or "Unknown", "avatar": usr.avatar,
+            "userId": usr.id, "name": usr.name or "Unknown", "avatar": avatar_url(usr.avatar),
             "department": usr.department or "Unassigned",
             "uses": 0, "success": 0, "credits": 0.0, "firstAt": None, "lastAt": None,
         })
@@ -4149,7 +4150,7 @@ def prompt_detail(
         success_total += 1 if ok else 0
 
         u = by_user.setdefault(usr.id, {
-            "userId": usr.id, "name": usr.name or "Unknown", "avatar": usr.avatar,
+            "userId": usr.id, "name": usr.name or "Unknown", "avatar": avatar_url(usr.avatar),
             "department": usr.department or "Unassigned",
             "uses": 0, "success": 0, "credits": 0.0, "firstAt": None, "lastAt": None,
         })
@@ -4487,7 +4488,7 @@ def prompts_golden(
         if a is None:
             a = {
                 "uses": 0, "success": 0, "owners": set(), "credits": 0.0,
-                "creator": {"name": name or "Unknown", "avatar": avatar, "userId": owner_id},
+                "creator": {"name": name or "Unknown", "avatar": avatar_url(avatar), "userId": owner_id},
                 "model": model_label, "depts": Counter(), "sample": (prompt_text or "").strip(),
                 "hash": _prompt_hash(prompt_text),
             }
@@ -4613,7 +4614,7 @@ def prompts_engineers(
         engineers.append({
             "userId": uid,
             "name": name or "Unknown",
-            "avatar": avatar,
+            "avatar": avatar_url(avatar),
             "department": dept or "Unassigned",
             "prompts": prompts,
             "uniquePrompts": unique_prompts,
@@ -5004,7 +5005,7 @@ def tasks_contributors(
         users.append({
             "userId": uid,
             "name": (u.name if u else None) or "Unknown",
-            "avatar": u.avatar if u else None,
+            "avatar": avatar_url(u.avatar) if u else None,
             "department": (u.department if u else None) or "Unassigned",
             "created": created,
             "createdCompleted": c_done,

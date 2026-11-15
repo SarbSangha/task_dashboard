@@ -1,4 +1,5 @@
-from datetime import date, datetime, timedelta
+import re
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Cookie, Header, Query
@@ -6,6 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from auth import get_request_session_token, resolve_session_user
 from database_config import get_operational_db
@@ -22,12 +24,116 @@ class HeartbeatPayload(BaseModel):
     active_seconds: int = Field(ge=0, default=0)
     idle_seconds: int = Field(ge=0, default=0)
     away_seconds: int = Field(ge=0, default=0)
+    # Ignored: the server's own clock decides the day and last_seen (a PC with
+    # a wrong clock used to file activity under the wrong day). Still accepted
+    # so older dashboards keep validating.
     timestamp: Optional[datetime] = None
+    # Sent by dashboards from 2026-11-13: the counters are this browser's
+    # running totals for counter_day (UTC), kept across page reloads.
+    device_id: Optional[str] = Field(default=None, max_length=100)
+    counter_day: Optional[date] = None
 
 
 class StatusPayload(BaseModel):
     status: ActivityStatus
-    timestamp: Optional[datetime] = None
+    timestamp: Optional[datetime] = None  # ignored, see HeartbeatPayload
+
+
+class EndSessionPayload(StatusPayload):
+    # The last counters of the closing browser, so time since the previous
+    # heartbeat is not lost. Optional: older dashboards send none.
+    active_seconds: Optional[int] = Field(default=None, ge=0)
+    idle_seconds: Optional[int] = Field(default=None, ge=0)
+    away_seconds: Optional[int] = Field(default=None, ge=0)
+    device_id: Optional[str] = Field(default=None, max_length=100)
+    counter_day: Optional[date] = None
+
+
+# ---------------------------------------------------------------------------
+# Activity counters
+#
+# Each browser keeps running totals for the day (active/idle/away seconds) and
+# sends them with every heartbeat. They used to be stored as max(old, new),
+# so a page reload (which restarted the counters at 0) or a second device lost
+# time: 2 h, reload, 1 h more was recorded as 2 h. Now each browser's totals
+# are kept separately in device_counters_json and the columns hold their sum.
+# ---------------------------------------------------------------------------
+DAY_SECONDS = 24 * 60 * 60
+HEARTBEAT_MIN_GAP_SECONDS = 20
+MAX_DEVICES_PER_DAY = 20
+# Old dashboards (no device_id) and whatever the row already held before the
+# first new-style heartbeat share this key, with the old max() behaviour, so
+# a dashboard still open across the deploy is never counted twice.
+LEGACY_DEVICE_KEY = "_legacy"
+_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def _clamp_seconds(value) -> int:
+    try:
+        return max(0, min(DAY_SECONDS, int(value or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _read_device_counters(row) -> dict:
+    """The row's per-browser counters as {key: [active, idle, away, ts]},
+    dropping anything malformed. Seeds the legacy key from the columns the
+    first time, so totals recorded before this change are kept."""
+    devices = {}
+    raw = row.device_counters_json if isinstance(row.device_counters_json, dict) else {}
+    for key, value in raw.items():
+        if isinstance(key, str) and isinstance(value, list) and len(value) == 4:
+            devices[key] = [_clamp_seconds(value[0]), _clamp_seconds(value[1]), _clamp_seconds(value[2]),
+                            int(value[3]) if isinstance(value[3], (int, float)) else 0]
+    if not devices and ((row.active_time or 0) or (row.idle_time or 0) or (row.away_time or 0)):
+        devices[LEGACY_DEVICE_KEY] = [_clamp_seconds(row.active_time), _clamp_seconds(row.idle_time),
+                                      _clamp_seconds(row.away_time), 0]
+    return devices
+
+
+def apply_activity_counters(row, *, active, idle, away, device_id, counter_day, today: date, now_ts: int,
+                            throttle: bool) -> str:
+    """Record one browser's running totals on today's row.
+
+    Returns "applied", "throttled" (same browser reported < 20 s ago; nothing
+    changed) or "ignored" (the counters are for another day; nothing changed).
+    """
+    valid_device = isinstance(device_id, str) and bool(_DEVICE_ID_RE.match(device_id))
+    if valid_device and counter_day is not None and counter_day != today:
+        # The browser's day (UTC, server-corrected) disagrees with ours, e.g.
+        # right around midnight: those totals belong to another day's row.
+        return "ignored"
+
+    devices = _read_device_counters(row)
+    key = device_id if valid_device else LEGACY_DEVICE_KEY
+    if key not in devices and len(devices) >= MAX_DEVICES_PER_DAY:
+        # Bound the JSON. An extra browser falls back to the old max() rule.
+        key = LEGACY_DEVICE_KEY
+
+    previous = devices.get(key)
+    if throttle and previous is not None:
+        if key == LEGACY_DEVICE_KEY:
+            last_seen = normalize_to_utc_naive(row.last_seen)
+            recent = bool(last_seen) and 0 <= now_ts - int(last_seen.replace(tzinfo=timezone.utc).timestamp()) < HEARTBEAT_MIN_GAP_SECONDS
+        else:
+            # Per browser: two devices whose heartbeats happen to land a few
+            # seconds apart must not keep throttling each other forever.
+            recent = 0 <= now_ts - previous[3] < HEARTBEAT_MIN_GAP_SECONDS
+        if recent:
+            return "throttled"
+
+    incoming = [_clamp_seconds(active), _clamp_seconds(idle), _clamp_seconds(away)]
+    if previous is not None:
+        # Totals only grow; a late or repeated request must not lower them.
+        incoming = [max(previous[i], incoming[i]) for i in range(3)]
+    devices[key] = incoming + [now_ts]
+
+    row.device_counters_json = devices
+    flag_modified(row, "device_counters_json")
+    row.active_time = min(DAY_SECONDS, sum(value[0] for value in devices.values()))
+    row.idle_time = min(DAY_SECONDS, sum(value[1] for value in devices.values()))
+    row.away_time = min(DAY_SECONDS, sum(value[2] for value in devices.values()))
+    return "applied"
 
 
 def get_current_user_from_session(
@@ -74,13 +180,18 @@ def get_or_create_today_activity(
     status: ActivityStatus,
     logout_time: Optional[datetime] = None,
     total_session_duration: Optional[int] = None,
+    lock: bool = False,
 ) -> tuple[UserActivity, bool]:
+    """`lock` takes a row lock for a read-modify-write of the counters, so two
+    browsers of the same user reporting at once cannot overwrite each other's
+    entry in device_counters_json. Held only until the handler commits."""
     today = now.date()
-    row = (
-        db.query(UserActivity)
-        .filter(UserActivity.user_id == user.id, UserActivity.date == today)
-        .first()
-    )
+
+    def _find():
+        query = db.query(UserActivity).filter(UserActivity.user_id == user.id, UserActivity.date == today)
+        return (query.with_for_update() if lock else query).first()
+
+    row = _find()
     if row:
         return row, False
 
@@ -101,11 +212,7 @@ def get_or_create_today_activity(
     except (IntegrityError, OperationalError):
         # Another concurrent request may have created today's row first.
         db.rollback()
-        existing = (
-            db.query(UserActivity)
-            .filter(UserActivity.user_id == user.id, UserActivity.date == today)
-            .first()
-        )
+        existing = _find()
         if existing:
             return existing, False
         raise
@@ -227,33 +334,39 @@ def heartbeat(
     current_user: User = Depends(get_current_user_from_session),
 ):
     user = ensure_authenticated(current_user)
-    now = normalize_to_utc_naive(payload.timestamp) or utcnow_naive()
-    row, _ = get_or_create_today_activity(db, user, now, status=payload.status)
+    now = utcnow_naive()
+    row, _ = get_or_create_today_activity(db, user, now, status=payload.status, lock=True)
 
-    # Soft rate limit: accept at most one persisted heartbeat every 20s.
-    # Extra heartbeats are treated as no-op to avoid 429 noise storms.
-    last_seen = normalize_to_utc_naive(row.last_seen)
-    if last_seen and (now - last_seen).total_seconds() < 20:
-        return {
-            "success": True,
-            "skipped": True,
-            "reason": "heartbeat_throttled",
-            "data": serialize_activity(row, user),
-        }
+    # Soft rate limit: at most one persisted heartbeat per browser every 20 s.
+    # Extras are a no-op rather than a 429, to avoid retry storms.
+    outcome = apply_activity_counters(
+        row,
+        active=payload.active_seconds,
+        idle=payload.idle_seconds,
+        away=payload.away_seconds,
+        device_id=payload.device_id,
+        counter_day=payload.counter_day,
+        today=now.date(),
+        now_ts=int(now.replace(tzinfo=timezone.utc).timestamp()),
+        throttle=True,
+    )
+    server_time = serialize_utc_datetime(now)
+    if outcome == "throttled":
+        db.rollback()  # release the row lock
+        return {"success": True, "skipped": True, "reason": "heartbeat_throttled", "serverTime": server_time}
 
     row.status = payload.status
     row.last_seen = now
     row.heartbeat_count = (row.heartbeat_count or 0) + 1
-    row.active_time = max(payload.active_seconds, row.active_time or 0)
-    row.idle_time = max(payload.idle_seconds, row.idle_time or 0)
-    row.away_time = max(payload.away_seconds, row.away_time or 0)
     login_time = normalize_to_utc_naive(row.login_time)
     if login_time:
         row.total_session_duration = int((now - login_time).total_seconds())
 
     db.commit()
-    db.refresh(row)
-    return {"success": True, "data": serialize_activity(row, user)}
+    # The dashboard does not use the row, so it is not re-read or sent back
+    # (this is the most frequent request in the app). serverTime lets a
+    # browser with a wrong clock still file its counters under the right day.
+    return {"success": True, "serverTime": server_time, "countersIgnored": outcome == "ignored"}
 
 
 @router.post("/update-status")
@@ -263,7 +376,7 @@ def update_status(
     current_user: User = Depends(get_current_user_from_session),
 ):
     user = ensure_authenticated(current_user)
-    now = normalize_to_utc_naive(payload.timestamp) or utcnow_naive()
+    now = utcnow_naive()
     row, _ = get_or_create_today_activity(db, user, now, status=payload.status)
     row.status = payload.status
     row.last_seen = now
@@ -272,18 +385,18 @@ def update_status(
         row.total_session_duration = int((now - login_time).total_seconds())
 
     db.commit()
-    db.refresh(row)
+    # expire_on_commit is off, so the row still holds what was just written.
     return {"success": True, "data": serialize_activity(row, user)}
 
 
 @router.post("/end-session")
 def end_session(
-    payload: Optional[StatusPayload] = None,
+    payload: Optional[EndSessionPayload] = None,
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(get_current_user_from_session),
 ):
     user = ensure_authenticated(current_user)
-    now = normalize_to_utc_naive(payload.timestamp) if payload and payload.timestamp else utcnow_naive()
+    now = utcnow_naive()
     row, _ = get_or_create_today_activity(
         db,
         user,
@@ -291,7 +404,20 @@ def end_session(
         status=ActivityStatus.OFFLINE,
         logout_time=now,
         total_session_duration=0,
+        lock=True,
     )
+    if payload is not None and payload.device_id and payload.active_seconds is not None:
+        apply_activity_counters(
+            row,
+            active=payload.active_seconds,
+            idle=payload.idle_seconds,
+            away=payload.away_seconds,
+            device_id=payload.device_id,
+            counter_day=payload.counter_day,
+            today=now.date(),
+            now_ts=int(now.replace(tzinfo=timezone.utc).timestamp()),
+            throttle=False,
+        )
     row.status = ActivityStatus.OFFLINE
     row.logout_time = now
     row.last_seen = now
@@ -300,7 +426,6 @@ def end_session(
         row.total_session_duration = int((now - login_time).total_seconds())
 
     db.commit()
-    db.refresh(row)
     return {"success": True, "data": serialize_activity(row, user)}
 
 

@@ -1505,6 +1505,10 @@ def _native_serializers() -> dict:
     }
 
 
+# Raw capture payloads left out of the Records view's native rows.
+NATIVE_ROW_OMIT = ("metadata", "sourceMetadata")
+
+
 @router.get("/{tool_key}/rows")
 def tool_rows(
     tool_key: str,
@@ -1556,6 +1560,11 @@ def tool_rows(
     native = _native_serializers().get(model) if format == "native" else None
     if native is not None:
         payload = native(db, [record.to_dict() for record, _ in rows])
+        # No card reads the raw capture payloads (most of each page: 226 of
+        # ElevenLabs' 317 KB); every drawer loads its record by id.
+        for item in payload:
+            for heavy in NATIVE_ROW_OMIT:
+                item.pop(heavy, None)
     else:
         payload = [_row_payload(tool.key, spec, record, owner) for record, owner in rows]
     return {

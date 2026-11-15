@@ -208,19 +208,32 @@ def ensure_heygen_postgres_schema(conn) -> None:
     # The CREATE TABLE above is a no-op on a table that already exists (from
     # before external_event_id-only rows were allowed - see
     # normalization.py's _find_existing_generation), so the constraint has to
-    # be relaxed explicitly here too. Unconditional drop-then-add is
-    # idempotent regardless of which definition is currently on the table.
-    conn.execute(text("ALTER TABLE heygen_generations DROP CONSTRAINT IF EXISTS ck_heygen_generations_identity_present"))
-    conn.execute(
+    # be relaxed explicitly here too. Drop-then-add is idempotent, but it
+    # locks the table and re-checks every row, so it now only runs while the
+    # current definition is missing or is the older one without
+    # external_event_id.
+    current_definition = conn.execute(
         text(
             """
-            ALTER TABLE heygen_generations ADD CONSTRAINT ck_heygen_generations_identity_present CHECK (
-                video_id IS NOT NULL OR render_id IS NOT NULL OR job_id IS NOT NULL
-                OR workflow_id IS NOT NULL OR external_event_id IS NOT NULL
-            )
+            SELECT pg_get_constraintdef(oid)
+            FROM pg_constraint
+            WHERE conname = 'ck_heygen_generations_identity_present'
+              AND conrelid = 'heygen_generations'::regclass
             """
         )
-    )
+    ).scalar()
+    if not current_definition or "external_event_id" not in current_definition:
+        conn.execute(text("ALTER TABLE heygen_generations DROP CONSTRAINT IF EXISTS ck_heygen_generations_identity_present"))
+        conn.execute(
+            text(
+                """
+                ALTER TABLE heygen_generations ADD CONSTRAINT ck_heygen_generations_identity_present CHECK (
+                    video_id IS NOT NULL OR render_id IS NOT NULL OR job_id IS NOT NULL
+                    OR workflow_id IS NOT NULL OR external_event_id IS NOT NULL
+                )
+                """
+            )
+        )
     conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_heygen_generations_video_id ON heygen_generations(provider, video_id) WHERE video_id IS NOT NULL"))
     conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_heygen_generations_render_id ON heygen_generations(provider, render_id) WHERE render_id IS NOT NULL"))
     conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_heygen_generations_job_id ON heygen_generations(provider, job_id) WHERE job_id IS NOT NULL"))

@@ -1,0 +1,1328 @@
+{
+  "machines": [
+    {
+      "name": "task",
+      "description": "A task from draft to done (tasks.status, models_new.TaskStatus).",
+      "states": [
+        {
+          "value": "draft",
+          "label": "Draft",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "pending",
+            "assigned",
+            "cancelled"
+          ]
+        },
+        {
+          "value": "pending",
+          "label": "Pending",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "forwarded",
+            "assigned",
+            "in_progress",
+            "submitted",
+            "need_improvement",
+            "approved",
+            "rejected",
+            "completed",
+            "cancelled"
+          ]
+        },
+        {
+          "value": "forwarded",
+          "label": "Forwarded",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "pending",
+            "assigned",
+            "in_progress",
+            "need_improvement",
+            "approved",
+            "completed",
+            "cancelled"
+          ]
+        },
+        {
+          "value": "assigned",
+          "label": "Assigned",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "pending",
+            "forwarded",
+            "in_progress",
+            "submitted",
+            "need_improvement",
+            "approved",
+            "completed",
+            "cancelled"
+          ]
+        },
+        {
+          "value": "in_progress",
+          "label": "In progress",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "pending",
+            "forwarded",
+            "assigned",
+            "submitted",
+            "need_improvement",
+            "approved",
+            "completed",
+            "cancelled"
+          ]
+        },
+        {
+          "value": "submitted",
+          "label": "Submitted",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "pending",
+            "assigned",
+            "in_progress",
+            "need_improvement",
+            "approved",
+            "rejected",
+            "completed",
+            "cancelled"
+          ]
+        },
+        {
+          "value": "under_review",
+          "label": "Under review",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "need_improvement",
+            "approved",
+            "rejected",
+            "completed",
+            "cancelled"
+          ]
+        },
+        {
+          "value": "need_improvement",
+          "label": "Needs improvement",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "pending",
+            "forwarded",
+            "assigned",
+            "in_progress",
+            "submitted",
+            "approved",
+            "completed",
+            "cancelled"
+          ]
+        },
+        {
+          "value": "approved",
+          "label": "Approved",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "forwarded",
+            "need_improvement",
+            "rejected",
+            "completed",
+            "cancelled"
+          ]
+        },
+        {
+          "value": "rejected",
+          "label": "Rejected",
+          "initial": false,
+          "terminal": true,
+          "next": []
+        },
+        {
+          "value": "completed",
+          "label": "Completed",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "forwarded",
+            "need_improvement",
+            "approved"
+          ]
+        },
+        {
+          "value": "cancelled",
+          "label": "Cancelled",
+          "initial": false,
+          "terminal": true,
+          "next": []
+        }
+      ],
+      "transitionsSpecified": true,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "Task.status"
+      ],
+      "notes": "Guarded today: start (from pending/forwarded/assigned/need_improvement/in_progress), submit (from in_progress), revoke (not from completed/cancelled/rejected). NOT guarded on the source state: approve, request improvement, assign, forward (permission checks only), which is why those targets appear from most states, including out of 'completed'. A workflow task's status is recomputed from its stages (tasks_router._sync_workflow_task_status), so it can also step back to 'assigned'/'pending'. 'under_review' is declared in the enum but nothing sets it."
+    },
+    {
+      "name": "task_workflow",
+      "description": "A multi-stage task's overall position (tasks.workflow_status). Null for tasks without stages.",
+      "states": [
+        {
+          "value": "not_started",
+          "label": "Not started",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "active",
+            "waiting_approval",
+            "revision_requested",
+            "completed",
+            "blocked"
+          ]
+        },
+        {
+          "value": "active",
+          "label": "Active",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "not_started",
+            "waiting_approval",
+            "revision_requested",
+            "completed",
+            "blocked"
+          ]
+        },
+        {
+          "value": "waiting_approval",
+          "label": "Waiting approval",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "not_started",
+            "active",
+            "revision_requested",
+            "completed",
+            "blocked"
+          ]
+        },
+        {
+          "value": "revision_requested",
+          "label": "Revision requested",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "not_started",
+            "active",
+            "waiting_approval",
+            "completed",
+            "blocked"
+          ]
+        },
+        {
+          "value": "completed",
+          "label": "Completed",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "not_started",
+            "active",
+            "waiting_approval",
+            "revision_requested",
+            "blocked"
+          ]
+        },
+        {
+          "value": "blocked",
+          "label": "Blocked",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "not_started",
+            "active",
+            "waiting_approval",
+            "revision_requested",
+            "completed"
+          ]
+        }
+      ],
+      "transitionsSpecified": false,
+      "open": false,
+      "nullable": true,
+      "bindings": [
+        "Task.workflow_status"
+      ],
+      "notes": "Derived, never set by hand: recomputed from the task's stages after every stage change, so any value may follow any other. 'blocked' is declared but nothing sets it."
+    },
+    {
+      "name": "task_stage",
+      "description": "One stage of a workflow task (task_stages.status).",
+      "states": [
+        {
+          "value": "not_started",
+          "label": "Not started",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "active"
+          ]
+        },
+        {
+          "value": "active",
+          "label": "Active",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "submitted",
+            "revision_requested",
+            "completed"
+          ]
+        },
+        {
+          "value": "submitted",
+          "label": "Submitted",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "revision_requested",
+            "completed"
+          ]
+        },
+        {
+          "value": "approved",
+          "label": "Approved",
+          "initial": false,
+          "terminal": false,
+          "next": []
+        },
+        {
+          "value": "revision_requested",
+          "label": "Revision requested",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "active",
+            "submitted",
+            "completed"
+          ]
+        },
+        {
+          "value": "completed",
+          "label": "Completed",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "revision_requested"
+          ]
+        },
+        {
+          "value": "blocked",
+          "label": "Blocked",
+          "initial": false,
+          "terminal": false,
+          "next": []
+        }
+      ],
+      "transitionsSpecified": true,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "TaskStage.status"
+      ],
+      "notes": "The only fully guarded lifecycle in the app (see _submit/_approve/_request_improvement/_start_workflow_stage). completed -> revision_requested happens only for the final stage while its result is pending. 'approved' and 'blocked' are declared in the enum but nothing sets them."
+    },
+    {
+      "name": "user_activity",
+      "description": "A person's presence (user_activities.status), reported by their browser.",
+      "states": [
+        {
+          "value": "ACTIVE",
+          "label": "Active",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "IDLE",
+            "AWAY",
+            "OFFLINE"
+          ]
+        },
+        {
+          "value": "IDLE",
+          "label": "Idle",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "ACTIVE",
+            "AWAY",
+            "OFFLINE"
+          ]
+        },
+        {
+          "value": "AWAY",
+          "label": "Away",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "ACTIVE",
+            "IDLE",
+            "OFFLINE"
+          ]
+        },
+        {
+          "value": "OFFLINE",
+          "label": "Offline",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "ACTIVE",
+            "IDLE",
+            "AWAY"
+          ]
+        }
+      ],
+      "transitionsSpecified": false,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "UserActivity.status"
+      ],
+      "notes": ""
+    },
+    {
+      "name": "user_approval_request",
+      "description": "A sign-up waiting for an administrator (user_approval_requests.status).",
+      "states": [
+        {
+          "value": "pending",
+          "label": "Pending",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "approved",
+            "rejected"
+          ]
+        },
+        {
+          "value": "approved",
+          "label": "Approved",
+          "initial": false,
+          "terminal": true,
+          "next": []
+        },
+        {
+          "value": "rejected",
+          "label": "Rejected",
+          "initial": false,
+          "terminal": true,
+          "next": []
+        }
+      ],
+      "transitionsSpecified": true,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "UserApprovalRequest.status"
+      ],
+      "notes": ""
+    },
+    {
+      "name": "pending_password_change",
+      "description": "A password change waiting for approval (pending_password_changes.status).",
+      "states": [
+        {
+          "value": "pending",
+          "label": "Pending",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "approved",
+            "rejected",
+            "expired"
+          ]
+        },
+        {
+          "value": "approved",
+          "label": "Approved",
+          "initial": false,
+          "terminal": true,
+          "next": []
+        },
+        {
+          "value": "rejected",
+          "label": "Rejected",
+          "initial": false,
+          "terminal": true,
+          "next": []
+        },
+        {
+          "value": "expired",
+          "label": "Expired",
+          "initial": false,
+          "terminal": true,
+          "next": []
+        }
+      ],
+      "transitionsSpecified": true,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "PendingPasswordChange.status"
+      ],
+      "notes": ""
+    },
+    {
+      "name": "notification_outbox",
+      "description": "A notification waiting to be sent (notification_outbox.status).",
+      "states": [
+        {
+          "value": "pending",
+          "label": "Pending",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "dispatched",
+            "failed"
+          ]
+        },
+        {
+          "value": "dispatched",
+          "label": "Dispatched",
+          "initial": false,
+          "terminal": true,
+          "next": []
+        },
+        {
+          "value": "failed",
+          "label": "Failed",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "dispatched"
+          ]
+        }
+      ],
+      "transitionsSpecified": true,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "NotificationOutbox.status"
+      ],
+      "notes": ""
+    },
+    {
+      "name": "ai_library_upload",
+      "description": "A file being added to the AI Library (ai_library_uploads.status).",
+      "states": [
+        {
+          "value": "pending",
+          "label": "Incomplete",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "complete",
+            "failed"
+          ]
+        },
+        {
+          "value": "complete",
+          "label": "Uploaded",
+          "initial": false,
+          "terminal": false,
+          "next": []
+        },
+        {
+          "value": "failed",
+          "label": "Failed",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "complete"
+          ]
+        }
+      ],
+      "transitionsSpecified": true,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "AiLibraryUpload.status"
+      ],
+      "notes": ""
+    },
+    {
+      "name": "it_tool",
+      "description": "A tool in the tool vault (it_portal_tools.status).",
+      "states": [
+        {
+          "value": "active",
+          "label": "Active",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "deleted"
+          ]
+        },
+        {
+          "value": "deleted",
+          "label": "Deleted",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "active"
+          ]
+        }
+      ],
+      "transitionsSpecified": false,
+      "open": true,
+      "nullable": false,
+      "bindings": [
+        "ITPortalTool.status"
+      ],
+      "notes": "Open: PUT /api/it-tools/tools/{id} stores whatever status text the admin form sends."
+    },
+    {
+      "name": "tool_usage_event",
+      "description": "One captured generation on its way to a settled credit cost (it_portal_tool_usage_events.status).",
+      "states": [
+        {
+          "value": "captured",
+          "label": "Captured",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "submitted",
+            "queued",
+            "processing",
+            "reconciling",
+            "failed",
+            "settled"
+          ]
+        },
+        {
+          "value": "submitted",
+          "label": "Submitted",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "captured",
+            "queued",
+            "processing",
+            "reconciling",
+            "failed",
+            "settled"
+          ]
+        },
+        {
+          "value": "queued",
+          "label": "Queued",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "captured",
+            "submitted",
+            "processing",
+            "reconciling",
+            "failed",
+            "settled"
+          ]
+        },
+        {
+          "value": "processing",
+          "label": "Processing",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "captured",
+            "submitted",
+            "queued",
+            "reconciling",
+            "failed",
+            "settled"
+          ]
+        },
+        {
+          "value": "reconciling",
+          "label": "Reconciling",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "captured",
+            "submitted",
+            "queued",
+            "processing",
+            "failed",
+            "settled"
+          ]
+        },
+        {
+          "value": "failed",
+          "label": "Failed",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "captured",
+            "submitted",
+            "queued",
+            "processing",
+            "reconciling",
+            "settled"
+          ]
+        },
+        {
+          "value": "settled",
+          "label": "Settled",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "captured",
+            "submitted",
+            "queued",
+            "processing",
+            "reconciling",
+            "failed"
+          ]
+        }
+      ],
+      "transitionsSpecified": false,
+      "open": true,
+      "nullable": false,
+      "bindings": [
+        "ITPortalToolUsageEvent.status"
+      ],
+      "notes": "Moves forward only, by rank: captured < submitted < queued < processing < failed < settled (it_tools_router.USAGE_STATUS_RANK / _choose_usage_status). 'reconciling' is written by the browser extension and has no rank. Vendor words are canonicalised first (completed -> settled, error -> failed)."
+    },
+    {
+      "name": "recovery_audit",
+      "description": "One run of a history-recovery job (…_recovery_audits.status).",
+      "states": [
+        {
+          "value": "started",
+          "label": "Started",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "completed",
+            "failed"
+          ]
+        },
+        {
+          "value": "completed",
+          "label": "Completed",
+          "initial": false,
+          "terminal": true,
+          "next": []
+        },
+        {
+          "value": "failed",
+          "label": "Failed",
+          "initial": false,
+          "terminal": true,
+          "next": []
+        }
+      ],
+      "transitionsSpecified": true,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "GenerationRecoveryAudit.status",
+        "FreepikRecoveryAudit.status",
+        "HeygenRecoveryAudit.status",
+        "HiggsfieldRecoveryAudit.status",
+        "EnvatoRecoveryAudit.status",
+        "ConversationRecoveryAudit.status"
+      ],
+      "notes": ""
+    },
+    {
+      "name": "sync_cursor",
+      "description": "A provider's history sync for one account (…_sync_cursors.status).",
+      "states": [
+        {
+          "value": "idle",
+          "label": "Idle",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "running",
+            "failed"
+          ]
+        },
+        {
+          "value": "running",
+          "label": "Running",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "idle",
+            "failed"
+          ]
+        },
+        {
+          "value": "failed",
+          "label": "Failed",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "idle",
+            "running"
+          ]
+        }
+      ],
+      "transitionsSpecified": false,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "FreepikSyncCursor.status",
+        "HeygenSyncCursor.status",
+        "HiggsfieldSyncCursor.status",
+        "EnvatoSyncCursor.status"
+      ],
+      "notes": "Set from the extension's report; any value outside these three is stored as 'idle'."
+    },
+    {
+      "name": "ownership",
+      "description": "Whether a captured output has been attributed to a person (ownership_status on every capture table).",
+      "states": [
+        {
+          "value": "unknown",
+          "label": "Unattributed",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "resolved"
+          ]
+        },
+        {
+          "value": "resolved",
+          "label": "Attributed",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "unknown"
+          ]
+        }
+      ],
+      "transitionsSpecified": true,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "GenerationRecord.ownership_status",
+        "ConversationRecord.ownership_status",
+        "FreepikGeneration.ownership_status",
+        "FreepikDownload.ownership_status",
+        "FreepikSearchQuery.ownership_status",
+        "HeygenGeneration.ownership_status",
+        "HiggsfieldGeneration.ownership_status",
+        "EnvatoGeneration.ownership_status",
+        "EnvatoDownload.ownership_status",
+        "FlowGeneration.ownership_status",
+        "ElevenlabsGeneration.ownership_status",
+        "SunoGeneration.ownership_status",
+        "EpidemicDownload.ownership_status",
+        "EpidemicAdaptation.ownership_status",
+        "SpliceDownload.ownership_status",
+        "GrammarlyDocSession.ownership_status"
+      ],
+      "notes": "One machine, until now re-declared as OWNERSHIP_STATUS_* in 13 provider constants files. resolved -> unknown (un-assign) exists only for Kling (generation_records_router)."
+    },
+    {
+      "name": "asset_mirror",
+      "description": "RMW Eye's own copy of a captured output file (asset_mirror_status on the capture tables).",
+      "states": [
+        {
+          "value": "pending",
+          "label": "Waiting",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "mirrored",
+            "failed",
+            "skipped"
+          ]
+        },
+        {
+          "value": "mirrored",
+          "label": "Saved",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "pending"
+          ]
+        },
+        {
+          "value": "failed",
+          "label": "Failed",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "pending",
+            "mirrored"
+          ]
+        },
+        {
+          "value": "skipped",
+          "label": "Skipped",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "pending",
+            "mirrored"
+          ]
+        }
+      ],
+      "transitionsSpecified": true,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "FreepikGeneration.asset_mirror_status",
+        "HeygenGeneration.asset_mirror_status",
+        "FlowGeneration.asset_mirror_status",
+        "ElevenlabsGeneration.asset_mirror_status",
+        "SunoGeneration.asset_mirror_status",
+        "EnvatoDownload.asset_mirror_status",
+        "EpidemicDownload.asset_mirror_status",
+        "EpidemicAdaptation.asset_mirror_status",
+        "SpliceDownload.asset_mirror_status"
+      ],
+      "notes": "The mirror workers pick up 'pending' only. failed/skipped go back to 'pending' when a fresh source link is captured; mirrored -> pending only when the saved copy's key is missing (Freepik)."
+    },
+    {
+      "name": "capture",
+      "description": "Where a captured generation/conversation is in the vendor's own pipeline, mapped to our words (capture_status).",
+      "states": [
+        {
+          "value": "active",
+          "label": "Active",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "processing",
+            "completed",
+            "failed"
+          ]
+        },
+        {
+          "value": "processing",
+          "label": "Processing",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "active",
+            "completed",
+            "failed"
+          ]
+        },
+        {
+          "value": "completed",
+          "label": "Completed",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "active",
+            "processing",
+            "failed"
+          ]
+        },
+        {
+          "value": "failed",
+          "label": "Failed",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "active",
+            "processing",
+            "completed"
+          ]
+        }
+      ],
+      "transitionsSpecified": false,
+      "open": true,
+      "nullable": false,
+      "bindings": [
+        "GenerationRecord.capture_status",
+        "ConversationRecord.capture_status"
+      ],
+      "notes": ""
+    },
+    {
+      "name": "conversation_media_asset",
+      "description": "A file attached to a captured chat being saved (conversation_media_assets.status).",
+      "states": [
+        {
+          "value": "pending",
+          "label": "Pending",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "stored",
+            "failed"
+          ]
+        },
+        {
+          "value": "stored",
+          "label": "Stored",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "pending"
+          ]
+        },
+        {
+          "value": "failed",
+          "label": "Failed",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "pending",
+            "stored"
+          ]
+        }
+      ],
+      "transitionsSpecified": true,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "ConversationMediaAsset.status"
+      ],
+      "notes": ""
+    },
+    {
+      "name": "grammarly_doc_session",
+      "description": "One editing session in a Grammarly document (grammarly_doc_sessions.status).",
+      "states": [
+        {
+          "value": "open",
+          "label": "Open",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "ended",
+            "stale"
+          ]
+        },
+        {
+          "value": "ended",
+          "label": "Ended",
+          "initial": true,
+          "terminal": false,
+          "next": []
+        },
+        {
+          "value": "stale",
+          "label": "Stale",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "open",
+            "ended"
+          ]
+        }
+      ],
+      "transitionsSpecified": true,
+      "open": false,
+      "nullable": false,
+      "bindings": [
+        "GrammarlyDocSession.status"
+      ],
+      "notes": "'stale': never got a close event; a reconciler capped its duration. Late heartbeats still update an ended session's times."
+    },
+    {
+      "name": "epidemic_adaptation",
+      "description": "An Epidemic Sound adaptation (epidemic_adaptations.status), the vendor's three states.",
+      "states": [
+        {
+          "value": "draft",
+          "label": "Draft",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "pending",
+            "completed"
+          ]
+        },
+        {
+          "value": "pending",
+          "label": "Pending",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "draft",
+            "completed"
+          ]
+        },
+        {
+          "value": "completed",
+          "label": "Completed",
+          "initial": true,
+          "terminal": false,
+          "next": [
+            "draft",
+            "pending"
+          ]
+        }
+      ],
+      "transitionsSpecified": false,
+      "open": false,
+      "nullable": true,
+      "bindings": [
+        "EpidemicAdaptation.status"
+      ],
+      "notes": ""
+    },
+    {
+      "name": "vendor_generation_status",
+      "description": "A generation's status in the vendor's own words (…_generations.status).",
+      "states": [
+        {
+          "value": "draft",
+          "label": "Draft",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "queued",
+            "submitted",
+            "running",
+            "processing",
+            "streaming",
+            "generating_music",
+            "complete",
+            "completed",
+            "finalized",
+            "failed"
+          ]
+        },
+        {
+          "value": "queued",
+          "label": "Queued",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "draft",
+            "submitted",
+            "running",
+            "processing",
+            "streaming",
+            "generating_music",
+            "complete",
+            "completed",
+            "finalized",
+            "failed"
+          ]
+        },
+        {
+          "value": "submitted",
+          "label": "Submitted",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "draft",
+            "queued",
+            "running",
+            "processing",
+            "streaming",
+            "generating_music",
+            "complete",
+            "completed",
+            "finalized",
+            "failed"
+          ]
+        },
+        {
+          "value": "running",
+          "label": "Running",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "draft",
+            "queued",
+            "submitted",
+            "processing",
+            "streaming",
+            "generating_music",
+            "complete",
+            "completed",
+            "finalized",
+            "failed"
+          ]
+        },
+        {
+          "value": "processing",
+          "label": "Processing",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "draft",
+            "queued",
+            "submitted",
+            "running",
+            "streaming",
+            "generating_music",
+            "complete",
+            "completed",
+            "finalized",
+            "failed"
+          ]
+        },
+        {
+          "value": "streaming",
+          "label": "Streaming",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "draft",
+            "queued",
+            "submitted",
+            "running",
+            "processing",
+            "generating_music",
+            "complete",
+            "completed",
+            "finalized",
+            "failed"
+          ]
+        },
+        {
+          "value": "generating_music",
+          "label": "Generating music",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "draft",
+            "queued",
+            "submitted",
+            "running",
+            "processing",
+            "streaming",
+            "complete",
+            "completed",
+            "finalized",
+            "failed"
+          ]
+        },
+        {
+          "value": "complete",
+          "label": "Complete",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "draft",
+            "queued",
+            "submitted",
+            "running",
+            "processing",
+            "streaming",
+            "generating_music",
+            "completed",
+            "finalized",
+            "failed"
+          ]
+        },
+        {
+          "value": "completed",
+          "label": "Completed",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "draft",
+            "queued",
+            "submitted",
+            "running",
+            "processing",
+            "streaming",
+            "generating_music",
+            "complete",
+            "finalized",
+            "failed"
+          ]
+        },
+        {
+          "value": "finalized",
+          "label": "Finalized",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "draft",
+            "queued",
+            "submitted",
+            "running",
+            "processing",
+            "streaming",
+            "generating_music",
+            "complete",
+            "completed",
+            "failed"
+          ]
+        },
+        {
+          "value": "failed",
+          "label": "Failed",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "draft",
+            "queued",
+            "submitted",
+            "running",
+            "processing",
+            "streaming",
+            "generating_music",
+            "complete",
+            "completed",
+            "finalized"
+          ]
+        }
+      ],
+      "transitionsSpecified": false,
+      "open": true,
+      "nullable": true,
+      "bindings": [
+        "FreepikGeneration.status",
+        "HeygenGeneration.status",
+        "HiggsfieldGeneration.status",
+        "FlowGeneration.status",
+        "ElevenlabsGeneration.status",
+        "SunoGeneration.status",
+        "FigmaPrompt.status"
+      ],
+      "notes": "Open: each tool has its own vocabulary (Suno: queued/submitted/running/streaming/complete; HeyGen: draft/processing/completed; ElevenLabs: generating_music/completed/finalized). The Usage & Spend report reads these through utils/credit_report/facts.charge_status (Charged / Pending / Failed)."
+    },
+    {
+      "name": "content_request",
+      "description": "A row of a tracked Google Sheet (content_requests.status): whatever the sheet says.",
+      "states": [
+        {
+          "value": "In Progress",
+          "label": "In progress",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "Delivered"
+          ]
+        },
+        {
+          "value": "Delivered",
+          "label": "Delivered",
+          "initial": false,
+          "terminal": false,
+          "next": [
+            "In Progress"
+          ]
+        }
+      ],
+      "transitionsSpecified": false,
+      "open": true,
+      "nullable": true,
+      "bindings": [
+        "ContentRequest.status"
+      ],
+      "notes": ""
+    }
+  ]
+}
