@@ -75,6 +75,9 @@ const FlowCardPreview = React.memo(function FlowCardPreview({ generation }) {
 
 export const FlowGenerationCard = React.memo(function FlowGenerationCard({ generation, onOpen }) {
   const ownershipMeta = getOwnershipStatusMeta(generation.ownershipStatus);
+  // A video's card shows its poster frame, which looks exactly like an image
+  // card - so the kind is labelled explicitly (badge + small play mark).
+  const isVideo = generation.mediaKind === 'video';
 
   return (
     <div className="kling-card">
@@ -84,11 +87,17 @@ export const FlowGenerationCard = React.memo(function FlowGenerationCard({ gener
         ) : (
           <FlowCardPreview generation={generation} />
         )}
+        {isVideo && !generation.adminMedia && (
+          <span className="kling-card-video-mark" aria-hidden="true">▶</span>
+        )}
       </div>
 
       <div className="kling-card-top">
         <div className="kling-card-top-left">
           <span className="stage-badge">{ownershipMeta.icon} {ownershipMeta.label}</span>
+          <span className="stage-badge" title={isVideo ? 'Video generation' : 'Image generation'}>
+            {isVideo ? '🎬 Video' : '🖼️ Image'}
+          </span>
         </div>
       </div>
 

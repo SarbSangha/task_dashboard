@@ -65,7 +65,7 @@ from providers.suno.models import SunoGeneration
 from utils.credential_crypto import decrypt_secret
 from utils.usage_intelligence.service import KLING_TOOL_SLUGS, MAX_SANE_KLING_CREDITS, resolve_period
 
-from .costing import PAY_PER_USE, PAY_PER_USE_TOOLS, SUBSCRIPTION, CostSetup, load_cost_setup, report_tool
+from .costing import PAY_PER_USE, PAY_PER_USE_TOOLS, SUBSCRIPTION, CostSetup, load_cost_setup, normalize_fee_mode, report_tool
 from .dedupe import KlingDedup, find_recorded_twice
 from .display import DisplayConfig
 
@@ -225,6 +225,7 @@ class ReportFilters:
     # several user-scope copies has several). Empty = every account.
     accounts: tuple = ()
     exclude_test_accounts: bool = False     # opt-in: by default every account with usage is reported
+    fee_mode: str = "spread"                # plan fees: "spread" over the plan, or "paid" on the payment day (costing.py)
     excluded_accounts: list = field(default_factory=list)   # [(user_id, name)], filled by resolve_excluded_accounts
     # Display-only, for the Home sheet.
     user_label: Optional[str] = None
@@ -238,7 +239,8 @@ class ReportFilters:
 
     @classmethod
     def build(cls, *, start=None, end=None, department=None, user_id=None, tool=None, client=None,
-              accounts=None, exclude_test_accounts: bool = False, today: Optional[date] = None) -> "ReportFilters":
+              accounts=None, exclude_test_accounts: bool = False, today: Optional[date] = None,
+              fee_mode: Optional[str] = None) -> "ReportFilters":
         """The date range defaults to the current month to date."""
         if start or end:
             period = resolve_period(start=start, end=end, today=today)
@@ -253,6 +255,7 @@ class ReportFilters:
             client=_clean(client),
             accounts=_account_ids(accounts),
             exclude_test_accounts=bool(exclude_test_accounts),
+            fee_mode=normalize_fee_mode(fee_mode),
             period=period,
             display=DisplayConfig.load(),
         )
@@ -266,7 +269,7 @@ class ReportFilters:
         period = resolve_period(start=start.isoformat(), end=end.isoformat())
         return ReportFilters(start=period["start"], end=period["end"], department=self.department,
                              user_id=self.user_id, tool=self.tool, client=self.client, accounts=self.accounts,
-                             exclude_test_accounts=self.exclude_test_accounts,
+                             exclude_test_accounts=self.exclude_test_accounts, fee_mode=self.fee_mode,
                              excluded_accounts=list(self.excluded_accounts), user_label=self.user_label,
                              period=period, display=self.display, department_raws=list(self.department_raws))
 
@@ -322,7 +325,7 @@ def prepare(db: Session, filters: ReportFilters) -> ReportFilters:
         filters.department_raws = [d for (d,) in db.query(User.department).distinct().all() if (d or "").strip()]
     if not filters.display.account_logins:
         filters.display.account_logins = load_account_logins(db)
-    filters.cost = load_cost_setup(db, filters.start, filters.end, filters.display)
+    filters.cost = load_cost_setup(db, filters.start, filters.end, filters.display, fee_mode=filters.fee_mode)
     filters.kling = find_recorded_twice(db, filters.start, filters.end, kling_slugs=KLING_TOOL_SLUGS,
                                         sane_max=MAX_SANE_KLING_CREDITS,
                                         is_charged=lambda s: charge_status(s) == CHARGED,

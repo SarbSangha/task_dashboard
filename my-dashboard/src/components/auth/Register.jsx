@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import { authAPI } from '../../services/api';
+import PasswordInput from './PasswordInput';
 import './Login.css';
 import './Register.css';
 
@@ -346,13 +347,11 @@ const Register = () => {
             <label htmlFor="password" className="login-label">
               Password *
             </label>
-            <input
-              type="password"
+            <PasswordInput
               id="password"
               name="password"
               value={formData.password}
               onChange={handleChange}
-              className="login-input"
               placeholder="••••••••"
               autoComplete="new-password"
             />
@@ -363,13 +362,11 @@ const Register = () => {
             <label htmlFor="confirmPassword" className="login-label">
               Confirm Password *
             </label>
-            <input
-              type="password"
+            <PasswordInput
               id="confirmPassword"
               name="confirmPassword"
               value={formData.confirmPassword}
               onChange={handleChange}
-              className="login-input"
               placeholder="••••••••"
               autoComplete="new-password"
             />

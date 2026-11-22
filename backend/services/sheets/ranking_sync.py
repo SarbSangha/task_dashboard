@@ -25,6 +25,7 @@ Who did what:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import date, datetime, timedelta
 from typing import Optional
@@ -48,6 +49,29 @@ OVERRIDE_AFTER_DAYS = 2
 KEYWORD_MATCH_WINDOW = timedelta(days=21)   # the job copies new keywords weekly
 RAW_RESPONSE_MAX_CHARS = 8000
 IST = timedelta(minutes=330)
+# keywords.keyword_norm is VARCHAR(500) and row_key (VARCHAR(600)) is
+# keyword_norm + "#<n>". A cell holding a long list of keywords (seen live:
+# ~600 chars) overflowed them and failed the WHOLE sheet's sync on every poll.
+STORED_NORM_MAX = 480
+# keywords.s_no is VARCHAR(40); it is only a display label, so a longer S.No
+# cell is cut rather than failing the whole sheet's sync.
+S_NO_MAX = 40
+
+
+def _fit_s_no(value):
+    return value[:S_NO_MAX] if isinstance(value, str) else value
+
+
+def _stored_norm(text: str) -> str:
+    """normalize_keyword(), fitted to the keyword_norm column. Unchanged for
+    anything that already fits (every existing row); a longer one keeps its
+    start plus a fingerprint of the whole text, so it stays unique and is the
+    same on every poll. Keyword.keyword (TEXT) still stores the full text."""
+    norm = normalize_keyword(text)
+    if len(norm) <= STORED_NORM_MAX:
+        return norm
+    digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
+    return f"{norm[:STORED_NORM_MAX - len(digest) - 1].rstrip()}~{digest}"
 
 
 def _event(db, sheet, tab, event_type, actor, *, keyword=None, email=None, column=None, old=None, new=None,
@@ -136,7 +160,7 @@ def sync_ranking_sheet(db: Session, sheet: TrackedSheet, tabs: dict, now: Option
         seen_count: dict = {}
         current = []
         for row in tab.rows:
-            norm = normalize_keyword(row.keyword)
+            norm = _stored_norm(row.keyword)
             seen_count[norm] = seen_count.get(norm, 0) + 1
             current.append((f"{norm}#{seen_count[norm]}", norm, row))
         now_keys = {key for key, _n, _r in current}
@@ -157,7 +181,7 @@ def sync_ranking_sheet(db: Session, sheet: TrackedSheet, tabs: dict, now: Option
                 stats["edited"] += 1
             elif kw is None:
                 kw = Keyword(sheet_id=sheet.id, tab_name=tab_name, row_key=key, keyword=row.keyword, keyword_norm=norm,
-                             target_url=_target_url(row) or None, s_no=row.s_no, row_number=row.row_number,
+                             target_url=_target_url(row) or None, s_no=_fit_s_no(row.s_no), row_number=row.row_number,
                              first_seen_at=now, last_seen_at=now, is_imported=first_sync)
                 db.add(kw)
                 db.flush()
@@ -180,7 +204,7 @@ def sync_ranking_sheet(db: Session, sheet: TrackedSheet, tabs: dict, now: Option
             if not first_sync and (kw.target_url or None) != url and not (kw.target_url is None and url is None):
                 _event(db, sheet, tab_name, "URL_CHANGED", SEO_API, keyword=kw, column="Live URL",
                        old=kw.target_url, new=url, meta={"approximateTime": True}, when=now)
-            kw.target_url, kw.s_no, kw.row_number, kw.last_seen_at = url, row.s_no, row.row_number, now
+            kw.target_url, kw.s_no, kw.row_number, kw.last_seen_at = url, _fit_s_no(row.s_no), row.row_number, now
             by_key[key] = (kw, row)
 
         for kw in missing:
@@ -321,7 +345,7 @@ def ingest_job_report(db: Session, sheet: TrackedSheet, report, now: Optional[da
         by_norm.setdefault(kw.keyword_norm, kw)
     stored, unknown = 0, []
     for res in report.results:
-        norm = normalize_keyword(res.keyword)
+        norm = _stored_norm(res.keyword)
         kw = by_norm.get(norm)
         if kw is None:
             n = sum(1 for k in keywords if k.keyword_norm == norm) + 1

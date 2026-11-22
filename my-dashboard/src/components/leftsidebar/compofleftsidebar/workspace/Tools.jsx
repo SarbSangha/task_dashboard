@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { authAPI, isRequestCanceled, itToolsAPI } from '../../../../services/api';
 import { isDisabledUser, pickerUsers, selectAllIds } from './toolAssignmentUsers';
+import DirectSigninPanel from './DirectSigninPanel';
 import './Tools.css';
 
 const EXTENSION_LAUNCH_EVENT = 'rmw:tool-hub-extension-launch';
@@ -1179,6 +1180,7 @@ function UsageSingleDayUserBarChart({ data = [], selectedDate = '', loading = fa
 const TOOL_ADMIN_SECTIONS = [
   { key: 'assigned', label: 'Tool' },
   { key: 'access', label: 'Access' },
+  { key: 'direct', label: 'Direct sign-in' },
   { key: 'add', label: 'Add Tool' },
 ];
 
@@ -4027,6 +4029,8 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
             </form>
           </section>
         )}
+
+        {activeView === 'tools' && isAdmin && toolAdminSection === 'direct' && <DirectSigninPanel />}
 
         {activeView === 'tools' && isAdmin && toolAdminSection === 'access' && (
           <section className="it-assignment-card">

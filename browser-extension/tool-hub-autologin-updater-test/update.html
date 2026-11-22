@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Update RMW Tool Hub extension</title>
+  <link rel="stylesheet" href="update.css">
+</head>
+<body>
+  <main>
+    <section id="welcome" class="welcome" hidden>
+      <h1>Welcome — the extension is installed 🎉</h1>
+      <ol>
+        <li>Keep the extension folder where it is. <b>Don't delete or move it</b> — Chrome runs the extension from it.</li>
+        <li>Open the dashboard and sign in; the extension connects automatically.</li>
+        <li>Allow updates now: pick this extension's folder once. Future updates then install <b>by themselves</b>.</li>
+      </ol>
+      <p class="tip">
+        <b>Important:</b> when Chrome asks to let this extension edit files, choose
+        <b>“Allow on every visit”</b> if it is offered (not “Allow this time”). Then updates keep installing
+        automatically even after you restart Chrome — no clicks needed.
+      </p>
+      <button id="setupFolder" type="button">Allow automatic updates</button>
+      <p id="welcomeStatus" class="status" role="status"></p>
+      <hr>
+    </section>
+    <div id="forced" class="forced" role="alert" hidden></div>
+    <h1 id="updateTitle">Extension update</h1>
+    <dl class="versions">
+      <dt>Installed</dt><dd id="current">…</dd>
+      <dt>Latest</dt><dd id="latest">checking…</dd>
+    </dl>
+    <p id="notes" class="notes" hidden></p>
+
+    <label class="option">
+      <input id="reloadTools" type="checkbox" checked>
+      Also reload open tool tabs (Freepik, Kling, ChatGPT…) so auto-fill and tracking use the new version.
+      Unsaved typing in those tabs would be lost.
+    </label>
+
+    <div class="actions">
+      <button id="update" type="button" disabled>Update now</button>
+      <button id="check" type="button" class="secondary">Check again</button>
+      <button id="forget" type="button" class="link" hidden>Choose a different folder</button>
+    </div>
+
+    <details class="help">
+      <summary>First time: which folder do I pick?</summary>
+      <p>Installed from the dashboard? Pick <code>C:\RMW EXT</code> (or the <code>RMW Extension</code> folder inside it)
+        and click <b>Allow</b> / <b>Edit files</b>. You only do this once.</p>
+      <p>Otherwise pick the folder this extension was loaded from: open <code>chrome://extensions</code>, find this
+        extension and look at <b>Loaded from</b> — the folder containing <code>manifest.json</code>.</p>
+      <p>If Chrome offers <b>“Allow on every visit”</b>, choose it: updates then install by themselves in the
+        background while you are away from the computer, with no clicks.</p>
+    </details>
+
+    <p id="status" class="status" role="status"></p>
+    <progress id="progress" max="1" value="0" hidden></progress>
+  </main>
+  <script src="update-config.js"></script>
+  <script src="updater-core.js"></script>
+  <script src="update.js"></script>
+</body>
+</html>

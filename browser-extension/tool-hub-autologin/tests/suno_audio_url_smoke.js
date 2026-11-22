@@ -1,11 +1,24 @@
 // Verifies the URL selector rejects the live-streaming endpoint.
 const fs = require('fs'), vm = require('vm');
 const src = fs.readFileSync(require('path').join(__dirname, '..', 'content-suno-capture.js'), 'utf8');
-const start = src.indexOf('const SUNO_STREAMING_HOST_RE');
-const end = src.indexOf('// ----------------------------------------------------------------------------\n// Live-capture arm/disarm');
-const ctx = { location: { href: 'https://suno.com/' }, URL, console, String, Array, Uint8Array };
+// Loads the WHOLE content script (it used to load a slice between two
+// comments, which broke silently once helpers moved around in the file), with
+// just enough of a page/extension environment for its top-level setup to run.
+// Timers are inert so nothing keeps running after the checks.
+const noop = () => {};
+const timers = { setTimeout: () => 0, clearTimeout: noop, setInterval: () => 0, clearInterval: noop };
+const storageArea = { get: (_k, cb) => { if (cb) cb({}); return Promise.resolve({}); }, set: (_v, cb) => { if (cb) cb(); return Promise.resolve(); } };
+const ctx = {
+  location: { href: 'https://suno.com/', hostname: 'suno.com', origin: 'https://suno.com' },
+  URL, URLSearchParams, console, String, Array, Uint8Array, Promise, JSON, Math, Date,
+  document: { addEventListener: noop, removeEventListener: noop, visibilityState: 'visible', querySelector: () => null, querySelectorAll: () => [] },
+  window: { addEventListener: noop, removeEventListener: noop, postMessage: noop, ...timers },
+  addEventListener: noop, removeEventListener: noop,
+  chrome: { runtime: { id: 'test', sendMessage: noop, onMessage: { addListener: noop } }, storage: { local: storageArea, session: storageArea } },
+  ...timers,
+};
 vm.createContext(ctx);
-vm.runInContext(src.slice(start, end), ctx);
+vm.runInContext(src, ctx);
 
 const AUDIOPIPE = 'https://audiopipe.suno.ai/?item_id=3807855e-4e72-4a63-bb4b-5b827863b496';
 const CDN = 'https://cdn1.suno.ai/197b0278-5b1a-4554-97e4-80204901aa98.mp3';

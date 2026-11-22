@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tool Hub Auto Login</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <h1>Tool Hub Auto Login</h1>
+    <p class="hint">✅ Installed by the one-click updater (test release 0.1.95 — published from the dashboard).</p>
+    <div class="update-row">
+      <span id="version">Version …</span>
+      <button id="openUpdate" type="button" class="secondary">Check for updates</button>
+    </div>
+    <p>Connect this browser to your company dashboard session.</p>
+
+    <label>
+      Backend API URL
+      <input id="apiBase" type="url" placeholder="https://dashboard.ritzmediaworld.in">
+    </label>
+
+    <label>
+      Session token optional
+      <input id="sessionToken" type="password" placeholder="Usually syncs automatically when the dashboard is open">
+    </label>
+
+    <p class="hint">Open the dashboard in another tab and the extension will try to sync `rmw_session_token_v1` automatically.</p>
+    <p class="hint">This extension does not save website passwords in Chrome storage. It only works for launches that start from the dashboard.</p>
+
+    <button id="save" type="button">Save</button>
+    <button id="clearToken" type="button" class="secondary">Clear token</button>
+
+    <p id="status" class="status"></p>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

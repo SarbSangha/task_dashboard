@@ -75,6 +75,41 @@ def report_tool(name: Optional[str], slug: Optional[str] = None) -> Optional[str
     return None
 
 
+# How a plan's fee counts in a period (the "Plan fees" toggle on Usage & Spend):
+#   spread  the fee spread evenly over the plan's own length (a yearly plan / 12
+#           a month, a quarterly / 3...), pro-rated to the period by days;
+#   paid    the fee counts in full in the period that holds its payment day
+#           (purchase date, then each renewal - utils/credit_report/purchases.py).
+FEE_MODE_SPREAD = "spread"
+FEE_MODE_PAID = "paid"
+FEE_MODES = (FEE_MODE_SPREAD, FEE_MODE_PAID)
+
+
+def normalize_fee_mode(value) -> str:
+    text = f"{value or ''}".strip().lower()
+    return text if text in FEE_MODES else FEE_MODE_SPREAD
+
+
+def plan_months(renewal_type: Optional[str], purchase_date: Optional[date], renewal_date: Optional[date],
+                billing: Optional[str] = None) -> int:
+    """How many months one payment of the account's cost covers:
+    the plan type from Tool Renewals (yearly 12, half-yearly 6, quarterly 3,
+    monthly 1); for custom dates the months from purchase to renewal date
+    (13 Dec 2025 -> 13 Dec 2026 = 12); otherwise the report's billing setting
+    (annual 12), else 1 (monthly)."""
+    from utils.tool_renewal_service import PLAN_PERIOD_MONTHS, normalize_renewal_type
+    months = PLAN_PERIOD_MONTHS.get(normalize_renewal_type(renewal_type))
+    if months:
+        return months
+    if purchase_date and renewal_date and renewal_date > purchase_date:
+        span = (renewal_date.year - purchase_date.year) * 12 + (renewal_date.month - purchase_date.month)
+        if renewal_date.day < purchase_date.day:
+            span -= 1
+        if span >= 1:
+            return span
+    return 12 if (billing or "").lower() == "annual" else 1
+
+
 def period_fee(monthly: float, start: date, end: date) -> float:
     """A monthly fee pro-rated to [start, end] by days, month by month."""
     total, day = 0.0, start
@@ -101,6 +136,8 @@ class Account:
     period_fee: float = 0.0
     tracked: bool = True                 # False: an AI tool whose usage the dashboard does not capture
     frequency_unconfirmed: bool = False  # the fee may be monthly or annual: being checked
+    plan_months: int = 1                 # months one payment covers (see plan_months)
+    undated: bool = False                # "paid" mode, but no purchase/renewal date: spread instead
 
 
 @dataclass
@@ -111,6 +148,12 @@ class CostSetup:
     accounts: dict = field(default_factory=dict)          # subscription accounts: id -> Account
     other_accounts: list = field(default_factory=list)    # active AI subscriptions with no usage tracked
     default_account: dict = field(default_factory=dict)   # tool -> account id for rows with no account
+    fee_mode: str = FEE_MODE_SPREAD
+
+    @property
+    def undated_accounts(self) -> list:
+        """Paid-mode accounts with a fee but no date to place its payment on."""
+        return [a for a in (*self.accounts.values(), *self.other_accounts) if a.undated]
 
     # ------------------------------------------------------------------ #
     # Python twins (tests, previous period checks)
@@ -156,14 +199,23 @@ def _key(text) -> str:
     return "".join(str(text or "").lower().split())
 
 
-def load_cost_setup(db: Session, start: date, end: date, display) -> CostSetup:
-    setup = CostSetup(start=start, end=end)
+def load_cost_setup(db: Session, start: date, end: date, display, fee_mode: str = FEE_MODE_SPREAD,
+                    today: Optional[date] = None) -> CostSetup:
+    fee_mode = normalize_fee_mode(fee_mode)
+    setup = CostSetup(start=start, end=end, fee_mode=fee_mode)
     untracked = {_key(t): t for t in display.untracked_ai_tools}
     c, t = ITPortalToolCredential, ITPortalTool
     # Named columns only: the report's read-only role cannot (and need not) read login secrets.
     rows = (db.query(c.id, c.scope, c.tool_cost, c.renewal_type, c.renewal_date, c.auto_renew, c.is_active,
-                     t.name, t.slug)
+                     c.purchase_date, t.name, t.slug)
             .join(t, c.tool_id == t.id).all())
+    paid_by_account: dict = {}
+    if fee_mode == FEE_MODE_PAID:
+        # Each payment on its own day (purchase date, earlier purchases, renewals).
+        from .purchases import PAID, load_tool_purchases
+        for item in load_tool_purchases(db, start, end, display=display, today=today)["items"]:
+            if item["status"] == PAID:
+                paid_by_account[item["accountId"]] = paid_by_account.get(item["accountId"], 0.0) + item["amountRupees"]
     for cred in rows:
         name = report_tool(cred.name, cred.slug)
         if (cred.scope or "company") != "company":
@@ -181,16 +233,30 @@ def load_cost_setup(db: Session, start: date, end: date, display) -> CostSetup:
         name = name if name in SUBSCRIPTION_TOOLS else other
         billing = display.billing.get(cred.id, "monthly")
         fee = float(cred.tool_cost) if cred.tool_cost is not None else None
-        monthly = (fee / 12.0 if billing == "annual" else fee) if fee is not None else None
+        # One payment covers the plan's own length: a yearly plan is fee / 12 a
+        # month, not the whole fee every month.
+        months = plan_months(cred.renewal_type, cred.purchase_date, cred.renewal_date, billing)
+        monthly = fee / months if fee is not None else None
+        spread_fee = period_fee(monthly, start, end) if monthly else 0.0
+        undated = False
+        if fee_mode == FEE_MODE_PAID and fee:
+            if cred.purchase_date or cred.renewal_date:
+                this_period = paid_by_account.get(cred.id, 0.0)
+            else:
+                this_period, undated = spread_fee, True     # no day to put the payment on: spread it
+        else:
+            this_period = spread_fee
         account = Account(
-            id=cred.id, tool=name, label=display.account_label(cred.id, name), monthly_fee=monthly, billing=billing,
+            id=cred.id, tool=name, label=display.account_label(cred.id, name), monthly_fee=monthly,
+            billing="annual" if months == 12 else billing,
             renewal_type=(cred.renewal_type or "MANUAL"), renewal_date=cred.renewal_date,
             auto_renew=bool(cred.auto_renew), is_active=bool(cred.is_active),
-            period_fee=period_fee(monthly, start, end) if monthly else 0.0,
+            period_fee=this_period,
             tracked=not other, frequency_unconfirmed=cred.id in display.billing_unconfirmed,
+            plan_months=months, undated=undated,
         )
         if other:
-            if account.is_active and account.monthly_fee:
+            if account.is_active and account.monthly_fee and account.period_fee:
                 setup.other_accounts.append(account)
             continue
         setup.accounts[cred.id] = account
@@ -208,4 +274,5 @@ def load_cost_setup(db: Session, start: date, end: date, display) -> CostSetup:
 
 
 __all__ = ["PAY_PER_USE", "SUBSCRIPTION", "PAY_PER_USE_TOOLS", "SUBSCRIPTION_TOOLS", "CostSetup", "Account",
-           "load_cost_setup", "period_fee", "report_tool"]
+           "load_cost_setup", "period_fee", "report_tool", "FEE_MODE_SPREAD", "FEE_MODE_PAID", "FEE_MODES",
+           "normalize_fee_mode", "plan_months"]

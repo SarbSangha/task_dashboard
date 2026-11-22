@@ -104,6 +104,16 @@ def poll_sheet(db: Session, sheet: TrackedSheet, now: Optional[datetime] = None,
         sheet.last_poll_status, sheet.last_poll_error = "error", str(exc)
         db.commit()
         return {"error": str(exc)}
+    except Exception as exc:
+        # A failed flush leaves the session unusable: without this rollback the
+        # commit in `finally` raised PendingRollbackError, which hid the real
+        # error, kept the poll lease and never marked the sheet as failing.
+        db.rollback()
+        root = getattr(exc, "orig", None) or exc
+        sheet.last_poll_status = "error"
+        sheet.last_poll_error = (f"{type(root).__name__}: {str(root).strip().splitlines()[0] if str(root).strip() else ''}")[:2000]
+        db.commit()
+        raise
     finally:
         sheet.poll_lease_until = None
         db.commit()

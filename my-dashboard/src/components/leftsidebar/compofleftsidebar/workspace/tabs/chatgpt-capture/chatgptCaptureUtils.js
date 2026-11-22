@@ -103,10 +103,35 @@ function buildUnclosedEntityMarkerRegex() {
   return new RegExp(start + '.*$', 's');
 }
 
+// A marker is START kind SEP payload END. For kind "entity" the payload is a
+// JSON array like ["software","Claude Code"] and ChatGPT shows just the name
+// on screen - so keep the name. Deleting the whole marker (the old rule)
+// turned "such as Claude Code, Cursor, or OpenAI Codex." into
+// "such as , , or ." (confirmed live, 2026-11-19). Every other kind
+// (citations, image groups) has no readable text and is still removed.
+const ENTITY_MARKER_SEPARATOR_CODE = 0xe202;
+
+function inlineMarkerReplacement(marker) {
+  const separator = String.fromCharCode(ENTITY_MARKER_SEPARATOR_CODE);
+  const body = marker.slice(1, -1);
+  const separatorIndex = body.indexOf(separator);
+  if (separatorIndex === -1 || body.slice(0, separatorIndex) !== 'entity') return '';
+  try {
+    const parsed = JSON.parse(body.slice(separatorIndex + 1));
+    if (Array.isArray(parsed)) {
+      if (typeof parsed[1] === 'string') return parsed[1];
+      return parsed.find((item) => typeof item === 'string') || '';
+    }
+  } catch {
+    // unparseable payload - fall through to removing it, as before
+  }
+  return '';
+}
+
 export function sanitizeResponseText(text) {
   if (!text) return text;
   return text
-    .replace(buildEntityMarkerRegex(), '')
+    .replace(buildEntityMarkerRegex(), inlineMarkerReplacement)
     .replace(buildUnclosedEntityMarkerRegex(), '')
     .replace(/ {2,}/g, ' ')
     .trim();

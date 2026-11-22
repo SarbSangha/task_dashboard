@@ -55,7 +55,12 @@ class _FakeResponse:
 
     def raise_for_status(self):
         if self._status_error:
-            raise asset_mirror.httpx.HTTPStatusError("expired token", request=None, response=None)
+            # Shaped like a real httpx error, which always carries the response:
+            # _describe_fetch_error reads its status code and body.
+            httpx = asset_mirror.httpx
+            request = httpx.Request("GET", "https://files2.heygen.ai/asset")
+            response = httpx.Response(403, text="<Error><Code>AccessDenied</Code>Request has expired</Error>", request=request)
+            raise httpx.HTTPStatusError("expired token", request=request, response=response)
 
 
 class _FakeHttpClient:

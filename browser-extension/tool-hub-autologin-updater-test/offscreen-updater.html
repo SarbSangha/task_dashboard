@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>RMW silent updater</title></head>
+<body>
+  <!-- Hidden page (chrome.offscreen) that installs an update without opening a tab.
+       Only used when Chrome already holds the folder permission; it never prompts. -->
+  <script src="update-config.js"></script>
+  <script src="updater-core.js"></script>
+  <script src="offscreen-updater.js"></script>
+</body>
+</html>

@@ -1,5 +1,5 @@
 try {
-  importScripts('background-chatgpt-capture.js', 'background-claude-capture.js', 'background-claude-cic-capture.js', 'background-freepik-capture.js', 'background-heygen-capture.js', 'background-higgsfield-capture.js', 'background-envato-capture.js', 'background-flow-capture.js', 'background-elevenlabs-capture.js', 'background-suno-capture.js', 'background-epidemicsound-capture.js', 'background-splice-capture.js', 'background-figma-capture.js', 'background-grammarly-docs-capture.js', 'background-main.js');
+  importScripts('background-chatgpt-capture.js', 'background-claude-capture.js', 'background-claude-cic-capture.js', 'background-freepik-capture.js', 'background-heygen-capture.js', 'background-higgsfield-capture.js', 'background-envato-capture.js', 'background-flow-capture.js', 'background-elevenlabs-capture.js', 'background-suno-capture.js', 'background-suno-balance.js','background-epidemicsound-capture.js', 'background-epidemicsound-balance.js','background-splice-capture.js', 'background-figma-capture.js', 'background-grammarly-docs-capture.js', 'background-main.js');
 } catch (error) {
   try {
     console.error('RMW Tool Hub background failed to load:', error);
@@ -14,4 +14,14 @@ try {
       return false;
     });
   }
+}
+
+// Admin-granted direct sign-in exceptions. Loaded separately so a failure here
+// can never stop the main background from loading.
+try {
+  importScripts('background-direct-signin.js');
+} catch (error) {
+  try {
+    console.error('RMW Tool Hub direct sign-in module failed to load:', error);
+  } catch (_) {}
 }

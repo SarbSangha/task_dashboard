@@ -7,8 +7,13 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from models_new import PendingPasswordChange, User, UserApprovalRequest, UserRole
-from routers.tasks_router import notification_dispatcher
 from services.notification_outbox_service import record_notification_outbox_failure
+# routers.tasks_router (notification_dispatcher) is imported inside
+# push_admin_realtime_event, not here: loading any router runs
+# routers/__init__.py, which loads auth_router, which imports this module -
+# so a top-level import crashed whenever this module loaded first ("cannot
+# import name 'pending_password_change_for_request' from partially
+# initialized module"). Same dispatcher object either way.
 
 
 logger = logging.getLogger(__name__)
@@ -86,6 +91,8 @@ def push_admin_realtime_event(
     message: str,
     metadata: Optional[dict] = None,
 ) -> None:
+    from routers.tasks_router import notification_dispatcher  # see the note at the imports
+
     payload = {
         "eventType": event_type,
         "title": title,

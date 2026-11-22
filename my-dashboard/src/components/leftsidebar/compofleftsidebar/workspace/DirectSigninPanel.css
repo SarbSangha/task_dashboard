@@ -1,0 +1,145 @@
+/* Tools -> Direct sign-in (DirectSigninPanel.jsx). Card, input and button
+   looks come from Tools.css (.it-admin-card, .it-primary-btn, ...). */
+
+.direct-signin-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  gap: 1rem;
+  align-items: start;
+  margin-bottom: 1.5rem;
+}
+
+.direct-signin-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-top: 0.9rem;
+  min-width: 0;
+}
+
+.direct-signin-field > span {
+  color: var(--color-text-secondary);
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.direct-signin-field small {
+  font-weight: 400;
+  opacity: 0.8;
+}
+
+.direct-signin-row {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  gap: 0.75rem;
+}
+
+.direct-signin-hint {
+  margin: 0.9rem 0 0;
+  color: var(--color-text-secondary);
+  font-size: 0.74rem;
+  line-height: 1.4;
+}
+
+.direct-signin-empty {
+  margin: 1rem 0 0;
+  color: var(--color-text-secondary);
+  font-size: 0.82rem;
+}
+
+.direct-signin-table-wrap {
+  margin-top: 0.75rem;
+  overflow-x: auto;
+}
+
+.direct-signin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+.direct-signin-table th,
+.direct-signin-table td {
+  padding: 0.65rem 0.5rem;
+  border-bottom: 1px solid var(--color-border-subtle);
+  text-align: left;
+  vertical-align: middle;
+  color: var(--color-text);
+}
+
+.direct-signin-table thead th {
+  color: var(--color-text-secondary);
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.direct-signin-table td strong {
+  display: block;
+  font-weight: 600;
+}
+
+.direct-signin-table td small {
+  display: block;
+  margin-top: 0.15rem;
+  color: var(--color-text-secondary);
+  font-size: 0.72rem;
+}
+
+.direct-signin-actions {
+  white-space: nowrap;
+  text-align: right;
+}
+
+.direct-signin-actions button + button {
+  margin-left: 0.4rem;
+}
+
+.direct-signin-status {
+  display: inline-block;
+  padding: 0.2rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid;
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
+.direct-signin-status.is-active {
+  color: var(--color-feedback-success-text);
+  background: var(--color-feedback-success-bg);
+  border-color: var(--color-feedback-success-border);
+}
+
+.direct-signin-status.is-expired {
+  color: var(--color-feedback-warning-text);
+  background: var(--color-feedback-warning-bg);
+  border-color: var(--color-feedback-warning-border);
+}
+
+.direct-signin-status.is-disabled {
+  color: var(--color-text-secondary);
+  background: transparent;
+  border-color: var(--color-border-subtle);
+}
+
+.direct-signin-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+@media (max-width: 1024px) {
+  .direct-signin-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 560px) {
+  .direct-signin-row {
+    grid-template-columns: 1fr;
+  }
+}

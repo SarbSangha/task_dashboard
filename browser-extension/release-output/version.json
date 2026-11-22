@@ -1,0 +1,10 @@
+{
+  "version": "0.1.99",
+  "name": "RMW Tool Hub Auto Login (Updater test)",
+  "size": 938284,
+  "sha256": "dbdcb8cf940f8cc6f146d207bc7a6dba83528c8f59e3a58ca5ac9b2ebf454429",
+  "signature": "n4m1rqrw+o3C2ZGNoSsKFEL76qT3UJKcqVV5R/4tAE3KmEarOYOU4tRz56UMW0eveItgkAUpmWg54qdYKmOwSA==",
+  "releasedAt": "2026-11-19T11:40:10+00:00",
+  "notes": "Force update: a new admin click shows the update at once, checks every minute, admin sees Waiting for user",
+  "files": 120
+}

@@ -1,0 +1,330 @@
+/* Settings popover (SettingSidebar.jsx). Positioning/z-index come from
+   SettingSidebar.css (.settings-sidebar); this file is the visual layer.
+   Theme tokens only (index.css) - emerald primary, follows light/dark. */
+
+/* Sub-panels (Notifications, Login & Security, ...) sit beside the menu using
+   this variable, so widening the menu here keeps them all aligned. */
+:root { --settings-sidebar-width: min(300px, 92vw); }
+
+.settings-sidebar.stg-menu {
+  --stg-tint: color-mix(in srgb, var(--color-primary) 11%, transparent);
+  --stg-tint-strong: color-mix(in srgb, var(--color-primary) 18%, transparent);
+  width: var(--settings-sidebar-width);
+  border-radius: 18px;
+  border-color: var(--color-border);
+  background: var(--color-surface-drawer);
+  box-shadow:
+    0 24px 48px -20px rgba(2, 6, 23, 0.35),
+    0 2px 6px rgba(2, 6, 23, 0.06);
+  animation: stg-pop 0.18s cubic-bezier(0.2, 0.9, 0.3, 1.2);
+  transform-origin: top right;
+  /* Above the sub-panels' click-away overlays, so switching from one
+     settings section to another is one click instead of two. */
+  z-index: 2147483302;
+}
+
+@keyframes stg-pop {
+  from { opacity: 0; transform: translateY(-6px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* ---- Header: who is signed in ---------------------------------------------- */
+
+.stg-header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 16px 14px 14px 16px;
+  border-bottom: 1px solid var(--color-divider);
+  background:
+    radial-gradient(120% 140% at 100% 0%, var(--stg-tint) 0%, transparent 60%),
+    var(--color-surface-elevated);
+}
+
+.stg-header::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 3px;
+  background: var(--color-nav-active, linear-gradient(135deg, #059669 0%, #10b981 100%));
+}
+
+.stg-profile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.stg-avatar {
+  flex: 0 0 auto;
+  padding: 2px;
+  border-radius: 50%;
+  background: var(--color-nav-active, linear-gradient(135deg, #059669 0%, #10b981 100%));
+  --user-avatar-fallback-background: var(--color-surface);
+  --user-avatar-fallback-color: var(--color-primary-strong);
+}
+
+.stg-avatar > div { border: 2px solid var(--color-surface-drawer); }
+
+.stg-profile-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.stg-profile-name {
+  color: var(--color-text);
+  font-size: 14.5px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stg-profile-role {
+  align-self: flex-start;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--stg-tint);
+  color: var(--color-primary-strong);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.stg-close {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 10px;
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+
+.stg-close:hover {
+  color: var(--color-text);
+  border-color: var(--color-border-strong);
+  transform: rotate(90deg);
+}
+
+/* ---- Body / groups ------------------------------------------------------------ */
+
+.stg-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 8px 8px;
+  scrollbar-width: thin;
+}
+
+.stg-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 0 4px;
+}
+
+.stg-group + .stg-group { border-top: 1px solid var(--color-border-subtle); }
+
+.stg-group-title {
+  padding: 2px 10px 6px;
+  color: var(--color-text-muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+/* ---- Menu items ------------------------------------------------------------------ */
+
+.stg-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--color-text);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.stg-item:hover { background: var(--color-hover-surface); }
+
+.stg-item.is-active {
+  background: var(--stg-tint);
+  border-color: color-mix(in srgb, var(--color-primary) 30%, transparent);
+}
+
+.stg-item-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--color-surface-muted);
+  color: var(--color-text-secondary);
+  transition: background-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+}
+
+.stg-item:hover .stg-item-icon,
+.stg-item.is-active .stg-item-icon {
+  background: var(--stg-tint-strong);
+  color: var(--color-primary-strong);
+}
+
+.stg-item:hover .stg-item-icon { transform: scale(1.05); }
+
+.stg-item-text {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.stg-item-label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.stg-item-hint {
+  font-size: 11.5px;
+  color: var(--color-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stg-item-chevron {
+  display: grid;
+  color: var(--color-text-muted);
+  opacity: 0.6;
+  transition: transform 0.15s ease, opacity 0.15s ease, color 0.15s ease;
+}
+
+.stg-item:hover .stg-item-chevron { opacity: 1; transform: translateX(2px); }
+.stg-item.is-active .stg-item-chevron { opacity: 1; color: var(--color-primary-strong); transform: translateX(2px); }
+
+.stg-badge {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 999px;
+  background: var(--color-accent-2, #f59e0b);
+  color: #1c1917;
+  font-size: 11px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent-2, #f59e0b) 22%, transparent);
+}
+
+/* ---- Appearance segmented control ---------------------------------------------- */
+
+.stg-theme {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 4px;
+  padding: 8px 10px;
+}
+
+.stg-theme-label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.stg-segment {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--color-surface-muted);
+  border: 1px solid var(--color-border-subtle);
+}
+
+.stg-segment button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.stg-segment button:hover { color: var(--color-text); }
+
+.stg-segment button.is-on {
+  background: var(--color-surface);
+  color: var(--color-primary-strong);
+  box-shadow: 0 1px 2px rgba(2, 6, 23, 0.12), 0 0 0 1px var(--color-border-subtle);
+}
+
+/* ---- Footer ------------------------------------------------------------------------- */
+
+.stg-footer {
+  padding: 8px;
+  border-top: 1px solid var(--color-divider);
+  background: var(--color-surface-elevated);
+}
+
+.stg-logout {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--color-feedback-error-text);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.stg-logout:hover {
+  background: var(--color-feedback-error-bg);
+  border-color: var(--color-feedback-error-border);
+}
+
+/* ---- Focus + motion ------------------------------------------------------------------- */
+
+.stg-item:focus-visible,
+.stg-close:focus-visible,
+.stg-segment button:focus-visible,
+.stg-logout:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-sidebar.stg-menu { animation: none; }
+  .stg-item, .stg-item-icon, .stg-item-chevron, .stg-close { transition: none; }
+}

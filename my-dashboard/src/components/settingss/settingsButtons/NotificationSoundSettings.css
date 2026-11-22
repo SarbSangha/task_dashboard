@@ -1,0 +1,67 @@
+/* Settings -> Notifications -> "Notification sound" (NotificationSoundSettings.jsx) */
+
+.nss-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--color-divider);
+  background: var(--color-surface-elevated);
+  font-size: 13px;
+  color: var(--color-text);
+}
+
+.nss-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.nss-row strong { font-size: 13px; }
+.nss-muted { margin: 2px 0 0; color: var(--color-text-muted); font-size: 12px; }
+
+.nss-switch { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 600; }
+.nss-switch input { width: 16px; height: 16px; cursor: pointer; accent-color: var(--color-primary); }
+
+.nss-volume label { font-size: 12px; color: var(--color-text-muted); min-width: 52px; }
+.nss-volume input[type="range"] { flex: 1; accent-color: var(--color-primary); min-width: 0; }
+.nss-volume-n { width: 40px; text-align: right; font-variant-numeric: tabular-nums; font-size: 12px; }
+.nss-disabled { opacity: 0.5; }
+
+.nss-kinds { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.nss-kind {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 8px;
+}
+.nss-kind-text { display: flex; flex-direction: column; min-width: 0; }
+.nss-kind-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
+.nss-kind-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.nss-btn {
+  border: 1px solid var(--color-button-outline-border, var(--color-border));
+  background: transparent;
+  color: var(--color-button-outline-text, var(--color-text));
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--theme-transition-fast);
+}
+.nss-btn:hover:not(:disabled) { background: var(--color-hover-surface, rgba(0, 0, 0, 0.04)); }
+.nss-btn:disabled { opacity: 0.55; cursor: default; }
+.nss-btn--quiet { border-color: transparent; color: var(--color-text-muted); }
+
+.nss-admin-note { font-size: 11px; }
+.nss-notice {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-feedback-info-text);
+  background: var(--color-feedback-info-bg);
+  border: 1px solid var(--color-feedback-info-border);
+  border-radius: 7px;
+  padding: 5px 8px;
+}
+.nss-error { margin: 0; font-size: 12px; color: var(--color-feedback-error-text); }

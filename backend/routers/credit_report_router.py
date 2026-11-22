@@ -168,6 +168,8 @@ def credit_report_live_sheet(
     fresh: bool = Query(False, description="Skip a report finished in the last few seconds (Refresh)"),
     allowStale: bool = Query(False, description="Home: a report up to LIVE_SHEET_STALE_SECONDS old is "
                                                 "returned at once and rebuilt in the background"),
+    feeMode: str = Query("spread", pattern="^(spread|paid)$",
+                         description="Plan fees: spread over each plan, or paid = counted on the payment day"),
     db: Session = Depends(get_operational_db),
     _: User = Depends(require_credit_report_access),
 ):
@@ -185,7 +187,7 @@ def credit_report_live_sheet(
     scan = bool((search or "").strip() or (outputType or "").strip().lower() not in ("", "all"))
     build_limit = limit if scan else max(limit, 800)
     key = (start_iso, end_iso, department, user, tool, client, tuple(accounts), outputType, search,
-           excludeTestAccounts, build_limit)
+           excludeTestAccounts, build_limit, feeMode)
 
     def build() -> dict:
         # Its own session: with allowStale the build may run in the
@@ -205,6 +207,7 @@ def credit_report_live_sheet(
                 search=search,
                 exclude_test_accounts=excludeTestAccounts,
                 log_limit=build_limit,
+                fee_mode=feeMode,
             )
         finally:
             build_db.rollback()
@@ -347,11 +350,12 @@ DASHBOARD = "dashboard"
 
 
 def _export_dashboard(db: Session, start_iso: Optional[str], end_iso: Optional[str], exclude_test_accounts: bool,
-                      selection: dict) -> FileResponse:
+                      selection: dict, fee_mode: str = "spread") -> FileResponse:
     """The interactive dashboard workbook: every row of the period, with the
     page's current filters as its starting filter values (the workbook
     applies them itself, so the export's own filters cover the whole period)."""
-    filters = ReportFilters.build(start=start_iso, end=end_iso, exclude_test_accounts=exclude_test_accounts)
+    filters = ReportFilters.build(start=start_iso, end=end_iso, exclude_test_accounts=exclude_test_accounts,
+                                  fee_mode=fee_mode)
     db.close()
     fd, path = tempfile.mkstemp(prefix="credit-dashboard-", suffix=".xlsm")
     os.close(fd)
@@ -392,6 +396,8 @@ def export_credit_report(
                                              "dashboard = the Usage & Spend page as an interactive workbook"),
     format: str = Query("xlsx", description="xlsx, or pdf (management version only)"),
     search: Optional[str] = Query(None, description="dashboard version: the page's search, its starting value"),
+    feeMode: str = Query("spread", pattern="^(spread|paid)$",
+                         description="Plan fees: spread over each plan, or paid = counted on the payment day"),
     db: Session = Depends(get_operational_db),
     _: User = Depends(require_credit_report_access),
 ):
@@ -403,7 +409,7 @@ def export_credit_report(
         return _export_dashboard(db, start_iso, end_iso, excludeTestAccounts, {
             "tool": tool, "account_ids": _parse_account_ids(account), "department": department,
             "user_id": user, "client": client, "search": search,
-        })
+        }, fee_mode=feeMode)
     if tool and tool.strip() and tool.strip() not in TOOL_NAMES:
         raise HTTPException(status_code=400, detail=f"Unknown tool: {tool}")
     if version not in VERSIONS:
@@ -419,7 +425,7 @@ def export_credit_report(
 
     filters = ReportFilters.build(start=start_iso, end=end_iso, department=department, user_id=user,
                                   tool=tool, client=client, accounts=_parse_account_ids(account),
-                                  exclude_test_accounts=excludeTestAccounts)
+                                  exclude_test_accounts=excludeTestAccounts, fee_mode=feeMode)
     if filters.user_id not in (None, UNASSIGNED_USER_ID):
         target = db.query(User.name).filter(User.id == filters.user_id).scalar()
         filters.user_label = filters.display.person_name(filters.user_id, target) if target else f"User #{filters.user_id}"

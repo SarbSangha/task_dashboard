@@ -2,76 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { chatgptCaptureAPI } from '../../../../../../services/api';
 import ConversationChatView from './ConversationChatView';
 import GenerationWorkspace from './GenerationWorkspace';
-import DeveloperConsole from './DeveloperConsole';
-import JsonViewer from './JsonViewer';
-import {
-  copyTextToClipboard,
-  formatAbsoluteTime,
-  formatRelativeTime,
-  getConversationHealthMeta,
-  normalizeApiError,
-} from './chatgptCaptureUtils';
-
-// Mirrors claude-capture/ClaudeConversationDetailDrawer.jsx's CopyableField
-// (itself the EventDetailPanel.jsx pattern).
-function CopyableField({ label, value, copyable, href }) {
-  const [copied, setCopied] = useState(false);
-  const hasValue = value && value !== '—';
-
-  const handleCopy = async () => {
-    if (!hasValue) return;
-    const ok = await copyTextToClipboard(String(value));
-    setCopied(ok);
-    if (ok) window.setTimeout(() => setCopied(false), 1400);
-  };
-
-  return (
-    <div className="chatgpt-capture-field">
-      <span className="chatgpt-capture-field-label">{label}</span>
-      <span className="chatgpt-capture-field-value-row">
-        <span className="chatgpt-capture-field-value">
-          {href && hasValue ? (
-            <a href={href} target="_blank" rel="noreferrer noopener">{value}</a>
-          ) : (
-            value
-          )}
-        </span>
-        {copyable && hasValue && (
-          <button type="button" className="chatgpt-capture-copy-icon-btn" onClick={handleCopy} aria-label={`Copy ${label}`}>
-            {copied ? '✓' : '⧉'}
-          </button>
-        )}
-      </span>
-    </div>
-  );
-}
-
-function CollapsibleSection({ title, count, defaultOpen = false, children }) {
-  const [open, setOpen] = useState(defaultOpen);
-  // Only mount the (potentially heavy) body once it has been opened at least
-  // once - keeps opening a conversation cheap when these stay collapsed.
-  const [everOpened, setEverOpened] = useState(defaultOpen);
-  const handleToggle = () => {
-    setOpen((prev) => {
-      if (!prev) setEverOpened(true);
-      return !prev;
-    });
-  };
-  return (
-    <div>
-      <button
-        type="button"
-        className="cgpt-person-section-toggle"
-        onClick={handleToggle}
-        aria-expanded={open}
-      >
-        <span>{title}{count != null ? ` (${count})` : ''}</span>
-        <span aria-hidden="true">{open ? '▲' : '▼'}</span>
-      </button>
-      <div className="cgpt-person-section-body" hidden={!open}>{everOpened ? children : null}</div>
-    </div>
-  );
-}
+import ConversationInsightsPanel from './ConversationInsightsPanel';
+import { normalizeApiError } from './chatgptCaptureUtils';
 
 /**
  * One conversation's full transcript - opened by clicking a row in
@@ -168,8 +100,6 @@ export default function ChatGptConversationDetailDrawer({ conversationId, onClos
   }, [conversationId, detail, messages, media]);
 
   const header = detail;
-  const healthMeta = header ? getConversationHealthMeta(header.captureHealth) : null;
-  const conversationUrl = conversationId ? `https://chatgpt.com/c/${conversationId}` : null;
 
   return (
     <>
@@ -233,43 +163,14 @@ export default function ChatGptConversationDetailDrawer({ conversationId, onClos
                 />
               </div>
 
-              <div className="chatgpt-capture-event-detail cgpt-person-detail-fields-col">
-                <div className="chatgpt-capture-event-detail-fields">
-                  <CopyableField
-                    label="Status"
-                    value={healthMeta ? `${healthMeta.icon} ${healthMeta.label}` : '—'}
-                  />
-                  <CopyableField label="Owner" value={header?.ownerName || 'Unattributed'} />
-                  <CopyableField label="Model" value={header?.model || '—'} />
-                  <CopyableField label="Prompts" value={header?.promptsCount ?? 0} />
-                  <CopyableField label="Responses" value={header?.responsesCount ?? 0} />
-                  <CopyableField label="Images" value={header?.imagesCount ?? 0} />
-                  <CopyableField label="Files" value={header?.filesCount ?? 0} />
-                  <CopyableField label="Events" value={header?.eventCount ?? 0} />
-                  <CopyableField
-                    label="First seen"
-                    value={header?.createdAt ? `${formatAbsoluteTime(header.createdAt)} (${formatRelativeTime(header.createdAt)})` : '—'}
-                  />
-                  <CopyableField
-                    label="Last activity"
-                    value={header?.lastActivityAt ? `${formatAbsoluteTime(header.lastActivityAt)} (${formatRelativeTime(header.lastActivityAt)})` : '—'}
-                  />
-                  <CopyableField label="Conversation URL" value={conversationUrl || '—'} href={conversationUrl || undefined} copyable />
-                  <CopyableField label="Conversation ID" value={conversationId || '—'} copyable />
-                </div>
-
-                <CollapsibleSection title="Developer Console">
-                  <DeveloperConsole
-                    events={events}
-                    media={media}
-                    detail={detail}
-                    loading={loading && !events.length}
-                    error=""
-                  />
-                </CollapsibleSection>
-
-                {header && <JsonViewer data={header} label="Raw conversation record" collapsedByDefault />}
-              </div>
+              <ConversationInsightsPanel
+                conversationId={conversationId}
+                header={header}
+                detail={detail}
+                events={events}
+                media={media}
+                loading={loading}
+              />
             </div>
           )}
         </div>

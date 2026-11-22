@@ -308,6 +308,69 @@
   color: var(--color-placeholder);
 }
 
+/* Password field with show/hide eye toggle */
+.login-password-wrapper {
+  position: relative;
+}
+
+.login-input.login-input--with-toggle {
+  padding-right: 48px;
+}
+
+/* Text field masked as dots - see PasswordInput.jsx for why it isn't type=password */
+.login-input--masked {
+  -webkit-text-security: disc;
+}
+
+.login-input--masked::placeholder {
+  -webkit-text-security: none;
+}
+
+/* Hide Edge's built-in reveal button so only one eye shows */
+.login-input--with-toggle::-ms-reveal,
+.login-input--with-toggle::-ms-clear {
+  display: none;
+}
+
+.login-password-toggle {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-placeholder);
+  cursor: pointer;
+  transition: color var(--theme-transition-fast), background var(--theme-transition-fast);
+}
+
+.login-password-toggle svg {
+  width: 20px;
+  height: 20px;
+}
+
+.login-password-toggle:hover:not(:disabled) {
+  color: var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 10%, transparent);
+}
+
+.login-password-toggle:focus-visible {
+  outline: var(--outline-focus);
+  outline-offset: 1px;
+}
+
+.login-password-toggle:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
 .login-input:hover:not(:disabled):not(:focus) {
   border-color: var(--color-border-strong);
 }

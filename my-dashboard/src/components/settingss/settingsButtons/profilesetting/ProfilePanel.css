@@ -1,0 +1,159 @@
+/* Profile panel (ProfileSettingPanel.jsx) - layout on top of the shared
+   SettingsPanelShell kit. Restyles AvatarUpload only inside this panel. */
+
+.prf-hero {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas:
+    'avatar text'
+    'avatar actions'
+    'avatar hint'
+    'error error';
+  column-gap: 16px;
+  row-gap: 6px;
+  align-items: center;
+  background:
+    radial-gradient(120% 140% at 100% 0%, var(--sps-tint) 0%, transparent 60%),
+    var(--color-surface);
+}
+
+/* Let AvatarUpload's own pieces sit directly in the hero grid. */
+.prf-hero .avatar-upload-container { display: contents; }
+
+.prf-hero .avatar-preview {
+  grid-area: avatar;
+  width: 84px;
+  height: 84px;
+  margin: 0;
+  padding: 3px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--sps-gradient);
+  box-shadow: 0 10px 22px -12px var(--color-primary);
+  overflow: visible;
+}
+
+.prf-hero .avatar-image,
+.prf-hero .avatar-placeholder {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  border: 3px solid var(--color-surface);
+  object-fit: cover;
+}
+
+.prf-hero .avatar-placeholder {
+  display: grid;
+  place-items: center;
+  background: var(--color-surface-muted);
+}
+
+.prf-hero .avatar-placeholder-text {
+  color: var(--color-primary-strong);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.1;
+  text-align: center;
+}
+
+.prf-hero .avatar-placeholder-text.is-initials {
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.prf-hero-text {
+  grid-area: text;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.prf-hero-name {
+  color: var(--color-text);
+  font-size: 16px;
+  font-weight: 800;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prf-hero-email {
+  color: var(--color-text-muted);
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prf-hero-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.prf-hero .avatar-actions {
+  grid-area: actions;
+  display: flex;
+  gap: 8px;
+  margin: 4px 0 0;
+}
+
+.prf-hero .avatar-upload-btn,
+.prf-hero .avatar-delete-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.prf-hero .avatar-upload-btn {
+  border: 1px solid color-mix(in srgb, var(--color-primary) 35%, transparent);
+  background: var(--sps-tint);
+  color: var(--color-primary-strong);
+}
+
+.prf-hero .avatar-upload-btn:hover {
+  background: var(--sps-tint-strong);
+  border-color: var(--color-primary);
+}
+
+.prf-hero .avatar-delete-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--color-feedback-error-text);
+}
+
+.prf-hero .avatar-delete-btn:hover:not(:disabled) {
+  background: var(--color-feedback-error-bg);
+  border-color: var(--color-feedback-error-border);
+}
+
+.prf-hero .avatar-hint {
+  grid-area: hint;
+  margin: 0;
+  text-align: left;
+  color: var(--color-text-muted);
+  font-size: 11px;
+}
+
+.prf-hero .avatar-error {
+  grid-area: error;
+  margin: 4px 0 0;
+  color: var(--color-feedback-error-text);
+  font-size: 12px;
+}
+
+.prf-flag-request {
+  display: flex;
+  gap: 8px;
+}
+
+.prf-flag-request .sps-select { flex: 1; min-width: 0; }

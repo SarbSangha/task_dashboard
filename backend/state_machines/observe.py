@@ -68,6 +68,14 @@ def _listener(machine: Machine, where: str):
             _violations[key] += 1
         if first:
             logger.warning("state machine %s on %s: %s", machine.name, where, verdict.detail)
+        try:
+            # Durable log (persist.py): memory-only here, saved in the background.
+            from . import persist
+            saved_key = (key[0], key[1], "(new)" if key[2] is None else key[2],
+                         "(null)" if key[3] is None else key[3], key[4])
+            persist.record(saved_key, verdict.detail, target)
+        except Exception:  # noqa: BLE001 - logging must never break a write
+            pass
         if machine.name in _enforced():
             raise IllegalTransition(verdict.detail)
     return on_set

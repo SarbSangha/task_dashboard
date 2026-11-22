@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams, Link } from 'react-router-dom';
 import axios from 'axios';
 import { useTheme } from '../../context/ThemeContext';
 import { useCustomDialogs } from '../common/CustomDialogs';
+import PasswordInput from './PasswordInput';
 import './Login.css';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -157,30 +158,28 @@ export function ResetPassword() {
         <form onSubmit={handleSubmit}>
           <div className="login-form-group">
             <label htmlFor="rp-password" className="login-label">New Password</label>
-            <input
-              type="password"
+            <PasswordInput
               id="rp-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               required
               disabled={loading}
               minLength={6}
-              className="login-input"
               placeholder="••••••••"
+              autoComplete="new-password"
             />
           </div>
 
           <div className="login-form-group">
             <label htmlFor="rp-confirm" className="login-label">Confirm Password</label>
-            <input
-              type="password"
+            <PasswordInput
               id="rp-confirm"
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
               required
               disabled={loading}
-              className="login-input"
               placeholder="••••••••"
+              autoComplete="new-password"
             />
           </div>
 

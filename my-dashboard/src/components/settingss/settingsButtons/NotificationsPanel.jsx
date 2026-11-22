@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { subscribeRealtimeNotifications, taskAPI } from '../../../services/api';
 import { formatDateTimeIndia } from '../../../utils/dateTime';
+import NotificationSoundSettings from './NotificationSoundSettings';
 import './NotificationsPanel.css';
 
 const formatDateTime = (value) => {
@@ -109,6 +110,8 @@ const NotificationsPanel = ({ isOpen, onClose }) => {
           </div>
           <button type="button" onClick={onClose} aria-label="Close notifications">✕</button>
         </div>
+
+        <NotificationSoundSettings />
 
         <div className="notifications-toolbar">
           <label>

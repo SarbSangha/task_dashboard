@@ -1,0 +1,10 @@
+{
+  "version": "0.1.94",
+  "name": "RMW Tool Hub Auto Login (Updater test)",
+  "size": 924678,
+  "sha256": "88183ff7bb7bcece964e0535a38d2dab528c9a6bbf85fd713403f775eea7ba85",
+  "signature": "sK8gNZzUZLJOhD3+KAisLWWVhLUY3BH4KxLg8PpT9IP2NY6rMpQCh1bfLBU3fUxYrSsM0pllfwdlkNJaTSOXew==",
+  "releasedAt": "2026-11-18T10:14:48+00:00",
+  "notes": "Admin force update + minimum required version.",
+  "files": 112
+}

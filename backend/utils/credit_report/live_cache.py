@@ -46,9 +46,13 @@ _finished: dict = {}       # key -> (finished at, payload, seconds it may be kep
 
 
 def shared_build(key: Hashable, build: Callable[[], dict], fresh: bool = False, *,
-                 ttl: float = TTL_SECONDS, stale: float = 0.0) -> dict:
+                 ttl: float | None = None, stale: float = 0.0) -> dict:
     """The payload for `key`: a recent one, the one being built, or a new
     build. The returned dict is shared - callers must not modify it."""
+    if ttl is None:
+        # Read at call time, not fixed when this module loaded, so TTL_SECONDS
+        # can still be changed at runtime (config, tests).
+        ttl = TTL_SECONDS
     with _lock:
         now = time.monotonic()
         hit = _finished.get(key)

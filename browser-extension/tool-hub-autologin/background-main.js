@@ -3152,12 +3152,23 @@ function handleRuntimeMessage(message, sender, sendResponse) {
           return launch;
         }
 
-        return activatePendingLaunchForTab(
+        const pendingLaunch = await activatePendingLaunchForTab(
           senderTabId,
           message.toolSlug,
           message.hostname,
           message.pageUrl
         );
+        if (pendingLaunch?.ticket || typeof tryDirectSigninLaunchForTab !== 'function') {
+          return pendingLaunch;
+        }
+        // Last resort: admin-granted direct sign-in exception for this
+        // user + tool (background-direct-signin.js). Null when not granted.
+        return tryDirectSigninLaunchForTab(
+          senderTabId,
+          message.toolSlug,
+          message.hostname,
+          message.pageUrl
+        ).catch(() => null);
       })
       .then((launch) => sendResponse({
         ok: true,

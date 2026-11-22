@@ -2,6 +2,8 @@ import { useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import ToolLogo from '../../common/ToolLogo';
 import { Icon, ICONS, Skel, fmtINR, fmtNum, shortDate } from './shared';
+import FeeModeToggle from './FeeModeToggle';
+import { feeModeInfo } from './feeMode';
 
 /**
  * The details behind a Usage & Spend KPI card ("Total spent", "Average
@@ -80,7 +82,7 @@ const toolCell = (row) => (
   </span>
 );
 
-function SpendView({ kpis, sheets, loading, drill }) {
+function SpendView({ kpis, sheets, loading, drill, feeMode, onFeeModeChange }) {
   const total = Number(kpis.totalSpendRupees || 0);
   const usage = Number(kpis.payPerUseRupees || 0);
   const plans = Number(kpis.subscriptionRupees || 0);
@@ -102,14 +104,29 @@ function SpendView({ kpis, sheets, loading, drill }) {
         .sort((a, b) => Number(b.spendRupees) - Number(a.spendRupees)),
     [sheets.departments]
   );
+  const mode = feeModeInfo(feeMode || kpis.feeMode);
+  const undated = kpis.feeMode === 'paid' ? kpis.undatedPlanAccounts || [] : [];
   return (
     <>
+      {onFeeModeChange ? (
+        <div className="zkd-fee-bar">
+          <small>{mode.hint}</small>
+          <FeeModeToggle mode={mode.key} onChange={onFeeModeChange} />
+        </div>
+      ) : null}
+      {!loading && undated.length ? (
+        <p className="zkd-fee-note">
+          No purchase or renewal date in Tool Renewals for {undated.map((a) => a.account || a.tool).join(', ')}, so
+          {undated.length === 1 ? ' its fee is' : ' their fees are'} spread over the period. Add the dates to count
+          {undated.length === 1 ? ' it' : ' them'} on the day paid.
+        </p>
+      ) : null}
       <Stats
         loading={loading}
         items={[
           ['Total spent', fmtINR(total)],
           ['Credits used', fmtINR(usage), `${pct(usage, total)} · pay-per-use`],
-          ['Tool plans', fmtINR(plans), `${pct(plans, total)} · spread over the period`],
+          ['Tool plans', fmtINR(plans), `${pct(plans, total)} · ${mode.short}`],
           ...(other >= 1 ? [['Other paid tools', fmtINR(other), 'usage not tracked']] : []),
           ['Unused plan fees', fmtINR(kpis.unusedSubscriptionRupees || 0), 'paid, no output'],
           ['Previous period', fmtINR(prev), kpis.spendChangeText || undefined],
@@ -301,7 +318,9 @@ function OutputsView({ kpis, avgs, sheets, loading, drill, onCompare }) {
   );
 }
 
-export default function KpiDetailModal({ kind, onClose, kpis, avgs, period, sheets, loading, onDrill, onCompare }) {
+export default function KpiDetailModal({
+  kind, onClose, kpis, avgs, period, sheets, loading, onDrill, onCompare, feeMode, onFeeModeChange,
+}) {
   const open = Boolean(kind && VIEWS[kind]);
   useEffect(() => {
     if (!open) return undefined;
@@ -343,7 +362,7 @@ export default function KpiDetailModal({ kind, onClose, kpis, avgs, period, shee
             <Icon d={ICONS.close} />
           </button>
         </header>
-        {kind === 'spend' && <SpendView {...props} />}
+        {kind === 'spend' && <SpendView {...props} feeMode={feeMode} onFeeModeChange={onFeeModeChange} />}
         {kind === 'average' && <AverageView {...props} />}
         {kind === 'outputs' && (
           <OutputsView

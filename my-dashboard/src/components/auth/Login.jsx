@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
+import PasswordInput from './PasswordInput';
 import './Login.css';
 
 const Login = () => {
@@ -165,6 +166,7 @@ const Login = () => {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="Enter your email"
+              autoComplete="off"
               required
               disabled={loading}
               className="login-input"
@@ -173,8 +175,7 @@ const Login = () => {
 
           <div className="login-form-group">
             <label htmlFor="password" className="login-label">Password</label>
-            <input
-              type="password"
+            <PasswordInput
               id="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -182,7 +183,7 @@ const Login = () => {
               required
               minLength={6}
               disabled={loading}
-              className="login-input"
+              autoComplete="current-password"
             />
           </div>
 

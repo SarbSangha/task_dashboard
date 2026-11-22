@@ -33,7 +33,12 @@ from sqlalchemy.orm import Session
 from models_new import ITPortalTool, ITPortalToolUsageEvent, User
 from utils.credit_report.dedupe import KlingDedup, find_recorded_twice
 from utils.credit_report.display import DisplayConfig
-from utils.credit_report.facts import CHARGED, charge_status, charge_status_expr
+# utils.credit_report.facts is imported inside _KlingScope.where() and
+# _load_kling_scope() instead of here: facts.py imports usage_intelligence,
+# whose workbook imports utils.ai_report -> this module, so a top-level import
+# closed a cycle and `import utils.credit_report` crashed whenever it loaded
+# before utils.ai_report ("cannot import name 'CHARGED' from partially
+# initialized module"). By call time every module is fully loaded.
 from providers.chatgpt.models import ConversationPrompt, ConversationRecord, ConversationResponse
 from providers.freepik.models import FreepikGeneration
 from providers.envato.models import EnvatoGeneration
@@ -705,6 +710,8 @@ class _KlingScope:
     dedup: KlingDedup
 
     def where(self):
+        from utils.credit_report.facts import CHARGED, charge_status_expr  # see the note at the imports
+
         e = ITPortalToolUsageEvent
         clauses = [
             charge_status_expr(e.status) == CHARGED,
@@ -729,6 +736,8 @@ class _KlingScope:
 
 
 def _load_kling_scope(db: Session, period: "Period", display: DisplayConfig) -> _KlingScope:
+    from utils.credit_report.facts import CHARGED, charge_status  # see the note at the imports
+
     dedup = find_recorded_twice(
         db, period.start, period.end, kling_slugs=KLING_TOOL_SLUGS, sane_max=MAX_SANE_KLING_CREDITS,
         is_charged=lambda s: charge_status(s) == CHARGED,

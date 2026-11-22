@@ -18,6 +18,7 @@ import { itToolsAPI } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import { usePermissions } from '../../hooks/usePermissions';
 import ToolLogo from '../common/ToolLogo';
+import { feeModeInfo, useFeeMode } from '../reports/usageSpend/feeMode';
 import './AIHubHome.css';
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -109,9 +110,9 @@ function Avatar({ name }) {
   );
 }
 
-function Kpi({ tone, icon, label, value, unit, foot, loading }) {
+function Kpi({ tone, icon, label, value, unit, foot, loading, title }) {
   return (
-    <article className={`hub-kpi tone-${tone} ${loading ? 'is-loading' : ''}`}>
+    <article className={`hub-kpi tone-${tone} ${loading ? 'is-loading' : ''}`} title={title}>
       <span className="hub-kpi-icon">
         <Icon name={icon} size={20} />
       </span>
@@ -149,13 +150,15 @@ export default function AIHubHome({ pushMeta, pushDetail }) {
   const [toolSearch, setToolSearch] = useState('');
 
   const range = useMemo(() => periodRange(period), [period]);
+  // Same "Plan fees" choice as Usage & Spend (paid in the period / spread over each plan).
+  const [feeMode] = useFeeMode();
 
   const sheetQuery = useQuery({
-    queryKey: ['credit-report', 'live-sheet', 'home', range],
+    queryKey: ['credit-report', 'live-sheet', 'home', range, feeMode],
     // allowStale: the server answers at once with its last report (up to 15
     // minutes old) and rebuilds it in the background, so Home never waits
     // the ~7 s a full build takes. The Usage & Spend page stays strictly live.
-    queryFn: () => creditReportAPI.liveSheet({ ...range, limit: 50, allowStale: true }),
+    queryFn: () => creditReportAPI.liveSheet({ ...range, feeMode, limit: 50, allowStale: true }),
     enabled: canSeeSpend,
     staleTime: 60_000,
     placeholderData: (prev) => prev,
@@ -311,6 +314,7 @@ export default function AIHubHome({ pushMeta, pushDetail }) {
               label={`Total spent · ${periodLabel}`}
               value={fmtINR(kpis.totalSpendRupees)}
               loading={loading}
+              title={`Plan fees ${feeModeInfo(feeMode).short} (change it on Usage & Spend)`}
               foot={
                 <>
                   {change && change !== '—' && <em className={changeTone}>{change}</em>} vs previous period

@@ -210,6 +210,7 @@ def build_live_sheet(
     search: Optional[str] = None,
     exclude_test_accounts: bool = False,
     log_limit: int = 800,
+    fee_mode: Optional[str] = None,
 ) -> dict:
     """Return the complete live multi-sheet Excel payload + KPIs + averages."""
     clean_tool = (tool or "").strip() or None
@@ -238,6 +239,7 @@ def build_live_sheet(
         client=clean_client,
         accounts=accounts,
         exclude_test_accounts=exclude_test_accounts,
+        fee_mode=fee_mode,
     )
     prepare(db, filters)
 
@@ -693,6 +695,10 @@ def build_live_sheet(
             "prevLabel": prev_view.label,
         },
         "kpis": {
+            # How plan fees count: "spread" over each plan, or "paid" on the payment day.
+            "feeMode": filters.cost.fee_mode,
+            # Paid mode: plans with a fee but no purchase/renewal date are spread instead.
+            "undatedPlanAccounts": [{"tool": a.tool, "account": a.label} for a in filters.cost.undated_accounts],
             "totalSpendRupees": total_spend_rs,
             "itemSpendRupees": item_spend_rs,
             "payPerUseRupees": ppu_spend_rs,

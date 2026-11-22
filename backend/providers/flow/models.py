@@ -32,7 +32,13 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    and_,
+    case,
+    func,
+    not_,
+    or_,
 )
+from sqlalchemy.ext.hybrid import hybrid_property
 
 from database_config import Base
 from providers.flow.constants import MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO, flow_media_kind
@@ -292,6 +298,33 @@ class FlowGeneration(Base):
         if self.media_url:
             return flow_media_kind(self.media_url)
         return MEDIA_KIND_VIDEO if (self.media_type or "").lower() == MEDIA_KIND_VIDEO else MEDIA_KIND_IMAGE
+
+    @hybrid_property
+    def media_kind_value(self) -> str:
+        """media_kind() as an attribute, so RMW Data's Type (Video/Image)
+        filter can query it. The raw media_type column can't be used for
+        that: it is empty on many videos (checked 2026-11-20: 5 of 12)."""
+        return self.media_kind()
+
+    @media_kind_value.expression
+    def media_kind_value(cls):
+        # Same three steps as media_kind(), in SQL: the stored file's
+        # extension, else Flow's link (flow_media_kind: path starts with
+        # /video/ or ends in .mp4/.webm/.mov), else the captured media_type.
+        stored = func.lower(func.coalesce(cls.mirrored_asset_key, ""))
+        stored_is_video = or_(stored.like("%.mp4"), stored.like("%.webm"), stored.like("%.mov"))
+        has_url = and_(cls.media_url.isnot(None), cls.media_url != "")
+        url_is_video = or_(
+            cls.media_url.regexp_match(r"^([a-z][a-z0-9+.-]*://[^/?#]*)?/video/", flags="i"),
+            cls.media_url.regexp_match(r"^[^?#]*\.(mp4|webm|mov)([?#].*)?$", flags="i"),
+        )
+        type_is_video = func.lower(func.coalesce(cls.media_type, "")) == MEDIA_KIND_VIDEO
+        is_video = or_(
+            stored_is_video,
+            and_(has_url, url_is_video),
+            and_(not_(has_url), type_is_video),
+        )
+        return case((is_video, MEDIA_KIND_VIDEO), else_=MEDIA_KIND_IMAGE)
 
     def to_dict(self):
         r2_client = (

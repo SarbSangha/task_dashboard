@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { authAPI } from '../../services/api';
-import { normalizeAvatarSrc } from '../../utils/avatar';
+import { getAvatarInitials, normalizeAvatarSrc } from '../../utils/avatar';
 import './AvatarUpload.css';
 
-export function AvatarUpload({ currentAvatar, onAvatarUpdate }) {
+export function AvatarUpload({ currentAvatar, onAvatarUpdate, name }) {
   const [uploading, setUploading] = useState(false);
   const [preview, setPreview] = useState(normalizeAvatarSrc(currentAvatar));
   const [error, setError] = useState('');
@@ -82,8 +82,10 @@ export function AvatarUpload({ currentAvatar, onAvatarUpdate }) {
           <img src={preview} alt="Avatar" className="avatar-image" />
         ) : (
           <div className="avatar-placeholder">
-            <span className="avatar-placeholder-text">
-              {currentAvatar ? '?' : 'No Avatar'}
+            {/* Initials when we know the name - the old "No Avatar" text
+                overflowed the circle and read as a broken image. */}
+            <span className={`avatar-placeholder-text${name ? ' is-initials' : ''}`}>
+              {name ? getAvatarInitials(name) : (currentAvatar ? '?' : 'No Avatar')}
             </span>
           </div>
         )}

@@ -67,6 +67,11 @@ from routers import state_machines_router
 from routers import groups_router
 from routers import direct_messages_router
 from routers import it_tools_router
+from routers import suno_balance_router
+from routers import epidemicsound_balance_router
+from routers import direct_signin_router
+from routers import notification_sounds_router
+from routers import extension_release_router
 from routers import mailbox_admin_router
 from routers import generation_projects_router
 from routers import generation_records_router
@@ -861,7 +866,12 @@ app.include_router(groups_router.router)
 app.include_router(direct_messages_router.router)
 
 # IT Profile / Tool Vault
+app.include_router(direct_signin_router.router)
+app.include_router(notification_sounds_router.router)
+app.include_router(extension_release_router.router)
 app.include_router(it_tools_router.router)
+app.include_router(suno_balance_router.router)   # Suno credits left (extension)
+app.include_router(epidemicsound_balance_router.router)   # Epidemic Sound credits left (extension)
 app.include_router(mailbox_admin_router.router)
 app.include_router(generation_projects_router.router)
 app.include_router(generation_records_router.router)

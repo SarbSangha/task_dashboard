@@ -26,7 +26,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from .costing import PAY_PER_USE_TOOLS, period_fee
+from .costing import FEE_MODE_PAID, PAY_PER_USE_TOOLS, period_fee
 from .display import Budgets
 from .facts import (CHARGED, NO_CLIENT, UNASSIGNED, UNASSIGNED_USER_ID, ReportFilters, load_account_groups,
                     load_day_groups, load_groups, load_issue_counts, load_last_used, load_upload_count, prepare)
@@ -275,7 +275,9 @@ def _subscription_rows(filters: ReportFilters, accounts: list, last_used: dict, 
         per_item = fee / items if items else None
         # A renewal date in the past: the account may have lapsed. Its unused fee
         # stays out of every total until someone confirms it is still billed.
-        unconfirmed = bool(acc.renewal_date and acc.renewal_date < filters.end and acc.id not in confirmed)
+        # Not in "paid" mode: there the fee is only payments made on known days.
+        unconfirmed = bool(acc.renewal_date and acc.renewal_date < filters.end and acc.id not in confirmed
+                           and cost.fee_mode != FEE_MODE_PAID)
         to_confirm = (not_used if tracked else fee) if unconfirmed else 0.0
         if unconfirmed:
             not_used = 0.0

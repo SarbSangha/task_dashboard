@@ -88,8 +88,8 @@ def test_denied_by_default() -> None:
     for feature in GATED_FEATURES:
         _assert(not has_feature_access(user, feature), f"{feature} should be denied by default")
     _assert(
-        feature_access_map(user) == {FEATURE_RMW_DATA: False, FEATURE_BUFFER: False},
-        "the serialized map should report both sections as hidden",
+        feature_access_map(user) == {feature: False for feature in GATED_FEATURES},
+        "the serialized map should report every gated section as hidden",
     )
 
 
@@ -131,8 +131,8 @@ def test_both_sections_independent() -> None:
     _grant(user_id, FEATURE_BUFFER, True)
     user = _reload(user_id)
     _assert(
-        set(granted_features(user)) == set(GATED_FEATURES),
-        "both sections should be granted",
+        set(granted_features(user)) == {FEATURE_RMW_DATA, FEATURE_BUFFER},
+        "both sections should be granted - and nothing else",
     )
 
     _grant(user_id, FEATURE_RMW_DATA, False)
@@ -158,7 +158,7 @@ def test_admin_bypasses_grants() -> None:
             f"{label}: should see every section with no grant rows",
         )
         _assert(
-            feature_access_map(user) == {FEATURE_RMW_DATA: True, FEATURE_BUFFER: True},
+            feature_access_map(user) == {feature: True for feature in GATED_FEATURES},
             f"{label}: should serialize as fully granted",
         )
 

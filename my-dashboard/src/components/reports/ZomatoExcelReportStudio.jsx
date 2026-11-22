@@ -29,6 +29,8 @@ import useFilterHistory from './usageSpend/useFilterHistory';
 import ToolPurchasesModal from './usageSpend/ToolPurchasesModal';
 import KpiDetailModal from './usageSpend/KpiDetailModal';
 import LiveBalancesModal from './usageSpend/LiveBalancesModal';
+import FeeModeToggle from './usageSpend/FeeModeToggle';
+import { feeModeInfo, useFeeMode } from './usageSpend/feeMode';
 import { timeAgo } from './usageSpend/liveBalanceFormat';
 import {
   Avatar,
@@ -151,6 +153,8 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
   const [preset, setPreset] = useState('30d');
   const [dateRange, setDateRange] = useState(() => computePresetDates('30d'));
   const [tool, setTool] = useState('all');
+  // How plan fees count in Total spent (paid on the day / spread over the plan); shared with Home.
+  const [feeMode, setFeeMode] = useFeeMode();
   const [department, setDepartment] = useState('all');
   const [userId, setUserId] = useState('all');
   const [client, setClient] = useState('all');
@@ -247,11 +251,11 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
   // Set by Refresh: the server otherwise reuses a report built in the last 30 seconds.
   const freshRef = useRef(false);
   const query = useQuery({
-    queryKey: ['credit-report', 'live-sheet', params],
+    queryKey: ['credit-report', 'live-sheet', params, feeMode],
     queryFn: () => {
       const fresh = freshRef.current;
       freshRef.current = false;
-      return creditReportAPI.liveSheet(fresh ? { ...params, fresh: true } : params);
+      return creditReportAPI.liveSheet({ ...params, feeMode, ...(fresh ? { fresh: true } : {}) });
     },
     staleTime: 30_000,
     placeholderData: (prev) => prev,
@@ -456,6 +460,7 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
         tool: params.tool === 'ChatGPT' && !dashboard ? undefined : params.tool,
         client: params.client,
         account: params.account,
+        feeMode,
         version,
         format: 'xlsx',
         ...(dashboard ? { search: params.search, excludeTestAccounts: false } : {}),
@@ -611,6 +616,7 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
 
         <div className="zrs-top-actions">
           <DateRangePicker start={dateRange.start} end={dateRange.end} presetKey={preset} onChange={changeRange} />
+          <FeeModeToggle mode={feeMode} onChange={setFeeMode} />
           <span
             className={`zrs-live ${query.isError ? 'error' : ''}`}
             title={query.dataUpdatedAt ? `Last updated ${new Date(query.dataUpdatedAt).toLocaleTimeString('en-IN')} · refreshes every 2 minutes` : 'Loading…'}
@@ -676,7 +682,7 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
           label="Total spent"
           value={fmtINR(kpis.totalSpendRupees)}
           loading={loading}
-          hint="Pay-per-use usage cost plus subscription plan fees for the selected period. Click for the breakdown by tool and department."
+          hint={`Pay-per-use usage cost plus subscription plan fees (${feeModeInfo(feeMode).short}) for the selected period. Click for the breakdown by tool and department.`}
           onClick={() => setDetailKind('spend')}
           action="See breakdown"
           foot={
@@ -699,7 +705,10 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
           hint={
             'What was actually paid for tool accounts in the selected dates, on the day it was paid ' +
             '(purchase, renewal or credit pack), from each account\'s cost in IT Tools. ' +
-            'Total spent spreads plan fees over the period instead. Company-wide: only the Tool and Account filters apply.'
+            (feeMode === 'paid'
+              ? 'Total spent counts plans the same way (Plan fees: Paid in period) and adds usage. '
+              : 'Total spent spreads plan fees over each plan instead (Plan fees: Spread monthly). ') +
+            'Company-wide: only the Tool and Account filters apply.'
           }
           foot={
             purchasesQuery.isError ? (
@@ -1223,6 +1232,8 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
         loading={loading}
         onDrill={drill}
         onCompare={() => openCompare('generations')}
+        feeMode={feeMode}
+        onFeeModeChange={setFeeMode}
       />
 
       <ToolPurchasesModal

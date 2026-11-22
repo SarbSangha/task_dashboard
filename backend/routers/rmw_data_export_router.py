@@ -531,7 +531,10 @@ SHEET_FILTERS: dict = {
     ),
     EnvatoDownload: (_f("type", "Item type", "item_type"), _f("term", "Search term", "search_term")),
     EnvatoGeneration: (_f("downloaded", "Downloaded", "is_downloaded", kind="bool"), _credits("credits_badge")),
-    FlowGeneration: (_f("model", "Model", "model_name"), _SAVED),
+    FlowGeneration: (
+        _f("media", "Type", "media_kind_value", labels=(("video", "Video"), ("image", "Image"))),
+        _f("model", "Model", "model_name"), _SAVED,
+    ),
     ElevenlabsGeneration: (
         _f("type", "Type", "source"), _f("voice", "Voice", "voice_name"), _f("status", "Status", "status"),
         _CAPTURE, _SAVED, _credits("credits_used"),

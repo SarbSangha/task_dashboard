@@ -21,6 +21,8 @@ import AdminPasswordTab from './AdminPasswordTab';
 import AdminClientsTab from './AdminClientsTab';
 import AdminToolRenewalsTab from './AdminToolRenewalsTab';
 import AdminCreditPricingTab from './AdminCreditPricingTab';
+import AdminLifecycleIssuesTab from './AdminLifecycleIssuesTab';
+import AdminExtensionVersionsTab from './AdminExtensionVersionsTab';
 import UserDetailDrawer from './UserDetailDrawer';
 import './AdminRequestPanel.css';
 
@@ -36,6 +38,8 @@ const TABS = [
   { id: 'clients',   label: 'Manage Clients' },
   { id: 'renewals',  label: 'Tool Renewals' },
   { id: 'pricing',   label: 'Credit Pricing' },
+  { id: 'lifecycle', label: 'Lifecycle Issues' },
+  { id: 'extension', label: 'Extension Versions' },
 ];
 
 // Each stat opens the tab (and, for Login Access, the filter) it summarises.
@@ -58,6 +62,8 @@ const HEADER_SEARCH_PLACEHOLDERS = {
   passwords: 'Search users by name, email or department…',
   clients: 'Search clients…',
   renewals: 'Search tools…',
+  lifecycle: 'Search lifecycle, status or code…',
+  extension: 'Search user, version or browser…',
 };
 
 const fmtTime = (ts) => {
@@ -406,6 +412,10 @@ const AdminRequestPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) =
               )}
 
               {activeTab === 'pricing' && <AdminCreditPricingTab />}
+
+              {activeTab === 'lifecycle' && <AdminLifecycleIssuesTab search={search} />}
+
+              {activeTab === 'extension' && <AdminExtensionVersionsTab search={search} />}
             </div>
           </div>
         )}

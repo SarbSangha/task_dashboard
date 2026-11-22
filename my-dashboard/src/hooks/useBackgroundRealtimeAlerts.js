@@ -5,6 +5,7 @@ import { directMessageAPI, groupAPI, subscribeRealtimeNotifications } from '../s
 import { buildTaskPanelCacheKey, invalidateTaskPanelCache } from '../utils/taskPanelCache';
 import { isViewingChat } from '../utils/activeChat';
 import { getCurrentWebPushSubscription } from '../utils/webPush';
+import { loadSoundConfig, playNotificationSound, preloadNotificationSounds } from '../utils/notificationSoundPlayer';
 
 const RECENT_EVENT_TTL_MS = 15000;
 const SESSION_PERMISSION_KEY = 'rmw_browser_notifications_prompted_v1';
@@ -13,8 +14,9 @@ const ALERT_CLAIM_TTL_MS = 20000;
 const UNREAD_BASELINE_REFRESH_MS = 2 * 60 * 1000;
 const PUSH_STATUS_REFRESH_MS = 60 * 1000;
 const MESSAGE_EVENT_TYPES = new Set(['group_message', 'direct_message']);
-// Events that play the chime (task events only show a popup, as before).
-const SOUND_EVENT_TYPES = new Set(['group_message', 'direct_message', 'notification_test']);
+// New admin requests (sign-up / password). Other admin_* events echo changes
+// admins make themselves, so they keep a silent popup.
+const ADMIN_SOUND_EVENT_TYPES = new Set(['admin_request_created']);
 // Sync-only events: they keep open panels fresh but are never an alert. They
 // used to fall through to notifyBrowser(), popping "New update" for typing.
 const SILENT_EVENT_TYPES = new Set([
@@ -40,6 +42,16 @@ const TASK_EVENT_TYPES = new Set([
   'workflow_stage_approved',
   'workflow_stage_submitted',
 ]);
+
+// Which sound an event plays (see utils/notificationSoundPlayer.js), or null
+// for a silent popup. Admins pick the sound per kind in Settings -> Notifications.
+const soundCategoryFor = (payload) => {
+  const eventType = payload?.eventType;
+  if (MESSAGE_EVENT_TYPES.has(eventType) || eventType === 'notification_test') return 'messages';
+  if (TASK_EVENT_TYPES.has(eventType)) return 'tasks';
+  if (ADMIN_SOUND_EVENT_TYPES.has(eventType)) return 'admin';
+  return null;
+};
 
 const trimText = (value, fallback = '') => `${value || fallback}`.trim();
 
@@ -122,6 +134,7 @@ export default function useBackgroundRealtimeAlerts() {
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (!AudioContextClass) return undefined;
 
+    let preloaded = false;
     const unlockAudio = () => {
       try {
         if (!audioContextRef.current) {
@@ -130,10 +143,16 @@ export default function useBackgroundRealtimeAlerts() {
         if (audioContextRef.current.state === 'suspended') {
           void audioContextRef.current.resume().catch(() => {});
         }
+        if (!preloaded) {
+          // Fetch + decode the custom sounds now, so the first alert is instant.
+          preloaded = true;
+          void preloadNotificationSounds(audioContextRef.current).catch(() => {});
+        }
       } catch {
         // no-op
       }
     };
+    void loadSoundConfig().catch(() => {});
 
     window.addEventListener('pointerdown', unlockAudio, { capture: true });
     window.addEventListener('keydown', unlockAudio, { capture: true });
@@ -198,7 +217,7 @@ export default function useBackgroundRealtimeAlerts() {
       });
     };
 
-    const playMessageTone = async () => {
+    const playAlertSound = async (category) => {
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       if (!AudioContextClass) return;
 
@@ -216,30 +235,9 @@ export default function useBackgroundRealtimeAlerts() {
           ]);
         }
         if (ctx.state !== 'running') return;
-
-        const nowAt = ctx.currentTime + 0.02;
-        const masterGain = ctx.createGain();
-        masterGain.connect(ctx.destination);
-        masterGain.gain.setValueAtTime(1, nowAt);
-
-        const notes = [
-          { frequency: 880, start: 0, duration: 0.09, gain: 0.12 },
-          { frequency: 1174.66, start: 0.12, duration: 0.14, gain: 0.1 },
-        ];
-
-        notes.forEach((note) => {
-          const oscillator = ctx.createOscillator();
-          const noteGain = ctx.createGain();
-          oscillator.type = 'sine';
-          oscillator.frequency.setValueAtTime(note.frequency, nowAt + note.start);
-          noteGain.gain.setValueAtTime(0.0001, nowAt + note.start);
-          noteGain.gain.exponentialRampToValueAtTime(note.gain, nowAt + note.start + 0.012);
-          noteGain.gain.exponentialRampToValueAtTime(0.0001, nowAt + note.start + note.duration);
-          oscillator.connect(noteGain);
-          noteGain.connect(masterGain);
-          oscillator.start(nowAt + note.start);
-          oscillator.stop(nowAt + note.start + note.duration + 0.03);
-        });
+        // The admin's custom sound for this kind, else the built-in chime;
+        // skipped when the user switched sounds off.
+        await playNotificationSound(ctx, category);
       } catch (error) {
         console.warn('Notification sound failed:', error);
       }
@@ -284,7 +282,7 @@ export default function useBackgroundRealtimeAlerts() {
       }
     };
 
-    const alertUser = ({ title, body, key, withSound }) => {
+    const alertUser = ({ title, body, key, soundCategory }) => {
       const isHidden = document.visibilityState !== 'visible';
       if (!claimAlert(key)) return;
 
@@ -292,8 +290,8 @@ export default function useBackgroundRealtimeAlerts() {
         hiddenAlertCountRef.current += 1;
         updateTitle();
       }
-      if (withSound) {
-        void playMessageTone();
+      if (soundCategory) {
+        void playAlertSound(soundCategory);
       }
       // While hidden, push-sw.js shows the OS notification if this browser is
       // subscribed; otherwise the tab has to do it or nothing appears.
@@ -324,7 +322,7 @@ export default function useBackgroundRealtimeAlerts() {
           title: 'New messages',
           body: `You have ${missed} new message${missed === 1 ? '' : 's'} you may have missed.`,
           key: `catch-up::${current}`,
-          withSound: true,
+          soundCategory: 'messages',
         });
       } catch {
         // Offline again; the next reconnect retries.
@@ -364,7 +362,7 @@ export default function useBackgroundRealtimeAlerts() {
 
         alertUser({
           ...nextAlert,
-          withSound: SOUND_EVENT_TYPES.has(payload.eventType),
+          soundCategory: soundCategoryFor(payload),
         });
       },
     });
