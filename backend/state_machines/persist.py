@@ -40,6 +40,7 @@ from sqlalchemy import JSON, Column, DateTime, Integer, String, Text, UniqueCons
 from sqlalchemy import inspect as sa_inspect
 
 from database_config import Base
+from utils.lazy_tables import create_tables
 
 logger = logging.getLogger("state_machines")
 
@@ -184,7 +185,7 @@ def stats() -> dict:
 def ensure_table(bind) -> None:
     global _table_ready
     if not _table_ready:
-        StateMachineIssue.__table__.create(bind=bind, checkfirst=True)
+        create_tables(bind, [StateMachineIssue.__table__])
         _table_ready = True
 
 

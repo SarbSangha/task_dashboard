@@ -55,6 +55,7 @@ from sqlalchemy.orm import Session
 from database_config import Base, get_operational_db
 from models_new import AppSetting, User
 from utils.permissions import get_current_user, require_admin
+from utils.lazy_tables import create_tables
 
 router = APIRouter(prefix="/api/extension-release", tags=["Extension release"])
 
@@ -356,11 +357,10 @@ def _ensure_table(db: Session) -> None:
         return
     with _table_lock:
         if not _table_ready:
-            bind = db.get_bind()
-            ExtensionInstall.__table__.create(bind=bind, checkfirst=True)
-            ExtensionUpdateRequest.__table__.create(bind=bind, checkfirst=True)
-            ExtensionRelease.__table__.create(bind=bind, checkfirst=True)
-            AppSetting.__table__.create(bind=bind, checkfirst=True)
+            create_tables(db.get_bind(), [
+                ExtensionInstall.__table__, ExtensionUpdateRequest.__table__,
+                ExtensionRelease.__table__, AppSetting.__table__,
+            ])
             _table_ready = True
 
 

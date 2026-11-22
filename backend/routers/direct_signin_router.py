@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 
 from database_config import Base, get_operational_db
 from models_new import ITPortalTool, ITPortalToolCredential, User
+from utils.lazy_tables import create_tables
 from routers.it_tools_router import (
     EXTENSION_AUTOFILL_TICKET_TTL_SEC,
     USAGE_TRACKING_TICKET_TTL_SEC,
@@ -81,7 +82,7 @@ def _ensure_table(db: Session) -> None:
         return
     with _table_lock:
         if not _table_ready:
-            ITPortalToolDirectSignin.__table__.create(bind=db.get_bind(), checkfirst=True)
+            create_tables(db.get_bind(), [ITPortalToolDirectSignin.__table__])
             _table_ready = True
 
 

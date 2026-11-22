@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 from database_config import Base, get_operational_db
 from models_new import User
 from utils.permissions import get_current_user, require_admin
+from utils.lazy_tables import create_tables
 
 router = APIRouter(prefix="/api/notification-sounds", tags=["Notification sounds"])
 
@@ -78,9 +79,7 @@ def _ensure_tables(db: Session) -> None:
         return
     with _tables_lock:
         if not _tables_ready:
-            bind = db.get_bind()
-            NotificationSound.__table__.create(bind=bind, checkfirst=True)
-            NotificationSoundPreference.__table__.create(bind=bind, checkfirst=True)
+            create_tables(db.get_bind(), [NotificationSound.__table__, NotificationSoundPreference.__table__])
             _tables_ready = True
 
 
