@@ -1,0 +1,684 @@
+{
+  "overall": {
+    "score": 99,
+    "grade": "A",
+    "basis": "weighted by lines of code across the inventory"
+  },
+  "open_by_severity": {
+    "critical": 0,
+    "high": 0,
+    "medium": 3,
+    "low": 6,
+    "info": 1
+  },
+  "by_status": {
+    "fixed": 165,
+    "open": 10,
+    "accepted": 1,
+    "dismissed": 7
+  },
+  "components": [
+    {
+      "layer": "backend",
+      "component": "Reports & Credit Reports",
+      "criticality": "medium",
+      "loc": 30139,
+      "score": 93,
+      "grade": "A",
+      "subscores": {
+        "security": 10.0,
+        "leaks": 10,
+        "bugs": 8.9,
+        "perf_scale": 8.9,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 3,
+      "critical": 0,
+      "high": 0,
+      "rank": 1
+    },
+    {
+      "layer": "backend",
+      "component": "Generation Records, AI Library & Data Export",
+      "criticality": "high",
+      "loc": 8365,
+      "score": 96,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 8.9,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 2
+    },
+    {
+      "layer": "backend",
+      "component": "Sheets & Sheet Activity",
+      "criticality": "medium",
+      "loc": 4136,
+      "score": 98,
+      "grade": "A",
+      "subscores": {
+        "security": 9.5,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 3
+    },
+    {
+      "layer": "backend",
+      "component": "Extension Release",
+      "criticality": "high",
+      "loc": 612,
+      "score": 99,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 9.7,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 4
+    },
+    {
+      "layer": "backend",
+      "component": "Provider Capture APIs",
+      "criticality": "high",
+      "loc": 39184,
+      "score": 99,
+      "grade": "A",
+      "subscores": {
+        "security": 9.7,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 5
+    },
+    {
+      "layer": "backend",
+      "component": "Messaging & Notifications",
+      "criticality": "medium",
+      "loc": 5661,
+      "score": 99,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 9.8,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 6
+    },
+    {
+      "layer": "backend",
+      "component": "Admin & Roles",
+      "criticality": "high",
+      "loc": 3099,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 7
+    },
+    {
+      "layer": "backend",
+      "component": "Auth & Sessions",
+      "criticality": "high",
+      "loc": 3386,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 8
+    },
+    {
+      "layer": "backend",
+      "component": "Direct Sign-in",
+      "criticality": "high",
+      "loc": 379,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 9
+    },
+    {
+      "layer": "backend",
+      "component": "File Upload & Storage",
+      "criticality": "high",
+      "loc": 1799,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 10
+    },
+    {
+      "layer": "backend",
+      "component": "IT Tools Vault & Extension Sessions",
+      "criticality": "high",
+      "loc": 7424,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 11
+    },
+    {
+      "layer": "backend",
+      "component": "Tasks API",
+      "criticality": "high",
+      "loc": 10756,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 12
+    },
+    {
+      "layer": "backend",
+      "component": "AI Assistant",
+      "criticality": "medium",
+      "loc": 1384,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 13
+    },
+    {
+      "layer": "backend",
+      "component": "App Core & Background Jobs",
+      "criticality": "medium",
+      "loc": 5134,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 14
+    },
+    {
+      "layer": "backend",
+      "component": "Data Layer & Migrations",
+      "criticality": "medium",
+      "loc": 6486,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 15
+    },
+    {
+      "layer": "backend",
+      "component": "One-off Repair Scripts",
+      "criticality": "low",
+      "loc": 2789,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 16
+    },
+    {
+      "layer": "frontend",
+      "component": "Admin Queue UI",
+      "criticality": "high",
+      "loc": 7713,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 1
+    },
+    {
+      "layer": "frontend",
+      "component": "Frontend Auth & API Client",
+      "criticality": "high",
+      "loc": 5020,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 2
+    },
+    {
+      "layer": "frontend",
+      "component": "Workspace Tools Launcher",
+      "criticality": "high",
+      "loc": 32537,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 3
+    },
+    {
+      "layer": "frontend",
+      "component": "AI Library, Sheets & Settings UI",
+      "criticality": "medium",
+      "loc": 6581,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 4
+    },
+    {
+      "layer": "frontend",
+      "component": "Messaging UI",
+      "criticality": "medium",
+      "loc": 11512,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 5
+    },
+    {
+      "layer": "frontend",
+      "component": "Realtime, Push & Activity Hooks",
+      "criticality": "medium",
+      "loc": 1756,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 6
+    },
+    {
+      "layer": "frontend",
+      "component": "Reports UI",
+      "criticality": "medium",
+      "loc": 18325,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 7
+    },
+    {
+      "layer": "frontend",
+      "component": "Tasks UI",
+      "criticality": "medium",
+      "loc": 12601,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 8
+    },
+    {
+      "layer": "frontend",
+      "component": "Frontend Shell & Shared UI",
+      "criticality": "low",
+      "loc": 5016,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 9
+    },
+    {
+      "layer": "infra",
+      "component": "Edge Worker",
+      "criticality": "medium",
+      "loc": 390,
+      "score": 98,
+      "grade": "A",
+      "subscores": {
+        "security": 9.5,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 1
+    },
+    {
+      "layer": "infra",
+      "component": "Deploy & Config",
+      "criticality": "medium",
+      "loc": 157,
+      "score": 99,
+      "grade": "A",
+      "subscores": {
+        "security": 9.8,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 2
+    }
+  ],
+  "fix_plan": [
+    {
+      "rank": 1,
+      "id": "PERF-B3-01",
+      "title": "RMW data export builds up to 50,000 full ORM rows per sheet, for every sheet, into a full-mode openpyxl workbook in worker memory with no concurrency guard",
+      "component": "Generation Records, AI Library & Data Export",
+      "severity": "medium",
+      "effort": "M",
+      "priority": 2.1
+    },
+    {
+      "rank": 2,
+      "id": "BUG-B5-12",
+      "title": "Usage Intelligence and /reports/kling/accounts sum every Kling usage event without the 'recorded twice' dedupe: duplicate jobs double-count credits, cost and generations",
+      "component": "Reports & Credit Reports",
+      "severity": "medium",
+      "effort": "M",
+      "priority": 2.1
+    },
+    {
+      "rank": 3,
+      "id": "PERF-B5-11",
+      "title": "Task report export builds up to 50,000 full Task rows + every status-history row in an in-memory openpyxl workbook while holding the request's DB connection",
+      "component": "Reports & Credit Reports",
+      "severity": "medium",
+      "effort": "M",
+      "priority": 2.1
+    },
+    {
+      "rank": 4,
+      "id": "BUG-B3-10",
+      "title": "Extension install report is check-then-insert on install_id: the first two concurrent reports from a new install race to an IntegrityError 500; any user can also re-home any install_id to themselves",
+      "component": "Extension Release",
+      "severity": "low",
+      "effort": "S",
+      "priority": 1.4
+    },
+    {
+      "rank": 5,
+      "id": "SEC-B6-25",
+      "title": "PM2 config binds uvicorn to 0.0.0.0:8000 behind nginx: if the port is reachable, clients bypass nginx (TLS, body limits) and, because _request_ip trusts the right-most X-Forwarded-For entry unconditionally, can spoof their IP and reset the login rate limit",
+      "component": "Deploy & Config",
+      "severity": "low",
+      "effort": "S",
+      "priority": 1.2
+    },
+    {
+      "rank": 6,
+      "id": "SEC-B6-21",
+      "title": "/api/sheets/ranking-results reuses the sheet-activity secret but skips the SHEET_ACTIVITY_SPREADSHEET_IDS allowlist, so the secret from any one bound sheet forges keyword-ranking history for every registered ranking sheet",
+      "component": "Sheets & Sheet Activity",
+      "severity": "low",
+      "effort": "S",
+      "priority": 1.0
+    },
+    {
+      "rank": 7,
+      "id": "SEC-B6-22",
+      "title": "Edge worker serves cached per-user API responses (tasks/all, assets, group users, departments) from KV/memory without asking the origin, so logged-out, revoked, deactivated or fingerprint-mismatched sessions keep reading data for up to the KV TTL",
+      "component": "Edge Worker",
+      "severity": "low",
+      "effort": "M",
+      "priority": 1.0
+    },
+    {
+      "rank": 8,
+      "id": "SEC-B4-07",
+      "title": "Generation upserts by provider id let any ticketed user of the tool rewrite another user's generation: credential, linked task/client, prompt and output URLs (ownership is sticky, the rest is not)",
+      "component": "Provider Capture APIs",
+      "severity": "low",
+      "effort": "M",
+      "priority": 0.7
+    },
+    {
+      "rank": 9,
+      "id": "REL-B2-09",
+      "title": "Notification bus sends every recipient's event to every peer as separate loopback UDP datagrams with no ack: a group-message burst can overflow the peer's socket receive buffer and realtime events are silently dropped",
+      "component": "Messaging & Notifications",
+      "severity": "low",
+      "effort": "M",
+      "priority": 0.2
+    },
+    {
+      "rank": 10,
+      "id": "SEC-B5-09",
+      "title": "Credit-report dashboard is shipped as a macro-enabled .xlsm with a prebuilt binary vbaProject.bin: staff are trained to 'Enable macros' on emailed/downloaded report files and the shipped VBA cannot be verified against its source",
+      "component": "Reports & Credit Reports",
+      "severity": "info",
+      "effort": "M",
+      "priority": 0.0
+    }
+  ],
+  "quick_wins": [],
+  "errors": [],
+  "warnings": []
+}

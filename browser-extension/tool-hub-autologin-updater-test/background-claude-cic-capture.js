@@ -591,6 +591,17 @@ function recordClaudeCicTypedPrompts(sessionId, promptIds) {
 }
 
 // ---- Wiring ------------------------------------------------------------------
+function claudeCicIsOwnRequest(details) {
+  const initiator = `${details?.initiator || ''}`;
+  if (!initiator) return false;
+  try {
+    const own = chrome.runtime.getURL('').replace(/\/$/, '');
+    return initiator === own || initiator.startsWith('chrome-extension://');
+  } catch {
+    return initiator.startsWith('chrome-extension://');
+  }
+}
+
 try {
   chrome.webRequest.onBeforeRequest.addListener(
     (details) => {
@@ -610,6 +621,11 @@ try {
 try {
   chrome.webRequest.onCompleted.addListener(
     (details) => {
+      // Round 11 (BUG-R11-E-02): our OWN sync GETs hit these URLs too. Counting them as
+      // activity re-scheduled a sync after every sync, so every session ever seen was polled
+      // every ~15 s forever and the 1-minute alarm never cleared. Only the side panel /
+      // claude.ai page's requests are user activity.
+      if (claudeCicIsOwnRequest(details)) return;
       const match = CLAUDE_CIC_SESSION_URL_RE.exec(details.url || '');
       if (!match) return;
       const sessionId = match[1];

@@ -16,6 +16,9 @@ Shape (only what's read here):
 
 Attribute names follow Claude Code's monitoring docs (code.claude.com/docs/en/monitoring-usage).
 """
+import math
+
+from providers.safe_values import clean_text  # round 11 (BUG-R11-B4-08)
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -73,24 +76,42 @@ def _any_value(value: Any) -> Any:
     if "boolValue" in value:
         return bool(value["boolValue"])
     if "arrayValue" in value:
-        return [_any_value(v) for v in (value["arrayValue"] or {}).get("values") or []]
+        return [_any_value(v) for v in _list(_dict(value["arrayValue"]).get("values"))]
     if "kvlistValue" in value:
-        return _attrs((value["kvlistValue"] or {}).get("values"))
+        return _attrs(_dict(value["kvlistValue"]).get("values"))
     return None
 
 
 def _attrs(items: Any) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for kv in items or []:
+    for kv in _list(items):
         if isinstance(kv, dict) and kv.get("key"):
             out[kv["key"]] = _any_value(kv.get("value"))
     return out
 
 
+_INT4_MAX = 2_147_483_647  # the token columns are int4
+
+
+def _dict(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value: Any) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _dicts(value: Any) -> list:
+    """Round 9 (BUG-B4-03): only the object items of a list - a stray string or
+    number in resourceLogs / scopeLogs / logRecords raised AttributeError (500)."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
 def _int(value: Any) -> int:
+    # Round 9 (BUG-B4-03): '1e400' -> OverflowError, > 2^31 failed the int4 INSERT.
     try:
-        return max(0, int(float(value)))
-    except (TypeError, ValueError):
+        return min(_INT4_MAX, max(0, int(float(value))))
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -98,25 +119,30 @@ def _float_or_none(value: Any) -> Optional[float]:
     if value is None or value == "":
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def _str(value: Any, limit: int) -> Optional[str]:
     if value is None or value == "":
         return None
-    return str(value)[:limit]
+    # Round 11 (BUG-R11-B4-08): a NUL in any text failed the whole batch's INSERT (psycopg).
+    return (clean_text(value) or "")[:limit] or None
 
 
 def _nanos_to_utc(value: Any) -> Optional[datetime]:
     try:
         nanos = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # 1e999 / Infinity (verifier r1, 2026-11-30)
         return None
     if nanos <= 0:
         return None
-    return datetime.fromtimestamp(nanos / 1e9, tz=timezone.utc).replace(tzinfo=None)
+    try:
+        return datetime.fromtimestamp(nanos / 1e9, tz=timezone.utc).replace(tzinfo=None)
+    except (ValueError, OverflowError, OSError):  # round 9 (BUG-B4-03): out-of-range timestamps
+        return None
 
 
 def _iso_to_utc(value: Any) -> Optional[datetime]:
@@ -128,7 +154,10 @@ def _iso_to_utc(value: Any) -> Optional[datetime]:
         return None
     if parsed.tzinfo is None:
         return parsed
-    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    try:
+        return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    except (OverflowError, ValueError):  # '0001-01-01T00:00:00+05:00' (verifier, 2026-11-30)
+        return None
 
 
 def _where(a: dict[str, Any], resource: dict[str, Any]) -> Optional[str]:
@@ -158,10 +187,10 @@ def _epoch_ms(value: datetime) -> int:
 def parse_logs(body: dict[str, Any], now: Optional[datetime] = None) -> ParsedBatch:
     batch = ParsedBatch()
     now = now or datetime.utcnow()
-    for resource_logs in body.get("resourceLogs") or []:
-        resource = _attrs((resource_logs.get("resource") or {}).get("attributes"))
-        for scope_logs in resource_logs.get("scopeLogs") or []:
-            for record in scope_logs.get("logRecords") or []:
+    for resource_logs in _dicts(body.get("resourceLogs")):
+        resource = _attrs(_dict(resource_logs.get("resource")).get("attributes"))
+        for scope_logs in _dicts(resource_logs.get("scopeLogs")):
+            for record in _dicts(scope_logs.get("logRecords")):
                 a = _attrs(record.get("attributes"))
                 body_value = _any_value(record.get("body"))
                 name = str(a.get("event.name") or body_value or "").removeprefix("claude_code.")
@@ -188,7 +217,7 @@ def parse_logs(body: dict[str, Any], now: Optional[datetime] = None) -> ParsedBa
                     for key in ("prompt_text", "prompt"):
                         candidate = a.get(key)
                         if isinstance(candidate, str) and candidate and candidate != REDACTED_PROMPT:
-                            text = candidate
+                            text = clean_text(candidate) or ""  # round 11 (BUG-R11-B4-08)
                             break
                     batch.prompts.append(ParsedPrompt(
                         uid=prompt_uid or f"{session_id}:{_epoch_ms(occurred_at)}"[:200],
@@ -219,7 +248,8 @@ def parse_logs(body: dict[str, Any], now: Optional[datetime] = None) -> ParsedBa
                         prompt_uid=prompt_uid,
                         model=model,
                         cost_usd=cost,
-                        duration_ms=int(duration) if duration is not None else None,
+                        # int4 column: clamp like the token counts (verifier r1, 2026-11-30).
+                        duration_ms=min(_INT4_MAX, max(0, int(duration))) if duration is not None else None,
                         **tokens,
                         **common,
                     ))

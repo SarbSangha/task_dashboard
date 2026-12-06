@@ -13,6 +13,7 @@ Columns are found by name rather than position so small changes to Cursor's
 export (a column added or reordered) don't break uploads.
 """
 import csv
+import math
 import io
 import re
 from dataclasses import dataclass, field
@@ -57,14 +58,21 @@ def _number(value) -> Optional[float]:
     if not cleaned:
         return None
     try:
-        return float(cleaned)
+        number = float(cleaned)
     except ValueError:
         return None
+    # Round 9 (BUG-B4-08): 'nan' / '1e400' from a spreadsheet re-save made int() raise (500).
+    return number if math.isfinite(number) else None
+
+
+_INT32_MAX = 2_147_483_647
 
 
 def _int(value) -> int:
+    # Clamped to the Integer columns' range - '3000000000' was a 500 on save
+    # (verifier, 2026-11-30).
     number = _number(value)
-    return int(round(number)) if number is not None else 0
+    return max(-_INT32_MAX, min(_INT32_MAX, int(round(number)))) if number is not None else 0
 
 
 def _parse_time(value: str) -> Optional[datetime]:
@@ -89,7 +97,10 @@ def _find(headers: list[str], pattern: str, exclude: Optional[str] = None) -> in
 
 def parse_usage_csv(text: str) -> ParsedUsageFile:
     reader = csv.reader(io.StringIO(text.lstrip("﻿")))
-    rows = [row for row in reader if any(cell.strip() for cell in row)]
+    try:
+        rows = [row for row in reader if any(cell.strip() for cell in row)]
+    except csv.Error as error:  # round 9 (BUG-B4-08): e.g. a cell over the field size limit -> 400, not 500
+        raise UsageCsvError(f"The file could not be read as CSV ({error}).") from error
     if not rows:
         raise UsageCsvError("The file is empty.")
 

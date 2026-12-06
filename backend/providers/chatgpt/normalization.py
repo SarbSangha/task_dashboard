@@ -44,6 +44,7 @@ from providers.chatgpt.constants import (
     OWNERSHIP_STATUS_UNKNOWN,
     PROVIDER,
 )
+from providers.conversation_owner_guard import foreign_event_allowed, is_foreign_event, tag_foreign_prompt  # round 11
 from providers.chatgpt.models import (
     ConversationCaptureAttachment,
     ConversationCaptureEvent,
@@ -660,8 +661,18 @@ def normalize_capture_event(db: Session, event: ConversationCaptureEvent) -> Opt
     record = _get_or_create_conversation_record(db, event)
     if record is None:
         return None
+    # Round 11 (SEC-R11-B4-04): someone other than the owner may not edit or replace the owner's
+    # stored turns; a new turn they add is recorded with its real author (conversation_owner_guard).
+    foreign = is_foreign_event(record, event)
+    if foreign and not foreign_event_allowed(
+        db, record, event, prompt_model=ConversationPrompt, response_model=ConversationResponse,
+        edit_types=(EVENT_TYPE_MESSAGE_EDITED,), prompt_types=(EVENT_TYPE_PROMPT_CAPTURED,), response_types=(EVENT_TYPE_RESPONSE_COMPLETED,),
+    ):
+        return record
     _reconcile_orphaned_prompt(db, record, event)
-    handler(db, record, event)
+    result = handler(db, record, event)
+    if foreign:
+        tag_foreign_prompt(result, event, ConversationPrompt)
     return record
 
 
@@ -685,10 +696,14 @@ def normalize_capture_events_batch(db: Session, events: list) -> dict:
     costs exactly one real commit."""
     touched_records: dict[int, ConversationRecord] = {}
     errors = 0
+    from providers.normalize_retry import normalize_with_race_retry
+
     for event in events:
         try:
-            with db.begin_nested():
-                record = normalize_capture_event(db, event)
+            # Round 11 (BUG-R11-B4-01): the BUG-014 race retry (a new conversation's first prompt /
+            # response was lost when two batches inserted it at once) - and a failure that remains
+            # is recorded for the capture retry sweep (REL-R11-B4-05).
+            record = normalize_with_race_retry(db, normalize_capture_event, event)
             if record is not None:
                 touched_records[record.id] = record
         except Exception:

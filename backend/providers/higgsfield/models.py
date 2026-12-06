@@ -43,7 +43,7 @@ from sqlalchemy import (
 )
 from datetime import datetime
 
-from database_config import Base
+from database_config import Base, Money
 from utils.admin_card_credits import admin_credits_entry, admin_credits_payload
 from utils.admin_card_media import admin_media_payload
 from utils.datetime_utils import serialize_utc_datetime
@@ -237,19 +237,19 @@ class HiggsfieldGeneration(Base):
     quality = Column(String(40))
 
     # ---- Credits ----
-    credits_before = Column(Float)
-    credits_after = Column(Float)
+    credits_before = Column(Money)
+    credits_after = Column(Money)
     # NET credits actually consumed, refunds already subtracted (so a failed,
     # fully-refunded generation is 0.0). Because it is net, 0.0 alone is
     # ambiguous - it means "free generation" OR "spent then fully refunded" -
     # which is why credits_refunded exists alongside it rather than callers
     # having to re-derive that from credit_ledger_json.
-    credits_used = Column(Float)
+    credits_used = Column(Money)
     # Gross credits refunded against this generation (0.0 when none). > 0 is
     # the signal that a charge was reversed, typically because the generation
     # failed - Higgsfield issues the refund as its own later ledger row
     # (observed 3-9 minutes after the spend), never by amending the original.
-    credits_refunded = Column(Float)
+    credits_refunded = Column(Money)
     credit_ledger_json = Column(JSON)
 
     # ---- Status / lifecycle ----

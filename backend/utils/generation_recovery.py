@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Optional
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import defer, Session
 
 from models_new import GenerationRecord, GenerationRecoveryAudit, ITPortalTool, ITPortalToolUsageEvent, User
 from utils.generation_backfill import (
@@ -198,7 +199,24 @@ def parse_recovery_date_range(date_from_raw: str, date_to_raw: Optional[str] = N
         parsed_to = parsed_from
     if parsed_to < parsed_from:
         raise ValueError("date_to must be greater than or equal to date_from")
+    # Round 9 (PERF-B3-04): the analysis loads every Kling usage event in the
+    # range, so the span is capped (GENERATION_RECOVERY_MAX_DAYS, default 31).
+    max_days = _recovery_max_days()
+    if (parsed_to - parsed_from).days + 1 > max_days:
+        raise ValueError(f"Date range too long: pick at most {max_days} days at a time")
     return parsed_from, parsed_to
+
+
+def _recovery_max_days() -> int:
+    try:
+        return max(1, int(os.getenv("GENERATION_RECOVERY_MAX_DAYS") or 31))
+    except ValueError:
+        return 31
+
+
+# Round 9 (PERF-B3-04): ids per IN-list, so a big range never builds one
+# statement past the driver's 65,535 bind-parameter limit.
+_PREFETCH_CHUNK = 5000
 
 
 def _confidence_rank(value: str) -> int:
@@ -259,29 +277,25 @@ def _prefetch_matching_record_maps(
     generation_ids = [candidate.provider_generation_id for candidate in candidates if candidate.provider_generation_id]
     asset_keys = [candidate.canonical_asset_key for candidate in candidates if candidate.canonical_asset_key]
 
-    records = (
-        session.query(GenerationRecord)
-        .filter(
-            (
-                GenerationRecord.source_usage_event_id.in_(source_ids)
-                if source_ids
-                else False
-            )
-            | (
-                (GenerationRecord.provider == "kling")
-                & (GenerationRecord.provider_task_id.in_(task_ids) if task_ids else False)
-            )
-            | (
-                (GenerationRecord.provider == "kling")
-                & (GenerationRecord.provider_generation_id.in_(generation_ids) if generation_ids else False)
-            )
-            | (
-                (GenerationRecord.provider == "kling")
-                & (GenerationRecord.canonical_asset_key.in_(asset_keys) if asset_keys else False)
-            )
-        )
-        .all()
+    records: list[GenerationRecord] = []
+    seen_record_ids: set[int] = set()
+    lookups = (
+        (GenerationRecord.source_usage_event_id, source_ids, False),
+        (GenerationRecord.provider_task_id, task_ids, True),
+        (GenerationRecord.provider_generation_id, generation_ids, True),
+        (GenerationRecord.canonical_asset_key, asset_keys, True),
     )
+    for column, values, kling_only in lookups:
+        unique_values = list(dict.fromkeys(values))
+        for start in range(0, len(unique_values), _PREFETCH_CHUNK):
+            query = session.query(GenerationRecord).filter(column.in_(unique_values[start:start + _PREFETCH_CHUNK]))
+            if kling_only:
+                query = query.filter(GenerationRecord.provider == "kling")
+            for record in query.order_by(GenerationRecord.id.asc()).all():
+                if record.id not in seen_record_ids:
+                    seen_record_ids.add(record.id)
+                    records.append(record)
+    records.sort(key=lambda record: record.id)
     source_map: dict[int, GenerationRecord] = {}
     task_map: dict[str, GenerationRecord] = {}
     generation_map: dict[str, GenerationRecord] = {}
@@ -422,7 +436,7 @@ def _load_candidate_owner_lookup(session: Session, candidates: list[BackfillCand
         return {}
     return {
         user.id: user
-        for user in session.query(User)
+        for user in session.query(User).options(defer(User.avatar))
         .filter(User.id.in_(owner_ids))
         .all()
     }
@@ -805,9 +819,17 @@ def import_generation_recovery_audit(
         session.refresh(audit)
         return audit, summary
     except Exception as exc:
-        audit.status = "failed"
-        audit.error_message = str(exc)
-        audit.completed_at = datetime.utcnow()
-        session.add(audit)
-        session.commit()
+        # REL-007 (round 10): roll back first. Committing straight away saved the run's
+        # partial writes (half an import), and when the session was already broken
+        # (a failed flush) the commit raised too, leaving the audit 'started' forever.
+        session.rollback()
+        try:
+            failed = session.get(GenerationRecoveryAudit, audit_id)
+            if failed is not None:
+                failed.status = "failed"
+                failed.error_message = str(exc)[:2000]
+                failed.completed_at = datetime.utcnow()
+                session.commit()
+        except Exception:  # noqa: BLE001 - never hide the original error
+            session.rollback()
         raise

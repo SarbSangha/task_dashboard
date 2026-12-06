@@ -31,12 +31,14 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from sqlalchemy.exc import IntegrityError
+from fastapi.concurrency import run_in_threadpool
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session
 
 from database_config import get_operational_db
 from models_new import ITPortalTool, User
 from providers.cursor import queries as cursor_queries
+from providers.safe_values import clean_text  # round 11 (BUG-R11-B4-08)
 from providers.cursor.constants import (
     MAX_CSV_BYTES,
     MAX_PROMPT_TEXT_CHARS,
@@ -87,7 +89,10 @@ def resolve_cursor_tool(db: Session) -> Optional[ITPortalTool]:
 def _ms_to_utc(value: Optional[int]) -> Optional[datetime]:
     if not value:
         return None
-    return datetime.fromtimestamp(value / 1000, tz=timezone.utc).replace(tzinfo=None)
+    try:
+        return datetime.fromtimestamp(value / 1000, tz=timezone.utc).replace(tzinfo=None)
+    except (ValueError, OverflowError, OSError):  # round 9 (BUG-B4-08): out-of-range ts -> skipped
+        return None
 
 
 def _sha256(value: str) -> str:
@@ -296,13 +301,11 @@ def capture_prompts(
     } if uids else {}
 
     created = updated = skipped = 0
-    for item in payload.prompts:
-        prompted_at = _ms_to_utc(item.ts)
-        if prompted_at is None:
-            skipped += 1
-            continue
-        text = item.text or ""
-        values = {
+
+    def _values(item):
+        # Round 11 (BUG-R11-B4-08): NUL characters can't be stored (psycopg DataError) - dropped.
+        text = clean_text(item.text) or ""
+        return {
             "tool_id": tool.id if tool else None,
             "cursor_account_email": account_email,
             "cursor_plan": payload.account.plan,
@@ -310,27 +313,38 @@ def capture_prompts(
             "device_name": payload.device.name,
             "device_os": payload.device.os,
             "extension_version": payload.extension_version,
-            "conversation_id": item.conversationId,
-            "conversation_name": item.conversationName,
+            "conversation_id": clean_text(item.conversationId),
+            "conversation_name": clean_text(item.conversationName),
             "prompt_text": text[:MAX_PROMPT_TEXT_CHARS],
             "text_truncated": item.textTruncated or len(text) > MAX_PROMPT_TEXT_CHARS,
             "mode": item.mode,
             "models_json": [m for m in item.models if m][:10],
-            "steps": max(0, item.responses),
-            "local_input_tokens": max(0, item.inputTokens),
-            "local_output_tokens": max(0, item.outputTokens),
-            "prompted_at": prompted_at,
+            # Round 9 (BUG-B4-08): clamp to the int4 columns (a bigger count failed the INSERT).
+            "steps": min(2_147_483_647, max(0, item.responses)),
+            "local_input_tokens": min(2_147_483_647, max(0, item.inputTokens)),
+            "local_output_tokens": min(2_147_483_647, max(0, item.outputTokens)),
+            "prompted_at": _ms_to_utc(item.ts),
             "completed_at": _ms_to_utc(item.endTs),
         }
+
+    def _apply(item) -> str:
+        values = _values(item)
         row = existing.get(item.id)
         if row is None:
             row = CursorPrompt(owner_user_id=user.id, prompt_uid=item.id, **values)
             db.add(row)
             existing[item.id] = row
+            return "created"
+        for key, value in values.items():
+            setattr(row, key, value)
+        return "updated"
+
+    storable = [item for item in payload.prompts if _ms_to_utc(item.ts) is not None]
+    skipped = len(payload.prompts) - len(storable)
+    for item in storable:
+        if _apply(item) == "created":
             created += 1
         else:
-            for key, value in values.items():
-                setattr(row, key, value)
             updated += 1
 
     try:
@@ -341,6 +355,37 @@ def capture_prompts(
         db.rollback()
         logger.warning("cursor capture_prompts race for user %s; batch dropped, next sync retries", user.id)
         raise HTTPException(status_code=409, detail="Concurrent sync - will retry")
+    except DataError:
+        # Round 11 (BUG-R11-B4-08): one prompt the database can't store must not fail the whole
+        # batch on every sync for days. Redo the batch row by row under savepoints and skip
+        # only the bad rows (the common case never gets here).
+        db.rollback()
+        created = updated = 0
+        existing = {
+            row.prompt_uid: row
+            for row in db.query(CursorPrompt)
+            .filter(CursorPrompt.owner_user_id == user.id, CursorPrompt.prompt_uid.in_(uids))
+            .all()
+        } if uids else {}
+        for item in storable:
+            try:
+                with db.begin_nested():
+                    outcome = _apply(item)
+                    db.flush()
+            except DataError:
+                existing.pop(item.id, None)
+                skipped += 1
+                logger.warning("cursor capture_prompts: prompt %s of user %s can't be stored - skipped", item.id, user.id)
+                continue
+            if outcome == "created":
+                created += 1
+            else:
+                updated += 1
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Concurrent sync - will retry")
 
     return CapturePromptsResponse(
         created=created,
@@ -359,71 +404,75 @@ async def upload_usage_csv(
     current_user: User = Depends(require_admin),
 ):
     raw = await request.body()
-    if len(raw) > MAX_CSV_BYTES:
-        raise HTTPException(status_code=413, detail="That file is too large for a Cursor usage export.")
-    try:
-        parsed = parse_usage_csv(raw.decode("utf-8-sig", errors="replace"))
-    except UsageCsvError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    if not parsed.rows:
-        detail = "No usage rows could be read"
-        if parsed.skipped:
-            detail += f' (unreadable dates such as "{parsed.skipped[0]}")'
-        raise HTTPException(status_code=400, detail=detail + ".")
+    # Database work runs in the threadpool, never on the event loop (BUG-003).
+    def _apply():
+        if len(raw) > MAX_CSV_BYTES:
+            raise HTTPException(status_code=413, detail="That file is too large for a Cursor usage export.")
+        try:
+            parsed = parse_usage_csv(raw.decode("utf-8-sig", errors="replace"))
+        except UsageCsvError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        if not parsed.rows:
+            detail = "No usage rows could be read"
+            if parsed.skipped:
+                detail += f' (unreadable dates such as "{parsed.skipped[0]}")'
+            raise HTTPException(status_code=400, detail=detail + ".")
 
-    account = (account_email or "").strip().lower()
-    tool = resolve_cursor_tool(db)
-    range_start = min(r.occurred_at for r in parsed.rows)
-    range_end = max(r.occurred_at for r in parsed.rows)
+        account = (account_email or "").strip().lower()
+        tool = resolve_cursor_tool(db)
+        range_start = min(r.occurred_at for r in parsed.rows)
+        range_end = max(r.occurred_at for r in parsed.rows)
 
-    upload = CursorUsageUpload(
-        uploaded_by_user_id=current_user.id,
-        cursor_account_email=account,
-        file_name=file_name,
-        row_count=len(parsed.rows),
-        skipped_count=parsed.skipped_count,
-        range_start=range_start,
-        range_end=range_end,
-        columns_json=parsed.columns,
-    )
-    db.add(upload)
-    db.flush()
-
-    by_uid = {row.event_uid: row for row in parsed.rows}
-    existing_uids = {
-        uid for (uid,) in db.query(CursorUsageEvent.event_uid)
-        .filter(CursorUsageEvent.cursor_account_email == account, CursorUsageEvent.event_uid.in_(list(by_uid)))
-        .all()
-    }
-    added = 0
-    for uid, row in by_uid.items():
-        if uid in existing_uids:
-            continue
-        db.add(CursorUsageEvent(
-            tool_id=tool.id if tool else None,
+        upload = CursorUsageUpload(
+            uploaded_by_user_id=current_user.id,
             cursor_account_email=account,
-            event_uid=uid,
-            source_upload_id=upload.id,
-            occurred_at=row.occurred_at,
-            model=row.model[:120],
-            kind=(row.kind or "")[:60] or None,
-            max_mode=row.max_mode,
-            input_tokens=row.input_tokens,
-            output_tokens=row.output_tokens,
-            cache_read_tokens=row.cache_read_tokens,
-            cache_write_tokens=row.cache_write_tokens,
-            cost_cents=row.cost_cents,
-            cloud_agent_id=row.cloud_agent_id,
-            automation_id=row.automation_id,
-        ))
-        added += 1
-    upload.added_count = added
-    db.commit()
+            file_name=file_name,
+            row_count=len(parsed.rows),
+            skipped_count=parsed.skipped_count,
+            range_start=range_start,
+            range_end=range_end,
+            columns_json=parsed.columns,
+        )
+        db.add(upload)
+        db.flush()
 
-    matched, unassigned = cursor_queries.count_unmatched_in_range(db, range_start, range_end, account)
-    data = upload.to_dict()
-    data.update({"matchedCount": matched, "unassignedCount": unassigned})
-    return UsageUploadOut(data=data)
+        by_uid = {row.event_uid: row for row in parsed.rows}
+        existing_uids = {
+            uid for (uid,) in db.query(CursorUsageEvent.event_uid)
+            .filter(CursorUsageEvent.cursor_account_email == account, CursorUsageEvent.event_uid.in_(list(by_uid)))
+            .all()
+        }
+        added = 0
+        for uid, row in by_uid.items():
+            if uid in existing_uids:
+                continue
+            db.add(CursorUsageEvent(
+                tool_id=tool.id if tool else None,
+                cursor_account_email=account,
+                event_uid=uid,
+                source_upload_id=upload.id,
+                occurred_at=row.occurred_at,
+                model=row.model[:120],
+                kind=(row.kind or "")[:60] or None,
+                max_mode=row.max_mode,
+                input_tokens=row.input_tokens,
+                output_tokens=row.output_tokens,
+                cache_read_tokens=row.cache_read_tokens,
+                cache_write_tokens=row.cache_write_tokens,
+                cost_cents=row.cost_cents,
+                cloud_agent_id=row.cloud_agent_id,
+                automation_id=row.automation_id,
+            ))
+            added += 1
+        upload.added_count = added
+        db.commit()
+
+        matched, unassigned = cursor_queries.count_unmatched_in_range(db, range_start, range_end, account)
+        data = upload.to_dict()
+        data.update({"matchedCount": matched, "unassignedCount": unassigned})
+        return UsageUploadOut(data=data)
+
+    return await run_in_threadpool(_apply)
 
 
 @router.get("/prompts", response_model=PromptListOut)

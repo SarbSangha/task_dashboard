@@ -116,6 +116,20 @@ def _table_columns(conn, table_name: str) -> set[str]:
     return {row["name"] for row in rows}
 
 
+def ensure_user_avatar_keys(conn) -> int:
+    """Round 11: fill users.avatar_key for photos stored before the column existed (rows with a
+    data-URL photo and no key). Idempotent; a no-op once every photo has its key."""
+    from utils.avatar_urls import avatar_key_of
+
+    rows = conn.execute(text(
+        "SELECT id, avatar FROM users WHERE avatar_key IS NULL AND avatar LIKE 'data:image/%'"
+    )).fetchall()
+    for user_id, avatar in rows:
+        conn.execute(text("UPDATE users SET avatar_key = :key WHERE id = :id"),
+                     {"key": avatar_key_of(avatar), "id": user_id})
+    return len(rows)
+
+
 def _table_exists(conn, table_name: str) -> bool:
     dialect_name = getattr(getattr(conn, "dialect", None), "name", "")
     if dialect_name == "postgresql":
@@ -448,6 +462,17 @@ def _ensure_postgres_schema(conn) -> None:
     _pg_add_column_if_missing(conn, "users", "enforce_active_task_policy", "BOOLEAN NOT NULL DEFAULT FALSE")
     _pg_add_column_if_missing(conn, "users", "is_deleted", "BOOLEAN DEFAULT FALSE")
     _pg_add_column_if_missing(conn, "users", "deleted_reason", "TEXT")
+    # Round 11 (BUG-R11-B1-06 / SEC-R11-B1-10): indexed key of the uploaded photo (see
+    # utils/avatar_urls.py); filled for existing photos once by ensure_user_avatar_keys.
+    _pg_add_column_if_missing(conn, "users", "avatar_key", "VARCHAR(32)")
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_users_avatar_key ON users (avatar_key)"))
+    ensure_user_avatar_keys(conn)
+    # Round 11 (BUG-R11-B4-07): download / search normalizers look up their row by the capture
+    # event (idempotent replays) - an index so that lookup is not a scan.
+    for _table in ("freepik_search_queries", "freepik_downloads", "envato_downloads", "epidemic_downloads", "splice_downloads"):
+        if _table_exists(conn, _table):
+            conn.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{_table}_source_capture_event_id "
+                              f"ON {_table} (source_capture_event_id)"))
     _pg_add_column_if_missing(conn, "users", "deleted_at", "TIMESTAMP")
     _pg_add_column_if_missing(conn, "users", "deleted_by", "INTEGER")
     _pg_add_column_if_missing(conn, "users", "session_revoked_at", "TIMESTAMP")
@@ -706,6 +731,10 @@ def _ensure_postgres_schema(conn) -> None:
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_tool_usage_events_request_id ON it_portal_tool_usage_events(request_id)"))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_tool_usage_events_fingerprint ON it_portal_tool_usage_events(fingerprint)"))
     conn.execute(text("CREATE INDEX IF NOT EXISTS ix_tool_usage_events_source ON it_portal_tool_usage_events(source)"))
+    # Round 11 (PERF-R11-B3-08): the Kling history-owner rule reads one account's events in a
+    # 60-day window - (credential_id, created_at) lets it seek instead of scanning the account.
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_tool_usage_events_credential_created "
+                      "ON it_portal_tool_usage_events(credential_id, created_at)"))
     conn.execute(
         text(
             """
@@ -1539,16 +1568,160 @@ def _ensure_postgres_schema(conn) -> None:
     if _table_exists(conn, "user_activities"):
         _pg_add_column_if_missing(conn, "user_activities", "device_counters_json", "JSON")
 
+    # Round 9 (PERF-B4-07): the download-media push looks events up by client_event_id
+    # (a teammate's push may come from another account) - it was a scan per push.
+    for capture_table in ("envato_capture_events", "splice_capture_events", "epidemic_capture_events"):
+        if _table_exists(conn, capture_table):
+            conn.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{capture_table}_client_event_id ON {capture_table}(client_event_id)"))
+
+    ensure_null_credential_capture_indexes(conn)
+
+    # PERF-008 (round 10): keyed login hash for credential lookups. Nullable - existing
+    # rows are hashed lazily the first time a lookup has to decrypt them.
+    if _table_exists(conn, "it_portal_tool_credentials"):
+        _pg_add_column_if_missing(conn, "it_portal_tool_credentials", "login_hash", "VARCHAR(64)")
+        _pg_add_column_if_missing(conn, "it_portal_tool_credentials", "login_hash_kid", "VARCHAR(8)")
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_it_portal_tool_credentials_login_hash "
+                          "ON it_portal_tool_credentials (login_hash)"))
+
+
+# Capture-event tables whose idempotency key is UNIQUE (provider, credential_id, client_event_id).
+NULL_CREDENTIAL_CAPTURE_TABLES = (
+    "conversation_capture_events", "elevenlabs_capture_events", "envato_capture_events",
+    "epidemic_capture_events", "flow_capture_events", "freepik_capture_events", "grammarly_capture_events",
+    "heygen_capture_events", "higgsfield_capture_events", "splice_capture_events", "suno_capture_events",
+)
+
+
+def ensure_null_credential_capture_indexes(conn) -> list:
+    """BUG-013 (round 10): in a unique index NULLs are all distinct, so two copies of the
+    same event whose account (credential_id) could not be resolved were both stored -
+    11 providers. A partial unique index on (provider, client_event_id) WHERE
+    credential_id IS NULL closes that; ingest already turns the resulting IntegrityError
+    into "duplicate". Each table in its own savepoint: if old duplicate rows already
+    exist the index can't be built - that table is skipped with a warning (next deploy
+    retries) instead of failing the whole migration. Returns the tables skipped."""
+    skipped = []
+    for table in NULL_CREDENTIAL_CAPTURE_TABLES:
+        if not _table_exists(conn, table):
+            continue
+        savepoint = conn.begin_nested()
+        try:
+            conn.execute(text(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS ux_{table}_nullcred_event "
+                f"ON {table} (provider, client_event_id) WHERE credential_id IS NULL"
+            ))
+            savepoint.commit()
+        except Exception as exc:  # noqa: BLE001 - existing duplicates; reported, not fatal
+            savepoint.rollback()
+            skipped.append(table)
+            print(f"[migrations] ux_{table}_nullcred_event not created (existing duplicate rows?): {exc}", flush=True)
+    return skipped
+
+
+def _migration_lock_timeout_ms() -> int:
+    import os
+
+    try:
+        return max(1000, int(os.getenv("MIGRATION_LOCK_TIMEOUT_MS") or 10_000))
+    except ValueError:
+        return 10_000
+
+
+def _is_lock_timeout(exc: Exception) -> bool:
+    orig = getattr(exc, "orig", None)
+    code = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    return code == "55P03" or "lock timeout" in str(exc).lower()
+
+
+# MNT-003 (round 10): money / credit columns -> exact NUMERIC (see database_config.Money).
+MONEY_NUMERIC_COLUMNS = {
+    "it_portal_tool_usage_events": ("expected_credits", "credits_before", "credits_after", "credits_burned"),
+    "generation_records": ("credits_burned", "admin_credits"),
+    "tool_credit_balance_snapshots": ("total_credits", "membership_credits", "topup_credits", "bonus_credits",
+                                      "period_total_credits", "period_spent_credits", "soonest_expiry_credits"),
+    "ranking_runs": ("cost",),
+    "claude_code_requests": ("cost_usd",),
+    "cursor_usage_events": ("cost_cents",),
+    "envato_generations": ("credits_badge",),
+    "figma_prompts": ("credits_used", "credit_cost"),
+    "freepik_generations": ("credits_charged", "credits_estimated", "unlimited_credits"),
+    "heygen_generations": ("credits_before", "credits_after", "credits_used"),
+    "higgsfield_generations": ("credits_before", "credits_after", "credits_used", "credits_refunded"),
+}
+
+
+def ensure_money_numeric_columns(engine) -> dict:
+    """MNT-003 (round 10): turn the Float (double precision) money / credit columns into
+    exact NUMERIC. Existing values are rounded to 6 decimals once (drops float noise such
+    as 0.30000000000000004). Each table is ONE ALTER (one rewrite) in its OWN short
+    transaction with lock_timeout: a busy table is skipped and retried on the next deploy
+    instead of stalling the API; a table already converted is skipped (idempotent). The
+    rewrite holds that table's lock while it runs - on a large table, deploy in a quiet
+    hour. Returns {"converted": [...], "skipped": {table: reason}}."""
+    result = {"converted": [], "skipped": {}}
+    if engine.dialect.name != "postgresql":
+        return result
+    timeout_ms = _migration_lock_timeout_ms()
+    for table, columns in MONEY_NUMERIC_COLUMNS.items():
+        try:
+            with engine.begin() as conn:
+                types = dict(conn.execute(text(
+                    "SELECT column_name, data_type FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = :t"
+                ), {"t": table}).fetchall())
+                todo = [c for c in columns if types.get(c) == "double precision"]
+                if not todo:
+                    continue
+                conn.execute(text(f"SET LOCAL lock_timeout = '{int(timeout_ms)}ms'"))
+                conn.execute(text(
+                    f'ALTER TABLE "{table}" '
+                    + ", ".join(f'ALTER COLUMN "{c}" TYPE NUMERIC USING round("{c}"::numeric, 6)' for c in todo)
+                ))
+            result["converted"].append(f"{table}({', '.join(todo)})")
+        except Exception as exc:  # noqa: BLE001 - busy / blocked by a view: next deploy retries
+            reason = "busy (lock timeout)" if _is_lock_timeout(exc) else exc.__class__.__name__
+            result["skipped"][table] = reason
+            print(f"[migrations] {table}: money columns not converted to NUMERIC yet ({reason}): {exc}", flush=True)
+    if result["converted"]:
+        print(f"[migrations] money columns now exact NUMERIC: {'; '.join(result['converted'])}", flush=True)
+    return result
+
+
+def _run_postgres_schema_with_lock_timeout(engine, attempts: int = 3) -> None:
+    """Round 9 (REL-B6-10): the whole migration is one transaction while the old
+    workers keep serving. With no lock_timeout an ALTER waiting behind one long
+    transaction queued EVERY later query on that table behind it (full API stall).
+    Now each lock wait gives up after MIGRATION_LOCK_TIMEOUT_MS (default 10 s) and
+    the migration - all steps are 'if missing', so idempotent - is retried."""
+    import time as _time
+
+    from sqlalchemy.exc import OperationalError
+
+    timeout_ms = _migration_lock_timeout_ms()
+    for attempt in range(1, attempts + 1):
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(f"SET LOCAL lock_timeout = '{int(timeout_ms)}ms'"))
+                event.listen(conn, "before_cursor_execute", _skip_existing_index, retval=True)
+                try:
+                    _ensure_postgres_schema(conn)
+                finally:
+                    event.remove(conn, "before_cursor_execute", _skip_existing_index)
+            return
+        except OperationalError as exc:
+            if attempt < attempts and _is_lock_timeout(exc):
+                print(f"[migrations] a table was busy (lock timeout) - retrying ({attempt}/{attempts - 1})")
+                _time.sleep(5 * attempt)
+                continue
+            raise
+
 
 def ensure_operational_schema(engine) -> None:
     """Best-effort additive migrations for existing SQLite databases."""
     if engine.dialect.name == "postgresql":
-        with engine.begin() as conn:
-            event.listen(conn, "before_cursor_execute", _skip_existing_index, retval=True)
-            try:
-                _ensure_postgres_schema(conn)
-            finally:
-                event.remove(conn, "before_cursor_execute", _skip_existing_index)
+        _run_postgres_schema_with_lock_timeout(engine)
+        ensure_money_numeric_columns(engine)  # MNT-003 (round 10): one short transaction per table
         _drop_unused_indexes(engine)
         return
 

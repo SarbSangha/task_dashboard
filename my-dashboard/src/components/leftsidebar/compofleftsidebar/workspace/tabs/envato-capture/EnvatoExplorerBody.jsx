@@ -15,6 +15,7 @@ import '../ChatGptCaptureCenterTab.css';
 import '../../../trending/kling/KlingTab.css';
 import '../../../trending/TrendingsPanel.css';
 import '../ai-explorer/AiExplorerTab.css';
+import { whenVisible } from '../../../../../../utils/visiblePoll'; // PERF-010 (round 10)
 
 const METRICS_REFRESH_MS = 20000;
 const OWNERSHIP_OPTIONS = [
@@ -92,7 +93,7 @@ export default function EnvatoExplorerBody({ searchInput = '' }) {
   useEffect(() => {
     if (!isAdmin) return undefined;
     fetchMetrics();
-    const timer = window.setInterval(() => fetchMetrics({ silent: true }), METRICS_REFRESH_MS);
+    const timer = window.setInterval(whenVisible(() => fetchMetrics({ silent: true })), METRICS_REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [fetchMetrics, isAdmin]);
 

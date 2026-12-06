@@ -9,6 +9,7 @@ from database_config import (
     ArchiveBase,
     OPERATIONAL_DB_URL,
     ARCHIVE_DB_URL,
+    mask_db_url,
 )
 from models_new import *
 
@@ -21,12 +22,12 @@ def create_databases():
     # Create operational database
     print("\n📊 Creating operational database...")
     Base.metadata.create_all(bind=operational_engine)
-    print(f"✅ Created/Verified: {OPERATIONAL_DB_URL}")
+    print(f"✅ Created/Verified: {mask_db_url(OPERATIONAL_DB_URL)}")  # round 11: no password in logs
     
     # Create archive database
     print("\n📦 Creating archive database...")
     ArchiveBase.metadata.create_all(bind=archive_engine)
-    print(f"✅ Created/Verified: {ARCHIVE_DB_URL}")
+    print(f"✅ Created/Verified: {mask_db_url(ARCHIVE_DB_URL)}")
     
     print("\n" + "="*60)
     print("✅ FRESH DATABASES CREATED!")

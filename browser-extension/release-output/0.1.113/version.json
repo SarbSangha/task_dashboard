@@ -1,0 +1,10 @@
+{
+  "version": "0.1.113",
+  "name": "RMW Tool Hub Auto Login (Updater test)",
+  "size": 983067,
+  "sha256": "1e86938eefeab298ff3c3a0d86390f73b485828f74aa3fe5a3c32c9afad43af6",
+  "signature": "0pZ+9cKb9cQEdj+McM9wN05XHGjIokJrGfljtjmonkJj+JTlaZUGu1hd8CxrLNezV2V89AeKlhHkAVqc6GcVJA==",
+  "releasedAt": "2026-12-02T08:49:00+00:00",
+  "notes": "Launch tickets no longer left in the tool's address bar or sent to the tool in incognito launches. Includes 0.1.112 (server-verified tickets, sign-in checks) and 0.1.111 (capture fixes).",
+  "files": 134
+}

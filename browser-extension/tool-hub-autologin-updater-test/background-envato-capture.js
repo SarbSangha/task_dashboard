@@ -140,6 +140,7 @@ function runEnvatoCaptureFlush() {
 }
 
 async function enqueueEnvatoCaptureEvent(event) {
+  if (typeof armCaptureFlushBackstop === 'function') armCaptureFlushBackstop();  // round 11 (BUG-R11-E-03)
   let shouldFlushNow = false;
   let shouldScheduleFlush = false;
 
@@ -223,7 +224,7 @@ async function flushEnvatoCaptureQueue() {
     return { attempted: 0, remaining: queue.length };
   }
 
-  const batch = readyItems.slice(0, ENVATO_CAPTURE_BATCH_MAX);
+  const batch = captureBatchOf(readyItems, ENVATO_CAPTURE_BATCH_MAX);  // round 11 (BUG-R11-E-04)
   const batchKeys = new Set(batch.map((item) => item.key));
   const startedAt = Date.now();
 
@@ -275,7 +276,13 @@ async function flushEnvatoCaptureQueue() {
           updated.push(item);
           continue;
         }
-        const attempts = Number(item.attempts || 0) + 1;
+        // Round 11 (BUG-R11-E-04): see classifyCaptureUploadFailure (background-main.js).
+        const failure = classifyCaptureUploadFailure(uploadError, batch.length);
+        if (failure.refused) {
+          envatoCaptureTelemetry.totalRejected = (envatoCaptureTelemetry.totalRejected || 0) + 1;
+          continue;
+        }
+        const attempts = Number(item.attempts || 0) + (failure.countsAsAttempt ? 1 : 0);
         if (attempts > ENVATO_CAPTURE_RETRY_MAX_ATTEMPTS) {
           envatoCaptureTelemetry.totalDroppedForRetryCeiling += 1;
           continue;
@@ -283,8 +290,9 @@ async function flushEnvatoCaptureQueue() {
         updated.push({
           ...item,
           attempts,
+          isolate: Boolean(item.isolate || failure.isolate),
           lastError: errorMessage,
-          nextAttemptAt: now + getEnvatoCaptureRetryDelayMs(attempts),
+          nextAttemptAt: now + (failure.delayMs ?? getEnvatoCaptureRetryDelayMs(Math.max(1, attempts))),
         });
       }
       await writeEnvatoCaptureQueue(updated);
@@ -357,7 +365,7 @@ async function handleEnvatoCaptureEventMessage(message, senderTabId = 0, openerT
     return { ok: false, error: 'Invalid capture event payload' };
   }
 
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'envato');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'envato');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -450,7 +458,7 @@ async function handleEnvatoSyncProgressMessage(message, senderTabId = 0, openerT
 // handleFreepikFetchMyActiveTasksMessage - the generation is actively
 // blocked waiting on this.
 async function handleEnvatoFetchMyActiveTasksMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'envato');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'envato');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -462,8 +470,11 @@ async function handleEnvatoFetchMyActiveTasksMessage(message, senderTabId = 0, o
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
     // Without this, resolve_generation_gate_tool (utils/generation_gate.py)
     // defaults to Freepik's ITPortalTool row - a perfectly valid Envato
     // ticket then fails validation because its embedded toolId is checked
@@ -478,7 +489,7 @@ async function handleEnvatoFetchMyActiveTasksMessage(message, senderTabId = 0, o
     const response = await fetch(`${settings.apiBase}/api/tasks/my-active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {
@@ -493,7 +504,7 @@ async function handleEnvatoFetchMyActiveTasksMessage(message, senderTabId = 0, o
 
 // Client Mapping: populates content-envato-task-modal.js's client picker.
 async function handleEnvatoFetchActiveClientsMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'envato');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'envato');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -505,8 +516,11 @@ async function handleEnvatoFetchActiveClientsMessage(message, senderTabId = 0, o
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
     // See the identical comment in handleEnvatoFetchMyActiveTasksMessage above.
     params.set('tool_slug', 'envato');
 
@@ -516,7 +530,7 @@ async function handleEnvatoFetchActiveClientsMessage(message, senderTabId = 0, o
     const response = await fetch(`${settings.apiBase}/api/clients/active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {

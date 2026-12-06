@@ -1,3 +1,4 @@
+import { safeHref } from '../../../../../../utils/safeUrl';
 import { useCallback } from 'react';
 import { UserAvatar } from '../../../../../common/UserAvatar';
 import JsonViewer from './JsonViewer';
@@ -111,7 +112,7 @@ export default function DownloadDetailPanel({ download }) {
         {originalUrl && (
           <a
             className="kling-drawer-action-btn"
-            href={originalUrl}
+            href={safeHref(originalUrl)}
             target="_blank"
             rel="noopener noreferrer"
           >
@@ -121,7 +122,7 @@ export default function DownloadDetailPanel({ download }) {
         {download.mirroredAssetUrl && (
           <a
             className="kling-drawer-action-btn"
-            href={download.mirroredAssetUrl}
+            href={safeHref(download.mirroredAssetUrl)}
             target="_blank"
             rel="noopener noreferrer"
           >
@@ -167,7 +168,7 @@ export default function DownloadDetailPanel({ download }) {
           label="Item Page"
           value={
             download.itemPageUrl ? (
-              <a href={download.itemPageUrl} target="_blank" rel="noopener noreferrer">
+              <a href={safeHref(download.itemPageUrl)} target="_blank" rel="noopener noreferrer">
                 Open on Envato
               </a>
             ) : null

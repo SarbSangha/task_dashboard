@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { WorkspaceSkeleton } from '../../../../ui/WorkspaceSkeleton';
 import { generationProjectsAPI, generationRecordsAPI } from '../../../../../services/api';
 import { formatProjectDate } from '../workspaceTabData';
@@ -180,7 +180,13 @@ export default function GenerationProjectsTab() {
     }
   };
 
+  // Round 9 (BUG-F2-05): only the newest request's answer is applied - a slower
+  // earlier one (another project / page) no longer replaces what is selected.
+  const ungroupedSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+
   const fetchUngrouped = async ({ offset = ungroupedOffset, silent = false } = {}) => {
+    const seq = ++ungroupedSeqRef.current;
     setUngroupedState((prev) => ({
       ...prev,
       loading: true,
@@ -188,6 +194,7 @@ export default function GenerationProjectsTab() {
     }));
     try {
       const response = await generationRecordsAPI.getUngrouped({ limit: PAGE_SIZE, offset });
+      if (seq !== ungroupedSeqRef.current) return;
       setUngroupedState({
         items: Array.isArray(response?.data) ? response.data : [],
         pagination: {
@@ -198,6 +205,7 @@ export default function GenerationProjectsTab() {
         error: '',
       });
     } catch (error) {
+      if (seq !== ungroupedSeqRef.current) return;
       console.error('Failed to load ungrouped generations:', error);
       setUngroupedState((prev) => ({
         ...prev,
@@ -209,6 +217,7 @@ export default function GenerationProjectsTab() {
 
   const fetchProjectDetail = async ({ projectId = selectedProjectId, offset = projectOffset, silent = false } = {}) => {
     if (!projectId) return;
+    const seq = ++detailSeqRef.current;
     setProjectDetailState((prev) => ({
       ...prev,
       loading: true,
@@ -219,6 +228,7 @@ export default function GenerationProjectsTab() {
         generationProjectsAPI.getProject(projectId),
         generationProjectsAPI.getProjectGenerations(projectId, { limit: PAGE_SIZE, offset }),
       ]);
+      if (seq !== detailSeqRef.current) return;
       setProjectDetailState({
         project: projectResponse?.data || generationsResponse?.project || null,
         generations: Array.isArray(generationsResponse?.data) ? generationsResponse.data : [],
@@ -230,6 +240,7 @@ export default function GenerationProjectsTab() {
         error: '',
       });
     } catch (error) {
+      if (seq !== detailSeqRef.current) return;
       console.error('Failed to load generation project detail:', error);
       setProjectDetailState((prev) => ({
         ...prev,

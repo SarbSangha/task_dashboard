@@ -26,7 +26,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import Boolean, Column, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import defer, Session
 
 from database_config import Base, get_operational_db
 from models_new import ITPortalTool, ITPortalToolCredential, User
@@ -164,7 +164,7 @@ def list_direct_signin_grants(
     grants = db.query(ITPortalToolDirectSignin).all()
 
     user_ids = {row.user_id for row in assigned_rows} | {grant.user_id for grant in grants}
-    users = {user.id: user for user in db.query(User).filter(User.id.in_(user_ids)).all()} if user_ids else {}
+    users = {user.id: user for user in db.query(User).options(defer(User.avatar)).filter(User.id.in_(user_ids)).all()} if user_ids else {}
     tools_by_id = {tool.id: tool for tool in tools}
 
     assigned_by_tool: dict[int, list[dict]] = {}
@@ -214,8 +214,20 @@ def upsert_direct_signin_grant(
 
     grant = _get_grant(db, tool.id, user.id)
     if not grant:
-        grant = ITPortalToolDirectSignin(tool_id=tool.id, user_id=user.id)
-        db.add(grant)
+        # Round 9 (BUG-B1-10): a double-click / two admins at once both inserted and
+        # the second hit uq_direct_signin_tool_user (500). Insert in a savepoint; on a
+        # conflict use the row the other request just created.
+        from sqlalchemy.exc import IntegrityError
+
+        try:
+            with db.begin_nested():
+                grant = ITPortalToolDirectSignin(tool_id=tool.id, user_id=user.id)
+                db.add(grant)
+                db.flush()
+        except IntegrityError:
+            grant = _get_grant(db, tool.id, user.id)
+            if grant is None:
+                raise
     grant.enabled = payload.enabled
     grant.expires_on = payload.expires_on
     grant.note = (payload.note or "").strip() or None
@@ -367,6 +379,10 @@ def direct_signin_launch(
         "success": True,
         "toolId": tool.id,
         "toolSlug": _canonical_tool_slug_for_tool(tool),
+        # Which saved login this launch signs in with, so the extension can
+        # keep a session that same login already has open instead of
+        # wiping it for a "fresh" one (background-direct-signin.js).
+        "credentialId": credential.id,
         "extensionTicket": extension_ticket,
         "extensionTicketExpiresAt": extension_ticket_expires_at,
         "usageTrackingTicket": usage_tracking_ticket,

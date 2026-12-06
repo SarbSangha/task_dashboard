@@ -60,7 +60,9 @@ def _log(_conn, _cursor, statement, *_args):
 db = SessionLocal()
 user = resolve_session_user(token, db, session_fingerprint=create_session_fingerprint(UA))
 check(user is not None and user.id == 7, "session resolves to the user")
-check("avatar" in inspect(user).unloaded and not any("avatar" in s for s in statements),
+import re as _re  # noqa: E402
+# Round 11: users.avatar_key (a 32-character link key) is fine to read; the photo column is not.
+check("avatar" in inspect(user).unloaded and not any(_re.search(r"users\.avatar\b(?!_key)", s) for s in statements),
       "the lookup does not read the avatar column")
 check(user.avatar == AVATAR, "reading user.avatar loads it in full")
 db.close()

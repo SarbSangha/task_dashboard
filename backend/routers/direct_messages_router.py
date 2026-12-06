@@ -5,11 +5,16 @@ import time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from utils.chat_forward import build_forward_metadata  # round 9 (SEC-B2-07)
+from utils.file_access import verify_attachments  # round 9 (SEC-B1-04)
 from pydantic import BaseModel, Field
+from utils.receipts import insert_receipts_safely
+from utils.url_safety import SafeLinksModel
 from sqlalchemy import and_, func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import defer, Session
 
 from database_config import get_operational_db
+from utils.chat_unread import unread_window_start  # round 9 (PERF-ALL-01)
 from models_new import ActivityStatus, ChatMessageReaction, ChatMessageReadReceipt, DirectMessage, User, UserActivity
 from routers.auth_router import get_current_user
 from routers.tasks_router import notification_dispatcher
@@ -34,7 +39,7 @@ _TYPING_THROTTLE: dict[tuple[int, int, bool], float] = {}
 logger = logging.getLogger(__name__)
 
 
-class DirectMessagePayload(BaseModel):
+class DirectMessagePayload(SafeLinksModel):  # rejects javascript:/data: links (SEC-015)
     message: str = Field(default="", max_length=5000)
     attachments: list[dict] = Field(default_factory=list)
     reply_to_message_id: Optional[int] = Field(default=None, ge=1)
@@ -242,13 +247,43 @@ def _conversation_filter(user_id: int, other_user_id: int):
 
 def _get_active_user(db: Session, user_id: int) -> User:
     user = (
-        db.query(User)
+        db.query(User).options(defer(User.avatar))
         .filter(User.id == user_id, User.is_active == True, User.is_deleted == False)
         .first()
     )
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     return user
+
+
+def _direct_messages_needing_receipt(db: Session, sender_id: int, user_id: int, *, mark_seen: bool) -> list[int]:
+    """Round 9 (PERF-B2-01, finishes PERF-003 for DMs): ids of the other person's
+    live messages to this user that have no receipt yet, or are not yet
+    delivered / seen - instead of every message id of the whole conversation
+    history on each call (runs every time a DM opens)."""
+    receipt = ChatMessageReadReceipt
+    pending = receipt.delivered_at.is_(None)
+    if mark_seen:
+        pending = pending | receipt.seen_at.is_(None)
+    rows = (
+        db.query(DirectMessage.id)
+        .outerjoin(
+            receipt,
+            and_(
+                receipt.message_scope == "direct",
+                receipt.user_id == user_id,
+                receipt.message_id == DirectMessage.id,
+            ),
+        )
+        .filter(
+            DirectMessage.sender_id == sender_id,
+            DirectMessage.recipient_id == user_id,
+            DirectMessage.deleted_at.is_(None),
+            receipt.id.is_(None) | pending,
+        )
+        .all()
+    )
+    return [row.id for row in rows]
 
 
 def _mark_direct_receipts(
@@ -320,7 +355,7 @@ def _mark_direct_receipts(
             }
             for message_id in missing_ids
         ]
-        db.bulk_insert_mappings(ChatMessageReadReceipt, rows)
+        insert_receipts_safely(db, rows, scope="direct", user_id=user_id, now=now, mark_seen=mark_seen)  # BUG-011
 
     return len(changed_existing_ids) + len(missing_ids)
 
@@ -372,7 +407,7 @@ def _build_direct_reply_lookup(
         return {}
 
     rows = (
-        db.query(DirectMessage, User)
+        db.query(DirectMessage, User).options(defer(User.avatar))
         .join(User, User.id == DirectMessage.sender_id)
         .filter(DirectMessage.id.in_(reply_ids))
         .all()
@@ -395,7 +430,7 @@ def _build_direct_receipt_lookup(
     recipient_ids = {message.recipient_id for message in sent_messages}
     recipient_map = {
         user.id: user
-        for user in db.query(User)
+        for user in db.query(User).options(defer(User.avatar))
         .filter(User.id.in_(recipient_ids), User.is_active == True, User.is_deleted == False)
         .all()
     }
@@ -433,7 +468,7 @@ def list_direct_message_users(
     current_user: User = Depends(get_current_user),
 ):
     users = (
-        db.query(User)
+        db.query(User).options(defer(User.avatar))
         .filter(User.is_active == True, User.is_deleted == False)
         .order_by(User.name.asc())
         .all()
@@ -453,14 +488,13 @@ def list_direct_conversations(
 ):
     # Split sent/received sides first so the database can use the dedicated
     # sender/recipient indexes before ranking the latest row per conversation.
+    # Round 11 (PERF-R11-B2-07): only (id, partner, time) are ranked - the whole DM history used
+    # to be materialised and sorted WITH every message text and attachments JSON; those are now
+    # read for the one winning message per partner.
     sent_rows = (
         db.query(
             DirectMessage.id.label("message_id"),
-            DirectMessage.sender_id.label("sender_id"),
-            DirectMessage.message.label("message"),
-            DirectMessage.attachments_json.label("attachments_json"),
             DirectMessage.created_at.label("created_at"),
-            DirectMessage.deleted_at.label("deleted_at"),
             DirectMessage.recipient_id.label("partner_id"),
         )
         .filter(DirectMessage.sender_id == current_user.id)
@@ -469,11 +503,7 @@ def list_direct_conversations(
     received_rows = (
         db.query(
             DirectMessage.id.label("message_id"),
-            DirectMessage.sender_id.label("sender_id"),
-            DirectMessage.message.label("message"),
-            DirectMessage.attachments_json.label("attachments_json"),
             DirectMessage.created_at.label("created_at"),
-            DirectMessage.deleted_at.label("deleted_at"),
             DirectMessage.sender_id.label("partner_id"),
         )
         .filter(DirectMessage.recipient_id == current_user.id)
@@ -483,12 +513,8 @@ def list_direct_conversations(
 
     ranked_rows = (
         db.query(
+            conversation_rows.c.message_id,
             conversation_rows.c.partner_id,
-            conversation_rows.c.sender_id,
-            conversation_rows.c.message,
-            conversation_rows.c.attachments_json,
-            conversation_rows.c.created_at,
-            conversation_rows.c.deleted_at,
             func.row_number().over(
                 partition_by=conversation_rows.c.partner_id,
                 order_by=(conversation_rows.c.created_at.desc(), conversation_rows.c.message_id.desc()),
@@ -496,26 +522,32 @@ def list_direct_conversations(
         )
         .subquery()
     )
-
-    rows = (
+    latest = db.query(ranked_rows.c.message_id, ranked_rows.c.partner_id).filter(ranked_rows.c.row_num == 1).all()
+    partner_of = {message_id: partner_id for message_id, partner_id in latest}
+    winners = (
         db.query(
-            ranked_rows.c.partner_id,
-            ranked_rows.c.sender_id,
-            ranked_rows.c.message,
-            ranked_rows.c.attachments_json,
-            ranked_rows.c.created_at,
-            ranked_rows.c.deleted_at,
+            DirectMessage.id, DirectMessage.sender_id, DirectMessage.message, DirectMessage.attachments_json,
+            DirectMessage.created_at, DirectMessage.deleted_at,
         )
-        .filter(ranked_rows.c.row_num == 1)
-        .order_by(ranked_rows.c.created_at.desc())
+        .filter(DirectMessage.id.in_(list(partner_of)))
         .all()
-    )
+    ) if partner_of else []
+
+    class _Row:
+        __slots__ = ("partner_id", "sender_id", "message", "attachments_json", "created_at", "deleted_at")
+
+        def __init__(self, row):
+            self.partner_id = partner_of[row.id]
+            self.sender_id, self.message, self.attachments_json = row.sender_id, row.message, row.attachments_json
+            self.created_at, self.deleted_at = row.created_at, row.deleted_at
+
+    rows = sorted((_Row(row) for row in winners), key=lambda r: (r.created_at is not None, r.created_at), reverse=True)
 
     if not rows:
         return {"success": True, "data": []}
 
     partners = (
-        db.query(User)
+        db.query(User).options(defer(User.avatar))
         .filter(
             User.id.in_([row.partner_id for row in rows]),
             User.is_active == True,
@@ -576,6 +608,7 @@ def get_direct_unread_counts(
             User.is_active == True,
             User.is_deleted == False,
             ChatMessageReadReceipt.seen_at.is_(None),
+            DirectMessage.created_at >= unread_window_start(),  # round 9 (PERF-ALL-01)
         )
         .group_by(DirectMessage.sender_id)
         .all()
@@ -612,7 +645,7 @@ def list_direct_messages(
 
     other_user = _get_active_user(db, other_user_id)
     query = (
-        db.query(DirectMessage, User)
+        db.query(DirectMessage, User).options(defer(User.avatar))
         .join(User, User.id == DirectMessage.sender_id)
         .filter(
             or_(
@@ -640,7 +673,7 @@ def list_direct_messages(
     reply_lookup = _build_direct_reply_lookup(db, messages)
     presence_lookup = _build_presence_lookup(db, [other_user.id])
     pinned_rows = (
-        db.query(DirectMessage, User)
+        db.query(DirectMessage, User).options(defer(User.avatar))
         .join(User, User.id == DirectMessage.sender_id)
         .filter(
             _conversation_filter(current_user.id, other_user_id),
@@ -685,16 +718,7 @@ def mark_direct_messages_delivered(
         raise HTTPException(status_code=400, detail="You cannot chat with yourself")
 
     other_user = _get_active_user(db, other_user_id)
-    rows = (
-        db.query(DirectMessage.id)
-        .filter(
-            DirectMessage.sender_id == other_user.id,
-            DirectMessage.recipient_id == current_user.id,
-            DirectMessage.deleted_at.is_(None),
-        )
-        .all()
-    )
-    message_ids = [row.id for row in rows]
+    message_ids = _direct_messages_needing_receipt(db, other_user.id, current_user.id, mark_seen=False)
     if not message_ids:
         return {"success": True, "markedCount": 0}
 
@@ -729,16 +753,7 @@ def mark_direct_messages_read(
         raise HTTPException(status_code=400, detail="You cannot chat with yourself")
 
     other_user = _get_active_user(db, other_user_id)
-    rows = (
-        db.query(DirectMessage.id)
-        .filter(
-            DirectMessage.sender_id == other_user.id,
-            DirectMessage.recipient_id == current_user.id,
-            DirectMessage.deleted_at.is_(None),
-        )
-        .all()
-    )
-    message_ids = [row.id for row in rows]
+    message_ids = _direct_messages_needing_receipt(db, other_user.id, current_user.id, mark_seen=True)
     if not message_ids:
         return {"success": True, "markedCount": 0}
 
@@ -836,27 +851,9 @@ def set_direct_message_reaction(
         raise HTTPException(status_code=400, detail="Reaction is required")
 
     now = _utcnow()
-    reaction = (
-        db.query(ChatMessageReaction)
-        .filter(
-            ChatMessageReaction.message_scope == "direct",
-            ChatMessageReaction.message_id == message.id,
-            ChatMessageReaction.user_id == current_user.id,
-        )
-        .first()
-    )
-    if reaction:
-        reaction.emoji = emoji
-        reaction.updated_at = now
-    else:
-        db.add(ChatMessageReaction(
-            message_scope="direct",
-            message_id=message.id,
-            user_id=current_user.id,
-            emoji=emoji,
-            created_at=now,
-            updated_at=now,
-        ))
+    from utils.chat_reactions import upsert_reaction  # round 9 (BUG-B2-02): race-safe
+
+    upsert_reaction(db, scope="direct", message_id=message.id, user_id=current_user.id, emoji=emoji, now=now)
     db.commit()
 
     reaction_data = _build_reaction_lookup(db, "direct", [message.id], current_user.id).get(
@@ -1055,13 +1052,14 @@ def send_direct_message(
 
     recipient = _get_active_user(db, other_user_id)
     text = payload.message.strip()
+    verify_attachments(db, current_user, payload.attachments)  # round 9 (SEC-B1-04): only files you uploaded or can already open
     attachments = _normalize_attachments(payload.attachments)
     if not text and not attachments:
         raise HTTPException(status_code=400, detail="Message or attachment is required")
     reply_row = None
     if payload.reply_to_message_id:
         reply_row = (
-            db.query(DirectMessage, User)
+            db.query(DirectMessage, User).options(defer(User.avatar))
             .join(User, User.id == DirectMessage.sender_id)
             .filter(
                 DirectMessage.id == payload.reply_to_message_id,
@@ -1082,7 +1080,7 @@ def send_direct_message(
         reply_to_message_id=payload.reply_to_message_id,
         message=text,
         attachments_json=attachments,
-        forward_metadata_json=payload.forward_metadata or None,
+        forward_metadata_json=build_forward_metadata(db, current_user, payload.forward_metadata),  # round 9 (SEC-B2-07): server-built
         created_at=now,
     )
     db.add(message)

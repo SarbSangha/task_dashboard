@@ -9,6 +9,7 @@ import {
   buildTaskPanelCacheKey,
   getTaskPanelCache,
   getTaskPanelCacheEntry,
+  invalidateTaskPanelCache,
   setTaskPanelCache,
 } from '../../../../utils/taskPanelCache';
 import {
@@ -51,6 +52,12 @@ import {
 
 const GROUP_PANEL_CACHE_TTL_MS = 2 * 60 * 1000;
 const GROUP_MESSAGES_CACHE_TTL_MS = 90 * 1000;
+// Round 10: when switching chats, a chat's last loaded messages show at once for up to
+// 30 min while the fresh copy loads (it is always refetched) - with the 90 s window a
+// chat opened a few minutes ago showed an empty, loading thread.
+const THREAD_SWITCH_CACHE_TTL_MS = 30 * 60 * 1000;
+// Round 10: catch-up refetch on a socket (re)open at most this often.
+const OPEN_REFRESH_MIN_GAP_MS = 30 * 1000;
 const TYPING_STOP_DELAY_MS = 1800;
 const TYPING_REMOTE_TTL_MS = 4200;
 const TYPING_REFRESH_INTERVAL_MS = 2500;
@@ -123,6 +130,57 @@ const createInitialComposerDraft = () => ({
   uploading: false,
   uploadState: createInitialAttachmentUploadState(),
 });
+
+// Round 9 (BUG-F3-03): a thread refresh used to replace the whole list, silently
+// deleting failed messages (and their Retry button) and still-sending ones. Keep
+// those local rows that the server list doesn't contain yet, at the end.
+const isRowOfThread = (row, threadId) => threadId != null && [row?.groupId, row?.recipientId, row?.senderId]
+  .some((value) => value != null && String(value) === String(threadId));
+
+const OPTIMISTIC_ROW_MAX_AGE_MS = 60 * 1000;
+
+// Round 11 (BUG-R11-F3-01): a send that settles while ANOTHER chat is open updates that chat's
+// saved copy too (real message in place of the "sending" one, or the row removed), so going
+// back to it doesn't show a stuck "sending" ghost next to the real message.
+const patchSavedThreadMessages = (cacheKey, tempId, nextMessage = null) => {
+  if (!cacheKey || !tempId) return;
+  const entry = getTaskPanelCacheEntry(cacheKey);
+  const value = entry?.value;
+  if (!value || !Array.isArray(value.messages)) return;
+  const messages = nextMessage
+    ? replaceMessageById(value.messages, tempId, nextMessage)
+    : value.messages.filter((row) => row?.id !== tempId);
+  setTaskPanelCache(cacheKey, { ...value, messages });
+};
+
+const mergeServerMessages = (prev = [], serverRows = [], threadId = null) => {
+  const serverIds = new Set(serverRows.map((row) => row?.id));
+  // Round 9 (BUG-F3-04): history loaded with "Load older messages" (older than the
+  // newest page the server returns) is kept across refreshes, for this thread only.
+  const numericIds = serverRows.map((row) => Number(row?.id)).filter(Number.isFinite);
+  const oldestServerId = numericIds.length ? Math.min(...numericIds) : null;
+  const older = oldestServerId == null ? [] : prev.filter((row) => (
+    !(row?.failed || row?.isOptimistic) && Number.isFinite(Number(row?.id)) && Number(row.id) < oldestServerId
+    && !serverIds.has(row.id) && isRowOfThread(row, threadId)
+  ));
+  const keep = prev.filter((row) => {
+    if (!(row?.failed || row?.isOptimistic) || serverIds.has(row.id)) return false;
+    // Only this thread's own pending rows (never carry another chat's into this one).
+    const rowThread = row.failedThreadId ?? row.groupId ?? row.recipientId;
+    if (!(threadId != null && rowThread != null && String(rowThread) === String(threadId))) return false;
+    // Round 11 (BUG-R11-F3-01): a "sending" copy whose send settled while another chat was
+    // open was kept forever (and re-saved). Drop it once the server list has the real
+    // message (same sender + text) or once it is older than a minute.
+    if (row.isOptimistic && !row.failed) {
+      if (Date.now() - (Date.parse(row.createdAt || '') || 0) > OPTIMISTIC_ROW_MAX_AGE_MS) return false;
+      if (serverRows.some((server) => String(server?.senderId) === String(row.senderId)
+        && `${server?.message || ''}` === `${row.message || ''}`)) return false;
+    }
+    return true;
+  });
+  if (!keep.length && !older.length) return serverRows;
+  return [...older, ...serverRows, ...keep];
+};
 
 const appendMessageById = (rows = [], nextMessage) => {
   if (!nextMessage?.id) return rows;
@@ -532,6 +590,10 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
   const directConversationsRef = useRef(directConversations);
   const [isMinimized, setIsMinimized] = useState(false);
   const [isMaximized, setIsMaximized] = useState(isMobileViewport);
+  const lastOpenRefreshAtRef = useRef(0);
+  // Round 10: which chat the message list currently on screen belongs to (see the cache effects).
+  const directThreadOwnerRef = useRef(null);
+  const groupThreadOwnerRef = useRef(null);
   const realtimeRefreshTimersRef = useRef({
     groupIndex: null,
     groupMessages: null,
@@ -1260,6 +1322,10 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
 
   useEffect(() => {
     if (!isActive || !cacheKeys || !selectedGroupId) return;
+    // Round 10: only save the list under the group it belongs to (see the direct-chat
+    // twin below) - a switch used to save the previous group's messages under the new one.
+    if (groupThreadOwnerRef.current !== selectedGroupId) return;
+    if (!messages.length && !groupPinned.length) return;
     setTaskPanelCache(cacheKeys.groupMessages(selectedGroupId), {
       messages,
       pinned: groupPinned,
@@ -1319,10 +1385,12 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
       }));
     },
     onConfirmedMessage: ({ tempId, message }) => {
-      setMessages((prev) => {
-        if (message?.groupId && selectedGroupIdRef.current !== message.groupId) return prev;
-        return replaceMessageById(prev, tempId, withGroupReceiptDefault(message));
-      });
+      if (message?.groupId && selectedGroupIdRef.current !== message.groupId) {
+        // Round 11 (BUG-R11-F3-01): that group's saved copy gets the real message.
+        if (cacheKeys) patchSavedThreadMessages(cacheKeys.groupMessages(message.groupId), tempId, withGroupReceiptDefault(message));
+        return;
+      }
+      setMessages((prev) => replaceMessageById(prev, tempId, withGroupReceiptDefault(message)));
       setMessageCacheStatus((prev) => ({
         showingCached: false,
         cachedAt: prev.cachedAt,
@@ -1331,10 +1399,19 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
     },
     onRollbackMessage: ({ payload, context }) => {
       if (!context?.tempId) return;
+      // BUG-012: the failed message belongs to the group it was SENT from, not
+      // the group open when the error arrives - otherwise Retry posts it to the
+      // wrong group after the user switched.
+      const sourceGroupId = context.optimisticMessage?.groupId ?? selectedGroupIdRef.current;
+      if (String(sourceGroupId) !== String(selectedGroupIdRef.current)) {
+        if (cacheKeys && sourceGroupId != null) patchSavedThreadMessages(cacheKeys.groupMessages(sourceGroupId), context.tempId);
+        setFeedback('A message you sent to another group failed. Open that group and send it again.');
+        return;
+      }
       const failedMessage = createFailedMessageFromPayload({
         id: `failed-${context.tempId}`,
         mode: 'group',
-        threadId: selectedGroupIdRef.current,
+        threadId: sourceGroupId,
         currentUserId,
         senderName: user?.name || 'You',
         message: payload?.message || '',
@@ -1407,6 +1484,61 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
     }
   };
 
+  // Round 9 (BUG-F3-04): older history per thread ("group:<id>" / "direct:<id>").
+  const [olderHistory, setOlderHistory] = useState({});
+  const noteHasMore = (key, hasMore) => setOlderHistory((prev) => (
+    prev[key]?.exhausted ? prev : { ...prev, [key]: { ...(prev[key] || {}), hasMore: Boolean(hasMore) } }
+  ));
+  // Opening a thread starts its paging over: "no more history" was remembered for the
+  // panel's whole life, so a thread reopened after its cache expired showed only the
+  // newest page with no button (verifier, 2026-11-30).
+  useEffect(() => {
+    const key = selectedGroupId ? `group:${selectedGroupId}` : null;
+    if (key) setOlderHistory((prev) => (prev[key] ? { ...prev, [key]: { hasMore: prev[key].hasMore } } : prev));
+  }, [selectedGroupId]);
+  useEffect(() => {
+    const key = selectedDirectUserId ? `direct:${selectedDirectUserId}` : null;
+    if (key) setOlderHistory((prev) => (prev[key] ? { ...prev, [key]: { hasMore: prev[key].hasMore } } : prev));
+  }, [selectedDirectUserId]);
+  const loadOlderMessages = async (mode) => {
+    const threadId = mode === 'group' ? selectedGroupIdRef.current : selectedDirectUserIdRef.current;
+    if (!threadId) return;
+    const key = `${mode}:${threadId}`;
+    if (olderHistory[key]?.loading) return;
+    const rows = mode === 'group' ? messages : directMessages;
+    const ids = rows.map((row) => Number(row?.id)).filter(Number.isFinite);
+    if (!ids.length) return;
+    setOlderHistory((prev) => ({ ...prev, [key]: { ...(prev[key] || {}), loading: true } }));
+    try {
+      const params = { before_message_id: Math.min(...ids) };
+      const response = mode === 'group'
+        ? await groupAPI.listMessages(threadId, params)
+        : await directMessageAPI.listMessages(threadId, params);
+      const stillHere = (mode === 'group' ? selectedGroupIdRef.current : selectedDirectUserIdRef.current) === threadId;
+      if (stillHere) {
+        const fetched = (response?.data || []).map((message) => (
+          mode === 'group' ? withGroupReceiptDefault(message) : withDirectReceiptDefault(message)
+        ));
+        const setRows = mode === 'group' ? setMessages : setDirectMessages;
+        setRows((prev) => {
+          const have = new Set(prev.map((row) => row?.id));
+          return [...fetched.filter((row) => !have.has(row.id)), ...prev];
+        });
+      }
+      setOlderHistory((prev) => ({
+        ...prev,
+        // A page dropped because the user switched threads says nothing about this
+        // thread's history - don't mark it exhausted (verifier, 2026-11-30).
+        [key]: stillHere
+          ? { loading: false, hasMore: Boolean(response?.pagination?.hasMore), exhausted: !response?.pagination?.hasMore }
+          : { ...(prev[key] || {}), loading: false },
+      }));
+    } catch {
+      setOlderHistory((prev) => ({ ...prev, [key]: { ...(prev[key] || {}), loading: false } }));
+      setFeedback('Could not load older messages - please try again.');
+    }
+  };
+
   const loadMessages = async (groupId, { silent = false } = {}) => {
     if (!groupId) {
       setMessages([]);
@@ -1424,7 +1556,8 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
         const response = await groupAPI.listMessages(groupId);
         if (selectedGroupIdRef.current !== groupId) return;
         if (!isActiveRef.current) return;
-        setMessages((response?.data || []).map((message) => withGroupReceiptDefault(message)));
+        setMessages((prev) => mergeServerMessages(prev, (response?.data || []).map((message) => withGroupReceiptDefault(message)), groupId));
+        noteHasMore(`group:${groupId}`, response?.pagination?.hasMore);
         setGroupPinned(Array.isArray(response?.pinned) ? response.pinned : []);
         acknowledgeGroupMessagesDelivered(groupId);
         acknowledgeGroupMessagesRead(groupId);
@@ -1523,7 +1656,8 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
         const response = await directMessageAPI.listMessages(otherUserId);
         if (selectedDirectUserIdRef.current !== otherUserId) return;
         if (!isActiveRef.current) return;
-        setDirectMessages((response?.data || []).map((message) => withDirectReceiptDefault(message)));
+        setDirectMessages((prev) => mergeServerMessages(prev, (response?.data || []).map((message) => withDirectReceiptDefault(message)), otherUserId));
+        noteHasMore(`direct:${otherUserId}`, response?.pagination?.hasMore);
         setDirectPinned(Array.isArray(response?.pinned) ? response.pinned : []);
         acknowledgeDirectMessagesDelivered(otherUserId);
         acknowledgeDirectMessagesRead(otherUserId);
@@ -1645,12 +1779,13 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
     }
 
     const cachedMessagesEntry = cacheKeys
-      ? getTaskPanelCacheEntry(cacheKeys.groupMessages(selectedGroupId), GROUP_MESSAGES_CACHE_TTL_MS)
+      ? getTaskPanelCacheEntry(cacheKeys.groupMessages(selectedGroupId), THREAD_SWITCH_CACHE_TTL_MS)
       : null;
     const cachedMessages = cachedMessagesEntry?.value || null;
 
     const isNewThread = shownGroupThreadRef.current !== selectedGroupId;
     shownGroupThreadRef.current = selectedGroupId;
+    groupThreadOwnerRef.current = selectedGroupId;
     setGroupPinned(Array.isArray(cachedMessages?.pinned) ? cachedMessages.pinned : []);
     if (cachedMessages?.messages) {
       setMessages(cachedMessages.messages);
@@ -1684,8 +1819,9 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
     setShowAddMemberPanel(false);
     setShowGroupMenu(false);
     setAddMemberSelection([]);
-    setPendingAttachments([]);
-    setNewMessage('');
+    // Round 11 (BUG-R11-F3-02): the composer is NOT cleared here. This effect runs after the
+    // [selectedGroupId] draft effect in the same commit, so clearing here wiped the draft it had
+    // just restored (typed text, uploads, a failed send's text) on every group switch.
   }, [isActive, selectedGroupId]);
 
   useEffect(() => {
@@ -1751,7 +1887,8 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
               userName: metadata.senderName,
               active: metadata.active !== false,
             });
-            scheduleGroupIndexRefresh(800);
+            // Round 9 (PERF-F3-02): typing is local state only (updateRemoteTyping);
+            // the list no longer refetches the whole group/DM index on every keystroke.
           } else if (scope === 'direct') {
             updateRemoteTyping({
               scope,
@@ -1760,7 +1897,8 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
               userName: metadata.senderName,
               active: metadata.active !== false,
             });
-            scheduleDirectIndexRefresh(800);
+            // Round 9 (PERF-F3-02): typing is local state only (updateRemoteTyping);
+            // the list no longer refetches the whole group/DM index on every keystroke.
           }
           return;
         }
@@ -1954,6 +2092,12 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
         }
       },
       onOpen: () => {
+        // Round 10: a catch-up refetch on every socket (re)open, at most every 30 s. A
+        // socket that kept reconnecting refetched both lists and the open chat each time
+        // ("Syncing…" every second) and slowed every chat switch behind those requests.
+        const now = Date.now();
+        if (now - lastOpenRefreshAtRef.current < OPEN_REFRESH_MIN_GAP_MS) return;
+        lastOpenRefreshAtRef.current = now;
         scheduleGroupIndexRefresh(120);
         scheduleUnreadCountsRefresh(120);
         if (hasBootstrappedDirectRef.current || activeTabRef.current === 'direct') {
@@ -2038,6 +2182,11 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
 
   useEffect(() => {
     if (!isActive || !cacheKeys || !selectedDirectUserId) return;
+    // Round 10: only save the list under the chat it belongs to. On a switch this ran
+    // BEFORE the list was replaced and saved the previous person's messages under the
+    // new person's key - the new chat then showed them as its "saved copy".
+    if (directThreadOwnerRef.current !== selectedDirectUserId) return;
+    if (!directMessages.length && !directPinned.length) return;
     setTaskPanelCache(cacheKeys.directMessages(selectedDirectUserId), {
       messages: directMessages,
       pinned: directPinned,
@@ -2106,11 +2255,12 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
     }
 
     const cachedDirectMessagesEntry = cacheKeys
-      ? getTaskPanelCacheEntry(cacheKeys.directMessages(selectedDirectUserId), GROUP_MESSAGES_CACHE_TTL_MS)
+      ? getTaskPanelCacheEntry(cacheKeys.directMessages(selectedDirectUserId), THREAD_SWITCH_CACHE_TTL_MS)
       : null;
     const cachedDirectMessages = cachedDirectMessagesEntry?.value || null;
     const isNewThread = shownDirectThreadRef.current !== selectedDirectUserId;
     shownDirectThreadRef.current = selectedDirectUserId;
+    directThreadOwnerRef.current = selectedDirectUserId;
     setDirectPinned(Array.isArray(cachedDirectMessages?.pinned) ? cachedDirectMessages.pinned : []);
     if (cachedDirectMessages?.messages) {
       setDirectMessages(cachedDirectMessages.messages);
@@ -2224,9 +2374,14 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
       markGroupThreadSeen(selectedGroupId);
       setFeedback('');
     } catch (error) {
-      setNewMessage(draftMessage);
-      setPendingAttachments(draftAttachments);
-      setReplyingMessage(draftReply);
+      // Round 9 (BUG-F3-01, finishes BUG-012): the draft always goes back to the
+      // group it was sent from; the visible composer is only refilled if that
+      // group is still open - else Send would post it into the group open now.
+      if (selectedGroupIdRef.current === selectedGroupId) {
+        setNewMessage(draftMessage);
+        setPendingAttachments(draftAttachments);
+        setReplyingMessage(draftReply);
+      }
       updateGroupComposerDraft(selectedGroupId, {
         text: draftMessage,
         attachments: draftAttachments,
@@ -2522,6 +2677,8 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
       const sent = response?.data;
       if (sent && selectedDirectUserIdRef.current === targetUserId) {
         setDirectMessages((prev) => replaceMessageById(prev, tempId, withDirectReceiptDefault(sent)));
+      } else if (cacheKeys) {
+        patchSavedThreadMessages(cacheKeys.directMessages(targetUserId), tempId, sent ? withDirectReceiptDefault(sent) : null);
       }
       if (sent && targetUser) {
         markDirectThreadSeen(targetUserId);
@@ -2539,6 +2696,21 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
       }
       await syncDirectData({ silent: true });
     } catch (error) {
+      // Round 9 (BUG-F3-02): only touch the thread this message belongs to - the
+      // failed bubble (and the reply-to) used to land in whichever DM was open.
+      if (selectedDirectUserIdRef.current !== targetUserId) {
+        if (cacheKeys) patchSavedThreadMessages(cacheKeys.directMessages(targetUserId), tempId);   // round 11
+        // fix-check: keep the text + attachments as that person's draft (as the
+        // group path does) so nothing has to be retyped.
+        updateDirectComposerDraft(targetUserId, {
+          text: trimmedMessage,
+          attachments: draftAttachments,
+          uploading: false,
+          uploadState: createInitialAttachmentUploadState(),
+        });
+        setFeedback(`Your message to ${targetUser?.name || 'that person'} was not sent - it is back in that chat's message box.`);
+        return;
+      }
       setReplyingMessage(draftReply);
       setDirectMessages((prev) => replaceMessageWithFailedMessage(prev, tempId, createFailedMessageFromPayload({
         id: `failed-${tempId}`,
@@ -2770,7 +2942,13 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
       if (!targetGroupId) return;
       setMessages((prev) => removeMessageById(prev, message.id));
       try {
-        await sendGroupMessage(message.failedPayload);
+        // BUG-012: send to the group the message was written in, not whichever
+        // group happens to be open now (sendGroupMessage is bound to that one).
+        if (String(targetGroupId) === String(selectedGroupIdRef.current)) {
+          await sendGroupMessage(message.failedPayload);
+        } else {
+          await groupAPI.sendMessage(targetGroupId, message.failedPayload);
+        }
         setFeedback('');
       } catch (error) {
         setFeedback(error?.response?.data?.detail || 'Failed to retry message.');
@@ -2800,12 +2978,25 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
       const response = await directMessageAPI.sendMessage(targetUserId, message.failedPayload);
       const sent = response?.data;
       if (sent) {
-        setDirectMessages((prev) => replaceMessageById(prev, retryId, withDirectReceiptDefault(sent)));
+        // Round 9 (BUG-F3-02): only into the thread it belongs to.
+        if (selectedDirectUserIdRef.current === targetUserId) {
+          setDirectMessages((prev) => replaceMessageById(prev, retryId, withDirectReceiptDefault(sent)));
+        }
         markDirectThreadSeen(targetUserId);
         await syncDirectData({ silent: true });
       }
       setFeedback('');
     } catch (error) {
+      if (selectedDirectUserIdRef.current !== targetUserId) {
+        updateDirectComposerDraft(targetUserId, {
+          text: message.message || '',
+          attachments: Array.isArray(message.attachments) ? message.attachments : [],
+          uploading: false,
+          uploadState: createInitialAttachmentUploadState(),
+        });
+        setFeedback("A message you retried was not sent - it is back in that chat's message box.");
+        return;
+      }
       setDirectMessages((prev) => replaceMessageWithFailedMessage(prev, retryId, {
         ...message,
         id: `failed-${retryId}`,
@@ -2843,9 +3034,19 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
     setVisibleListTab(tab);
   };
 
+  // Round 10: the header and the message list switch TOGETHER, in the same render. The list
+  // used to be replaced only in an effect after the switch was painted, so the new
+  // person's name showed over the previous person's messages until the server answered.
   const openGroupThread = (groupId) => {
     if (groupId !== selectedGroupId) {
       setUnreadMarker({ key: `group:${groupId}`, count: groupUnreadCounts[groupId] || 0 });
+      const cached = cacheKeys
+        ? getTaskPanelCacheEntry(cacheKeys.groupMessages(groupId), THREAD_SWITCH_CACHE_TTL_MS)?.value
+        : null;
+      groupThreadOwnerRef.current = groupId;
+      setMessages(cached?.messages || []);
+      setGroupPinned(Array.isArray(cached?.pinned) ? cached.pinned : []);
+      if (!cached?.messages) setGroupThreadLoading(true);
     }
     setSelectedGroupId(groupId);
     if (isMobileViewport()) setVisibleListTab(null);
@@ -2854,6 +3055,13 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
   const openDirectThread = (userId) => {
     if (userId !== selectedDirectUserId) {
       setUnreadMarker({ key: `direct:${userId}`, count: directUnreadCounts[userId] || 0 });
+      const cached = cacheKeys
+        ? getTaskPanelCacheEntry(cacheKeys.directMessages(userId), THREAD_SWITCH_CACHE_TTL_MS)?.value
+        : null;
+      directThreadOwnerRef.current = userId;
+      setDirectMessages(cached?.messages || []);
+      setDirectPinned(Array.isArray(cached?.pinned) ? cached.pinned : []);
+      if (!cached?.messages) setDirectThreadLoading(true);
     }
     setSelectedDirectUserId(userId);
     if (isMobileViewport()) setVisibleListTab(null);
@@ -2945,6 +3153,17 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
         ? await chatAPI.pinMessage(threadId, message.id)
         : await chatAPI.unpinMessage(threadId, message.id);
       const pinnedMessage = response?.data || null;
+      // Round 11 (BUG-R11-F3-06): the user switched chats while the pin was saving - don't put
+      // this message into the NEW chat's pinned bar (or its saved copy). Its own chat's saved
+      // copy is dropped so it reloads with the pin.
+      const openThreadId = mode === 'group' ? selectedGroupIdRef.current : selectedDirectUserIdRef.current;
+      if (String(openThreadId) !== String(threadId)) {
+        if (cacheKeys) {
+          invalidateTaskPanelCache(mode === 'group' ? cacheKeys.groupMessages(threadId) : cacheKeys.directMessages(threadId));
+        }
+        setFeedback(shouldPin ? 'Message pinned for everyone in that chat.' : 'Message unpinned.');
+        return;
+      }
       setRows((prev) => prev.map((row) => (
         row.id === message.id
           ? { ...row, pinnedAt: pinnedMessage?.pinnedAt || null, pinnedBy: pinnedMessage?.pinnedBy || null }
@@ -3557,6 +3776,16 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
 
           {isGroupSelectionActive && renderSelectionBar(selectedGroupMessageIds.length)}
 
+          {olderHistory[`group:${selectedGroupId}`]?.hasMore && (
+            <button
+              type="button"
+              className="chat-load-older"
+              onClick={() => loadOlderMessages('group')}
+              disabled={olderHistory[`group:${selectedGroupId}`]?.loading}
+            >
+              {olderHistory[`group:${selectedGroupId}`]?.loading ? 'Loading…' : 'Load older messages'}
+            </button>
+          )}
           <ChatThread
             currentUserId={currentUserId}
             dropLabel={`Files will be added to your message in ${selectedGroup.name}`}
@@ -3664,6 +3893,16 @@ const GroupMessagePanel = ({ isOpen = true, onClose, variant = 'embedded', onMin
 
           {isDirectSelectionActive && renderSelectionBar(selectedDirectMessageIds.length)}
 
+          {olderHistory[`direct:${selectedDirectUserId}`]?.hasMore && (
+            <button
+              type="button"
+              className="chat-load-older"
+              onClick={() => loadOlderMessages('direct')}
+              disabled={olderHistory[`direct:${selectedDirectUserId}`]?.loading}
+            >
+              {olderHistory[`direct:${selectedDirectUserId}`]?.loading ? 'Loading…' : 'Load older messages'}
+            </button>
+          )}
           <ChatThread
             currentUserId={currentUserId}
             dropLabel={`Files will be added to your message to ${firstName(selectedDirectUser.name)}`}

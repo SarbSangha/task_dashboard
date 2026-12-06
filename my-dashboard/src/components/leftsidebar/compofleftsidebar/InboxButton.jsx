@@ -8,6 +8,7 @@ import {
   getTaskPanelCache,
   setTaskPanelCache,
 } from '../../../utils/taskPanelCache';
+import { isSilentRealtimeEvent, isTaskRelatedEvent } from '../../../hooks/useBackgroundRealtimeAlerts';
 
 const INBOX_BADGE_CACHE_TTL_MS = 90 * 1000;
 const INITIAL_UNREAD_FETCH_DELAY_MS = 1500;
@@ -24,7 +25,7 @@ const InboxButton = ({ isActive, onClick }) => {
   const inboxCacheKey = user?.id ? buildTaskPanelCacheKey(user.id, 'inbox') : null;
 
   useEffect(() => {
-    if (!user) { setUnreadCount(0); return undefined; }
+    if (!inboxCacheKey) { setUnreadCount(0); return undefined; } // signed out (keys carry the user id)
 
     const scheduleUnreadRefresh = () => {
       if (refreshTimerRef.current) return;
@@ -59,7 +60,7 @@ const InboxButton = ({ isActive, onClick }) => {
 
     const unsubscribe = subscribeRealtimeNotifications({
       onMessage: (payload) => {
-        if (!payload || payload.eventType === 'group_message') return;
+        if (!payload || !isTaskRelatedEvent(payload) || isSilentRealtimeEvent(payload.eventType)) return;
         scheduleUnreadRefresh();
       },
       onOpen: () => scheduleUnreadRefresh(),
@@ -74,7 +75,7 @@ const InboxButton = ({ isActive, onClick }) => {
         refreshTimerRef.current = null;
       }
     };
-  }, [inboxCacheKey, unreadCacheKey, user]);
+  }, [inboxCacheKey, unreadCacheKey]); // round 9 (PERF-F1-11): not the whole user object
 
   const fetchUnreadCount = async () => {
     if (!user || !unreadCacheKey || inFlightRef.current) return;

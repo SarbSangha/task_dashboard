@@ -9,6 +9,7 @@ in 1-2 clicks — with filters for Days, Months, Averages, and ₹ Spending.
 
 from __future__ import annotations
 
+import heapq
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Optional
@@ -273,7 +274,13 @@ def build_live_sheet(
             }
 
     # Stream individual log rows + track per-user output types
+    # Round 11 (BUG-R11-F5-05): the log keeps the NEWEST `log_limit` matching rows (a bounded
+    # heap - a filtered scan streams in user order, and the first 800 seen were kept), and
+    # log_total counts every match, so the Activity tab / its CSV can say they are partial.
     log_rows = []
+    log_heap: list = []
+    log_seq = 0
+    log_total = 0
     user_output_types: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     user_active_days: dict[int, set[str]] = defaultdict(set)
     day_tools_map: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -349,37 +356,51 @@ def build_live_sheet(
                 if search_q not in haystack:
                     continue
 
-            if len(log_rows) < log_limit:
-                log_rows.append({
-                    "rowNum": len(log_rows) + 1,
-                    "tool": raw_row.tool,
-                    "recordId": raw_row.record_id,
-                    "date": date_str,
-                    "time": time_str,
-                    "month": month_str,
-                    "userId": raw_row.user_id,
-                    "userName": u_info["name"],
-                    "employeeId": u_info["employeeId"],
-                    "department": u_info["department"],
-                    "outputType": out_type,
-                    "whatGenerated": what_gen,
-                    "model": (raw_row.model or "").strip() or "Standard",
-                    "prompt": prompt_text or "—",
-                    "client": client_name,
-                    "task": task_name,
-                    "accountId": raw_row.account,
-                    "account": filters.display.account_label(raw_row.account, raw_row.tool),
-                    "credits": round(float(raw_row.credits or 0.0), 2),
-                    # null = the account has no rate ("Not set"), not ₹0
-                    "spendRupees": (None if raw_row.charge_status == CHARGED and getattr(raw_row, "rate_not_set", 0)
-                                    else round(float(raw_row.rupees or 0.0), 2)),
-                    "chargeStatus": raw_row.charge_status,
-                    "basis": raw_row.basis,
-                    "costNote": cost_note(raw_row),
-                    "hasOutput": bool(raw_row.has_output),
-                    "outputRef": f"{raw_row.tool}:{raw_row.record_id}" if raw_row.has_output else None,
-                })
+            log_total += 1
+            log_key = (date_str, time_str)
+            if len(log_heap) >= log_limit and log_key <= log_heap[0][0]:
+                continue                              # older than everything kept - not built
+            log_seq += 1
+            log_entry = {
+                "rowNum": 0,   # numbered after the sort below
+                "tool": raw_row.tool,
+                "recordId": raw_row.record_id,
+                "date": date_str,
+                "time": time_str,
+                "month": month_str,
+                "userId": raw_row.user_id,
+                "userName": u_info["name"],
+                "employeeId": u_info["employeeId"],
+                "department": u_info["department"],
+                "outputType": out_type,
+                "whatGenerated": what_gen,
+                "model": (raw_row.model or "").strip() or "Standard",
+                "prompt": prompt_text or "—",
+                "client": client_name,
+                "task": task_name,
+                "accountId": raw_row.account,
+                "account": filters.display.account_label(raw_row.account, raw_row.tool),
+                "credits": round(float(raw_row.credits or 0.0), 2),
+                # null = the account has no rate ("Not set"), not ₹0
+                "spendRupees": (None if raw_row.charge_status == CHARGED and getattr(raw_row, "rate_not_set", 0)
+                                else round(float(raw_row.rupees or 0.0), 2)),
+                "chargeStatus": raw_row.charge_status,
+                "basis": raw_row.basis,
+                "costNote": cost_note(raw_row),
+                "hasOutput": bool(raw_row.has_output),
+                "outputRef": f"{raw_row.tool}:{raw_row.record_id}" if raw_row.has_output else None,
+            }
+            item = (log_key, -log_seq, log_entry)
+            if len(log_heap) < log_limit:
+                heapq.heappush(log_heap, item)
+            else:
+                heapq.heapreplace(log_heap, item)
 
+    log_rows = [entry for _key, _seq, entry in log_heap]
+    if not scan_all:
+        # Unfiltered, the log is read newest-first with a LIMIT; the period's true size is the
+        # sum of the day groups (same filters).
+        log_total = max(log_total, sum(int(dg.rows or 0) for dg in day_groups))
     # Sort log_rows newest first and re-number
     log_rows.sort(key=lambda r: (r["date"], r["time"]), reverse=True)
     for idx, r in enumerate(log_rows, start=1):
@@ -750,6 +771,8 @@ def build_live_sheet(
         },
         "sheets": {
             "log": log_rows,
+            "logTotal": log_total,                       # round 11 (BUG-R11-F5-05)
+            "logTruncated": log_total > len(log_rows),
             "users": users_sheet,
             "tools": tools_sheet,
             "daily": daily_sheet,
@@ -770,16 +793,21 @@ def seed_demo_ai_usage(db: Session) -> dict:
 
     # 1. Ensure Demo Users across departments
     demo_users_spec = [
-        ("aryan.sharma@ritzmediaworld.com", "Aryan Sharma", "EMP-101", "GEN AI", "AI Creative Lead"),
-        ("priya.verma@ritzmediaworld.com", "Priya Verma", "EMP-102", "CREATIVE", "Senior Motion Designer"),
-        ("rohan.mehta@ritzmediaworld.com", "Rohan Mehta", "EMP-103", "DIGITAL", "Performance Video Editor"),
-        ("neha.kapoor@ritzmediaworld.com", "Neha Kapoor", "EMP-104", "CONTENT CREATOR", "AI Content Specialist"),
-        ("vikram.singh@ritzmediaworld.com", "Vikram Singh", "EMP-105", "3D Visualizer", "3D & Visual Artist"),
-        ("ananya.gupta@ritzmediaworld.com", "Ananya Gupta", "EMP-106", "GEN AI", "Prompt Engineer"),
-        ("kabir.joshi@ritzmediaworld.com", "Kabir Joshi", "EMP-107", "CRACK TEAM", "Creative Director"),
+        ("aryan.sharma@demo.example.invalid", "Aryan Sharma", "EMP-101", "GEN AI", "AI Creative Lead"),
+        ("priya.verma@demo.example.invalid", "Priya Verma", "EMP-102", "CREATIVE", "Senior Motion Designer"),
+        ("rohan.mehta@demo.example.invalid", "Rohan Mehta", "EMP-103", "DIGITAL", "Performance Video Editor"),
+        ("neha.kapoor@demo.example.invalid", "Neha Kapoor", "EMP-104", "CONTENT CREATOR", "AI Content Specialist"),
+        ("vikram.singh@demo.example.invalid", "Vikram Singh", "EMP-105", "3D Visualizer", "3D & Visual Artist"),
+        ("ananya.gupta@demo.example.invalid", "Ananya Gupta", "EMP-106", "GEN AI", "Prompt Engineer"),
+        ("kabir.joshi@demo.example.invalid", "Kabir Joshi", "EMP-107", "CRACK TEAM", "Creative Director"),
     ]
     user_map: dict[str, User] = {}
-    default_pw = get_password_hash("Rmw@12345")
+    # Round 9 (SEC-B5-06): demo people get a reserved non-company domain and a random
+    # password nobody knows (was: active company-domain logins with one shared,
+    # hard-coded password).
+    import secrets
+
+    default_pw = get_password_hash(secrets.token_urlsafe(32))
     for email, name, emp_id, dept, pos in demo_users_spec:
         u = db.query(User).filter(func.lower(User.email) == email.lower()).first()
         if not u:

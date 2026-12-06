@@ -44,6 +44,9 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from models_new import GenerationRecord
+from providers.normalize_retry import normalize_with_race_retry
+from providers.owner_guard import apply_attribution, guarded_merge, is_other_owners_row  # round 11 (SEC-R11-B4-01)
+from providers.safe_values import finite_float, finite_int  # round 11 (BUG-R11-B4-03)
 from providers.higgsfield.constants import (
     GENERATION_SOURCE_LIVE_CAPTURE,
     GENERATION_SOURCE_RECONCILIATION,
@@ -90,17 +93,12 @@ def _s(value: Any, max_length: Optional[int] = None) -> Optional[str]:
 
 
 def _i(value: Any) -> Optional[int]:
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    return finite_int(value)  # round 11 (BUG-R11-B4-03): int(inf) raised OverflowError
 
 
 def _f(value: Any) -> Optional[float]:
-    try:
-        return float(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    # Round 11 (BUG-R11-B4-03): NaN / Infinity / absurd numbers -> None, never into Money columns.
+    return finite_float(value)
 
 
 def _b(value: Any) -> Optional[bool]:
@@ -500,11 +498,16 @@ def _credit_ledger_candidates(
 def _resolve_credit_ledger_candidates(
     db: Session, event: HiggsfieldCaptureEvent, payload: dict,
     candidates: list[HiggsfieldGeneration], window_start: datetime, window_end: datetime,
+    sibling_cache: Optional[dict] = None,
 ) -> Optional[HiggsfieldGeneration]:
     if len(candidates) == 1:
         return candidates[0]
     if len(candidates) < 2:
         return None
+    # Round 11 (PERF-R11-B4-04): the sibling ledger rows are read once per ledger event
+    # (the tight and the wide pass used to query them separately).
+    if sibling_cache is None:
+        sibling_cache = {}
 
     # Real case found 2026-08-06 (Sarbjeet: several same-batch generations
     # stayed permanently uncredited): a batch of N same-feature generations
@@ -524,7 +527,7 @@ def _resolve_credit_ledger_candidates(
         return None
     same_amount_sibling_tx_ids = sorted(
         _s(entry.get("tx_id")) or ""
-        for entry in _find_sibling_credit_ledger_events(db, event, _s(payload.get("display_name")) or "")
+        for entry in _sibling_ledger_rows(db, event, payload, window_start, sibling_cache)
         if _f(entry.get("total_credits")) == this_amount
         and (entry_dt := _parse_dt(entry.get("created_at")))
         and window_start <= entry_dt <= window_end
@@ -637,41 +640,60 @@ def _attempt_credit_ledger_match(db: Session, event: HiggsfieldCaptureEvent, pay
     tight_candidates, tight_start, tight_end = _credit_ledger_candidates(
         db, event, mapped_category, ledger_created_at, CREDIT_LEDGER_TIGHT_MATCH_WINDOW_SECONDS
     )
-    matched = _resolve_credit_ledger_candidates(db, event, payload, tight_candidates, tight_start, tight_end)
+    sibling_cache: dict = {}
+    matched = _resolve_credit_ledger_candidates(db, event, payload, tight_candidates, tight_start, tight_end, sibling_cache)
     if matched is not None:
         return matched
 
     wide_candidates, wide_start, wide_end = _credit_ledger_candidates(
         db, event, mapped_category, ledger_created_at, CREDIT_LEDGER_MATCH_WINDOW_SECONDS
     )
-    return _resolve_credit_ledger_candidates(db, event, payload, wide_candidates, wide_start, wide_end)
+    return _resolve_credit_ledger_candidates(db, event, payload, wide_candidates, wide_start, wide_end, sibling_cache)
 
 
-def _find_sibling_credit_ledger_events(db: Session, event: HiggsfieldCaptureEvent, display_name: str) -> list[dict]:
+def _sibling_ledger_rows(db: Session, event: HiggsfieldCaptureEvent, payload: dict, window_start: datetime,
+                         sibling_cache: dict) -> list[dict]:
+    """The sibling ledger payloads for this ledger event, read once (the WIDE window
+    contains the tight one, so the first read uses the earliest window start it will need)."""
+    if "rows" not in sibling_cache:
+        earliest = window_start - timedelta(seconds=CREDIT_LEDGER_MATCH_WINDOW_SECONDS)
+        sibling_cache["rows"] = _find_sibling_credit_ledger_events(
+            db, event, _s(payload.get("display_name")) or "", captured_after=earliest,
+        )
+    return sibling_cache["rows"]
+
+
+def _find_sibling_credit_ledger_events(db: Session, event: HiggsfieldCaptureEvent, display_name: str,
+                                       captured_after: Optional[datetime] = None) -> list[dict]:
     """All OTHER captured credit-ledger payloads for this same display_name,
-    scoped to this tool - deliberately filtered in Python, not a JSON-path
-    SQL predicate, since payload_json is a plain JSON column (not JSONB) and
-    this table's realistic volume (a full account's ledger history, observed
-    at 62 rows) makes that unnecessary. Matched via _is_credit_ledger_event
-    (the payload's own shape), not HiggsfieldCaptureEvent.event_type - that
-    column is client-supplied metadata content-higgsfield.js happens to set
-    correctly today, but the payload's own shape is the same ground truth
-    normalize_capture_event itself trusts to route here in the first place,
-    so this stays consistent even if that metadata field is ever missing or
-    wrong on some row."""
-    rows = (
-        db.query(HiggsfieldCaptureEvent)
+    scoped to this tool. Matched via _is_credit_ledger_event (the payload's own
+    shape), not HiggsfieldCaptureEvent.event_type - that column is client-
+    supplied metadata content-higgsfield.js happens to set correctly today, but
+    the payload's own shape is the same ground truth normalize_capture_event
+    itself trusts to route here in the first place.
+
+    Round 11 (PERF-R11-B4-04): this used to load EVERY capture event of the tool
+    (generations, projects, balances ... with full payloads) and filter in Python,
+    inside the capture request, twice per ambiguous ledger row. Now the database
+    keeps only rows whose payload names this display_name and that were captured
+    after `captured_after` (a ledger row can only be captured after it exists, so
+    siblings inside the match window were captured after the window started - the
+    (tool_id, created_at) index does the narrowing), and only payload_json is read."""
+    query = (
+        db.query(HiggsfieldCaptureEvent.payload_json)
         .filter(
             HiggsfieldCaptureEvent.provider == PROVIDER,
             HiggsfieldCaptureEvent.tool_id == event.tool_id,
+            HiggsfieldCaptureEvent.payload_json["display_name"].as_string() == display_name,
         )
-        .all()
     )
+    if captured_after is not None:
+        query = query.filter(HiggsfieldCaptureEvent.created_at >= captured_after)
     return [
-        row.payload_json for row in rows
-        if isinstance(row.payload_json, dict)
-        and _is_credit_ledger_event(row.payload_json)
-        and row.payload_json.get("display_name") == display_name
+        payload for (payload,) in query.all()
+        if isinstance(payload, dict)
+        and _is_credit_ledger_event(payload)
+        and payload.get("display_name") == display_name
     ]
 
 
@@ -1100,6 +1122,8 @@ def normalize_capture_event(db: Session, event: HiggsfieldCaptureEvent) -> Optio
     is_new = existing is None
 
     is_stale_snapshot = (not is_new) and _is_stale_snapshot(generation, fields)
+    # Round 11 (SEC-R11-B4-01): someone else's generation seen by a teammate - providers/owner_guard.py.
+    other_owners_row = is_other_owners_row(generation, event, is_new=is_new)
     if is_stale_snapshot:
         logger.info(
             "higgsfield normalization: keeping stored columns for generation_id=%s - "
@@ -1118,32 +1142,11 @@ def normalize_capture_event(db: Session, event: HiggsfieldCaptureEvent) -> Optio
         # carries generationId + credits.used) would silently erase the
         # full prompt/preset snapshot metadata_json already stored from an
         # earlier, richer capture of the SAME generation.
-        for field_name, value in fields.items():
-            if field_name in ("metadata_json", "source_metadata_json"):
-                continue
-            if is_new or value is not None:
-                setattr(generation, field_name, value)
-
-        for field_name in ("metadata_json", "source_metadata_json"):
-            incoming = fields[field_name]
-            stored = getattr(generation, field_name)
-            if is_new or not stored:
-                setattr(generation, field_name, incoming)
-            elif incoming:
-                merged = dict(stored)
-                merged.update(incoming)
-                setattr(generation, field_name, merged)
+        guarded_merge(generation, fields, is_new=is_new, other_owners_row=other_owners_row)
 
     if not is_stale_snapshot:
         generation.source_capture_event_id = event.id
-    generation.tool_id = event.tool_id
-    generation.credential_id = event.credential_id
-    if event.linked_task_id is not None:
-        generation.linked_task_id = event.linked_task_id
-        generation.linked_task_name = event.linked_task_name
-    if event.linked_client_id is not None:
-        generation.linked_client_id = event.linked_client_id
-        generation.linked_client_name = event.linked_client_name
+    apply_attribution(generation, event, other_owners_row=other_owners_row)  # round 11 (SEC-R11-B4-01)
     if not is_stale_snapshot:
         generation.generation_method = "history_scan" if is_reconciliation else "network_intercept"
         generation.generation_source = GENERATION_SOURCE_RECONCILIATION if is_reconciliation else GENERATION_SOURCE_LIVE_CAPTURE
@@ -1277,13 +1280,11 @@ def normalize_capture_events_batch(db: Session, events: list[HiggsfieldCaptureEv
         return stats
     pending_since_commit = 0
     for event in events:
-        savepoint = db.begin_nested()
         try:
-            generation = normalize_capture_event(db, event)
-            savepoint.commit()
+            # BUG-014 (round 10): one retry after a lost insert race (providers/normalize_retry.py).
+            generation = normalize_with_race_retry(db, normalize_capture_event, event)
             stats["normalized" if generation is not None else "skipped"] += 1
         except Exception:
-            savepoint.rollback()
             stats["errors"] += 1
             logger.exception(
                 "higgsfield normalization failed for capture_event_id=%s - skipped this cycle, "

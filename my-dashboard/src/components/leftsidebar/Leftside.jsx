@@ -245,11 +245,13 @@ const FunctionalMenu = ({ isMobileOpen = false, onMobileClose }) => {
       || (panel === 'outbox' && !showOutbox)
       || (panel === 'workspace' && !showWorkspace)
       || (panel === 'messages' && !showMessages)
+      || (panel === 'admin-queue' && !canViewAdminQueue)
+      || ((panel === 'reports' || panel === 'task-report') && !isAdmin)
     ) {
       navigate('/dashboard', { replace: true });
     }
   }, [authLoading, authUser, panel, canViewRmwData, canViewBuffer, canViewCreditReport, canViewSheetActivity,
-    canViewAiLibrary, showTracking, showCreateTask, showInbox, showOutbox, showWorkspace, showMessages, navigate]);
+    canViewAiLibrary, showTracking, showCreateTask, showInbox, showOutbox, showWorkspace, showMessages, canViewAdminQueue, isAdmin, navigate]);
 
   const openAdminQueue = () => goTo('admin-queue');
   const closeAdminQueue = () => closePanel('admin-queue');
@@ -573,27 +575,29 @@ const FunctionalMenu = ({ isMobileOpen = false, onMobileClose }) => {
         />
       </OnceOpened>
 
-      <OnceOpened open={isPanelVisible('admin-queue')}>
+      {/* Round 9 (BUG-F1-06): gated like the sidebar buttons - opening the URL used to
+          mount the admin panels (and fire their 403ing calls) for anyone. */}
+      <OnceOpened open={canViewAdminQueue && isPanelVisible('admin-queue')}>
         <AdminRequestPanel
-          isOpen={isPanelVisible('admin-queue')}
+          isOpen={canViewAdminQueue && isPanelVisible('admin-queue')}
           onClose={closeAdminQueue}
           onMinimizedChange={(isMinimized) => setPanelMinimized('admin-queue', isMinimized)}
           onActivate={() => activatePanel('admin-queue')}
         />
       </OnceOpened>
 
-      <OnceOpened open={isPanelVisible('reports')}>
+      <OnceOpened open={isAdmin && isPanelVisible('reports')}>
         <ReportsPanel
-          isOpen={isPanelVisible('reports')}
+          isOpen={isAdmin && isPanelVisible('reports')}
           onClose={closeReports}
           onMinimizedChange={(isMinimized) => setPanelMinimized('reports', isMinimized)}
           onActivate={() => activatePanel('reports')}
         />
       </OnceOpened>
 
-      <OnceOpened open={isPanelVisible('task-report')}>
+      <OnceOpened open={isAdmin && isPanelVisible('task-report')}>
         <TaskReportPanel
-          isOpen={isPanelVisible('task-report')}
+          isOpen={isAdmin && isPanelVisible('task-report')}
           onClose={closeTaskReport}
           onMinimizedChange={(isMinimized) => setPanelMinimized('task-report', isMinimized)}
           onActivate={() => activatePanel('task-report')}

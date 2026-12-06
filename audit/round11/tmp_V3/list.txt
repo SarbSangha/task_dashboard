@@ -1,0 +1,68 @@
+===== BUG-R11-B5-01 medium likely backend/utils/credit_report/facts.py 582 dup? ['SEC-R11-B5-02'] prior MNT-003
+T: Credit Report rupee maths now casts every operand to NUMERIC(24,10): one captured credit value >= 1e14 makes the whole Usage & Spend report / Home spend cards / exports fail with 'numeric field overflow'
+===== BUG-R11-B5-02 medium confirmed backend/utils/usage_intelligence/service.py 893 dup? ['ARCH-R11-01'] prior BUG-B5-12
+T: Usage Intelligence 'recorded twice' Kling dedupe only applied to the facts query: client rows, the per-person generation log and Kling accounts by=user still double-count duplicate jobs and credit them to the wrong person
+===== BUG-R11-B6-01 medium likely my-dashboard/cloudflare/worker.js 266 dup? ['SEC-R11-B6-01', 'SEC-R11-B6-07'] prior SEC-B6-22
+T: Edge worker session check (round 10) has no timeout and no memo on origin failure: when the origin is slow or 5xx, every cache hit waits on / re-sends /api/auth/me, so the cache stops shielding the origin exactly when it is overloaded
+===== BUG-R11-B6-02 medium likely backend/services/sheets/ranking_sync.py 368 dup? None prior None
+T: Ranking job report with the same keyword twice (duplicate rows, or two spellings that normalise alike) 500s on uq_ranking_checks_keyword_run - autoflush is off, so the second lookup misses the pending check - and the Apps Script resends the doomed report every hour
+===== PERF-R11-B5-05 medium likely backend/utils/credit_report/live_cache.py 63 dup? ['SEC-R11-B5-03'] prior None
+T: Live-sheet builds are only coalesced per identical key: every distinct filter/search combination starts another full Usage & Spend build (own pooled connection + threadpool thread) with no concurrency cap, and abandoned builds keep running
+===== PERF-R11-B6-08 medium likely backend/services/sheets/ranking_queries.py 136 dup? None prior None
+T: Every ranking view (overview, keywords, alerts, CSVs) loads ALL RankingCheck rows of the sheet with their raw_response JSON (up to 8,000 chars each) into memory, and the keywords list ships rawResponse twice per keyword - memory grows with keywords x runs on every request
+===== REL-R11-B6-10 medium likely render.yaml 6 dup? None prior None
+T: render.yaml deploys with ENVIRONMENT=production and autoDeploy but never runs run_db_migrations.py, and production turns startup schema sync off - every model change (round 10: it_portal_tool_credentials.login_hash / login_hash_kid, rate_limit_counters, consumed_extension_tickets, NUMERIC money columns) reaches a Render deploy without its schema
+===== SEC-R11-B5-02 medium likely backend/utils/credit_report/facts.py 616 dup? ['BUG-R11-B5-01'] prior None
+T: MNT-003 rupee maths casts every credits / rate / fee / weight to NUMERIC(24,10): one non-Kling row with credits >= 1e14 or Infinity makes the whole credit report query fail (live sheet, export, RMW AI spend)
+===== SEC-R11-B5-03 medium likely backend/utils/credit_report/live_cache.py 64 dup? ['PERF-R11-B5-05'] prior None
+T: Credit live-sheet has no cap on concurrent builds: every distinct filter/search value starts a full two-period build on its own pooled connection and threadpool thread, and cancelled requests keep building
+===== SEC-R11-B5-07 medium likely backend/utils/credit_report/output_media.py 109 dup? None prior None
+T: Output download proxy has no overall deadline or size cap: a slow-dripping or endless output URL pins a threadpool thread per download (120 s per read), so a few parallel downloads starve the worker
+===== SEC-R11-B6-02 medium likely backend/routers/sheet_activity_router.py 112 dup? ['SEC-R11-B6-03'] prior SEC-059
+T: Sheet-activity and ranking-results webhooks read and JSON-parse an unbounded body for ANY non-empty secret header: the round-10 early check no longer authenticates anything
+===== SEC-R11-B6-05 medium possible backend/.env.example 3 dup? ['SEC-R11-B3-03'] prior SEC-020
+T: Production accepts the .env.example placeholder SECRET_KEY (and any short key): sessions are stateless signed tokens, so a copied-but-unedited .env lets anyone forge an admin session
+===== SEC-R11-B6-08 medium likely backend/utils/cache.py 53 dup? None prior None
+T: Redis response cache keys a per-user entry on the session_id COOKIE first, while authentication uses the X-Session-Id header first: two users in one browser get each other's cached tasks/inbox/outbox
+===== BUG-R11-B5-03 low likely backend/utils/usage_intelligence/service.py 2033 dup? None prior None
+T: Round-10 Kling generation rule: rows that no longer count as generations still carry credits/cost, so the daily trend silently drops those credits and credits-per-generation is inflated
+===== BUG-R11-B5-04 low possible backend/utils/usage_intelligence/service.py 262 dup? None prior None
+T: _kling_is_generation's EXISTS ignores the dedupe drop list: when the kept starter row is a generate_click and its network_generation copy is dropped, the job counts as 0 generations
+===== BUG-R11-B5-06 low confirmed backend/utils/ai_report/dataset.py 525 dup? ['SEC-R11-B5-06'] prior BUG-B5-02
+T: AI Tool Usage workbook (/api/reports/ai-workbook.xlsx) bypasses the round-9 date guards: year-9999/0001 dates overflow (500) and the default cycle ends on the server's UTC date, not the IST day
+===== BUG-R11-B5-08 low confirmed backend/routers/reports_router.py 5459 dup? None prior None
+T: Task bottlenecks: dwell-time and aging figures ignore the period end and are silently truncated at 50,000 rows ordered by task id
+===== BUG-R11-B6-03 low confirmed apps-script/RankingLog.gs 126 dup? None prior None
+T: RankingLog.gs saves a failed report as a hard-sliced JSON string when it exceeds 49,000 chars, so resendRankingLog's JSON.parse fails and the report is silently dropped forever
+===== BUG-R11-B6-04 low likely apps-script/Code.gs 287 dup? None prior None
+T: Code.gs backup path throws on large multi-cell pastes: newValues (up to 20x20x2,000 chars) is written into ONE _AuditLog cell (50,000-char limit), so when the webhook is down the event is lost and handleEdit aborts before fillRequestIds_
+===== BUG-R11-B6-05 low likely my-dashboard/cloudflare/worker.js 345 dup? None prior None
+T: Edge purge deletes every per-session KV key one by one inside a single Worker invocation (10 prefixes per task change); past Cloudflare's per-invocation KV operation limit it throws half way, returns 500 and leaves the rest of the stale copies - and it only clears the memory cache of the one isolate that received the purge
+===== BUG-R11-B6-09 low confirmed backend/routers/sheets_router.py 466 dup? None prior None
+T: Sheets CSV exports put the user-chosen sheet name raw into Content-Disposition: any non-Latin-1 character (en dash, curly quote, Hindi, emoji) makes Starlette's latin-1 header encoding raise -> 500 on every requests/events/keywords/history CSV of that sheet
+===== BUG-R11-B6-11 low confirmed backend/services/sheet_activity_service.py 186 dup? None prior BUG-B3-09
+T: Sheet Activity and Sheets request filters 500 on edge dates: start=0001-01-01 (minus the IST offset) or end=9999-12-31 (+1 day) raise OverflowError in ist_day_bounds / RequestFilters
+===== LEAK-R11-B6-06 low confirmed backend/create_fresh_db.py 24 dup? None prior None
+T: create_fresh_db.py prints the full DATABASE_URL / ARCHIVE_DATABASE_URL (with the Postgres password) to the console
+===== PERF-R11-B5-07 low likely backend/routers/credit_report_router.py 444 dup? ['SEC-R11-B5-04'] prior None
+T: Credit Report exports (full / management / PDF / interactive .xlsm dashboard) have no per-worker export slot: each holds a REPEATABLE READ snapshot connection and a worker thread for the whole multi-sheet build
+===== PERF-R11-B6-06 low likely backend/utils/buffer_feed.py 343 dup? None prior PERF-B6-09
+T: Round-10 Buffer feed re-reads EVERY Buffer item from all 10 sources (up to 50,000 rows each) on every page request, and its 'light' columns include full prompt texts (generation_records.prompt_text, Freepik prompt + input_prompt, Envato prompt) - scrolling the feed is O(N) per page / O(N^2) per session
+===== PERF-R11-B6-07 low confirmed backend/services/sheets/ranking_sync.py 96 dup? None prior None
+T: Sheets ranking sync / job report re-run the SAME 2,000-row Sheet Activity query once per new, edited or removed keyword (and a 200/500-row query per changed cell) - a bulk paste of keywords turns one poll into hundreds of identical full-row loads
+===== SEC-R11-B5-01 low confirmed backend/utils/xlsx_stream.py 63 dup? None prior None
+T: Task report export 500s on any task title / description / result / status comment containing a control character (no illegal-XML-char stripping in the new streamed sheets)
+===== SEC-R11-B5-04 low likely backend/routers/credit_report_router.py 444 dup? ['PERF-R11-B5-07'] prior None
+T: Credit report export (full xlsx, management PDF via LibreOffice up to 180 s, dashboard .xlsm) has no per-worker export slot, unlike the RMW data and task report exports
+===== SEC-R11-B5-05 low likely backend/routers/reports_router.py 5091 dup? None prior None
+T: Same control-character 500 in the other report workbooks: /api/reports/tasks/detail.xlsx (task titles) and the AI workbook (_clip only collapses whitespace, so x01-x08 / x0e-x1b in a captured prompt survive)
+===== SEC-R11-B5-06 low confirmed backend/routers/credit_report_router.py 245 dup? ['BUG-R11-B5-06'] prior BUG-B5-02
+T: BUG-B5-02 fix incomplete: /api/reports/credit/purchases does no period bounds check - end=0001-01-0x raises OverflowError (500), and a 0001..9999 window is accepted; account ids are unbounded ints/count
+===== SEC-R11-B6-01 low confirmed my-dashboard/cloudflare/worker.js 127 dup? ['BUG-R11-B6-01', 'SEC-R11-B6-07'] prior SEC-B6-22
+T: Edge session check (round 10) is bypassable with a duplicate session_id cookie: the worker keys the cache on the FIRST cookie, the origin's /api/auth/me validates the LAST one
+===== SEC-R11-B6-03 low confirmed apps-script/Code.gs 350 dup? ['SEC-R11-B6-02'] prior SEC-059
+T: SEC-059 rollout is self-defeating: Apps Script checkConfiguration reports 'secret accepted' for ANY key, and both scripts still tell operators to paste the shared master secret
+===== SEC-R11-B6-04 low possible backend/routers/sheets_router.py 218 dup? None prior SEC-060
+T: SEC-060 fix only blocks registering spreadsheets that ALREADY have activity rows: a non-admin 'Add Sheets' grantee who registers a link-shared sheet before its audit script starts becomes a member and later reads its full edit history
+===== SEC-R11-B6-07 low likely my-dashboard/cloudflare/worker.js 270 dup? ['BUG-R11-B6-01', 'SEC-R11-B6-01'] prior SEC-B6-22
+T: Edge session check fails OPEN on any non-401/403 answer, and the caller controls the headers sent to /api/auth/me: an oversized Cookie makes the origin proxy answer 400 and the revoked session's cached data is served

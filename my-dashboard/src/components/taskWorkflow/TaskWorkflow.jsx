@@ -9,6 +9,7 @@ import { useMinimizedWindowStack } from '../../hooks/useMinimizedWindowStack';
 import { isMobileViewport } from '../../utils/isMobileViewport';
 import WindowControls from '../common/WindowControls';
 
+import { safeHref } from '../../utils/safeUrl';
 const WORKFLOW_CACHE_TTL_MS = 30 * 1000;
 const workflowDetailCache = new Map();
 
@@ -200,6 +201,13 @@ const TaskWorkflow = ({ task, isOpen, onClose }) => {
     setWorkflowError('');
   };
 
+  // Round 9 (PERF-F4-02): every tracking refetch hands over a NEW task object, and
+  // keying on it re-fetched GET /workflow on each realtime event. Re-load only when
+  // the task really changed.
+  const taskWorkflowKey = task
+    ? `${task.id}:${task.updatedAt || ''}:${task.workflowEnabled ? 1 : 0}:${task.status || ''}:${task.workflowStage || ''}`
+    : '';
+
   useEffect(() => {
     if (!isOpen || !task) return;
 
@@ -246,7 +254,7 @@ const TaskWorkflow = ({ task, isOpen, onClose }) => {
     return () => {
       isCancelled = true;
     };
-  }, [isOpen, task]);
+  }, [isOpen, taskWorkflowKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (isOpen) {
@@ -649,7 +657,7 @@ const TaskWorkflow = ({ task, isOpen, onClose }) => {
             {links.length > 0 ? (
               <div className="workflow-stage-link-list">
                 {links.map((link, index) => (
-                  <a key={`${link}-${index}`} href={link} target="_blank" rel="noreferrer">
+                  <a key={`${link}-${index}`} href={safeHref(link)} target="_blank" rel="noreferrer">
                     {link}
                   </a>
                 ))}

@@ -2,7 +2,7 @@
   "name": "cursor-usage-tracker",
   "displayName": "Cursor Usage Tracker (+ Claude Code)",
   "description": "Captures every Cursor prompt, and switches on Claude Code usage reporting (terminal and VS Code), for your own dashboard website.",
-  "version": "1.5.2",
+  "version": "1.5.4",
   "publisher": "contenaissance",
   "license": "MIT",
   "engines": {
@@ -15,6 +15,23 @@
   "activationEvents": [
     "onStartupFinished"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Where usage is sent and what is read stay in your own settings: a project folder can't change them.",
+      "restrictedConfigurations": [
+        "cursorTracker.dashboardUrl",
+        "cursorTracker.trackerToken",
+        "cursorTracker.serverUrl",
+        "cursorTracker.userName",
+        "cursorTracker.apiKey",
+        "cursorTracker.sendPromptText",
+        "cursorTracker.maxPromptChars",
+        "cursorTracker.fetchAccountUsage",
+        "cursorTracker.databasePath"
+      ]
+    }
+  },
   "contributes": {
     "commands": [
       {
@@ -55,26 +72,31 @@
       "properties": {
         "cursorTracker.dashboardUrl": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "deprecationMessage": "No longer used: run Cursor Tracker: Connect to dashboard with a setup code from an admin."
         },
         "cursorTracker.trackerToken": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "deprecationMessage": "No longer used: the token is kept in secure storage after Cursor Tracker: Connect to dashboard."
         },
         "cursorTracker.serverUrl": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "description": "Standalone tracker site (only if not using the RMW dashboard), e.g. https://usage.example.com"
         },
         "cursorTracker.userName": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "description": "Your name on the dashboard. Each person sharing an account sets their own."
         },
         "cursorTracker.apiKey": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "description": "Must match TRACKER_API_KEY on the server."
         },
@@ -87,7 +109,7 @@
         "cursorTracker.lookbackDays": {
           "type": "number",
           "default": 3,
-          "description": "Each sync re-sends this many days so late token counts get updated."
+          "description": "Each sync re-sends at least this many days so late token counts get updated (after an outage it reaches back to the last successful sync, up to firstSyncDays)."
         },
         "cursorTracker.firstSyncDays": {
           "type": "number",
@@ -96,21 +118,25 @@
         },
         "cursorTracker.sendPromptText": {
           "type": "boolean",
+          "scope": "machine",
           "default": true,
           "description": "Send the text of your prompts (Cursor and Claude Code). Turn off to send only tokens, models and costs."
         },
         "cursorTracker.maxPromptChars": {
           "type": "number",
+          "scope": "machine",
           "default": 4000,
           "description": "Longer prompts are cut to this length."
         },
         "cursorTracker.fetchAccountUsage": {
           "type": "boolean",
+          "scope": "machine",
           "default": false,
           "description": "Try to pull usage from cursor.com with your signed-in session. Doesn't work on Cursor 3, which encrypts the session; upload the usage CSV on the dashboard instead."
         },
         "cursorTracker.databasePath": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "description": "Override location of Cursor's state.vscdb (leave empty for auto)."
         }

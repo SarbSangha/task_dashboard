@@ -2,7 +2,12 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { itToolsAPI } from '../../../../services/api';
 import Menu from '../../../ui/Menu';
 import ConfigureToolAccountModal from './ConfigureToolAccountModal';
+import SubscriptionHistoryModal from './SubscriptionHistoryModal';
 import ToolRenewFilterBar from './ToolRenewFilterBar';
+import TelegramAlertsBar from './telegram/TelegramAlertsBar';
+import TelegramAlertsModal from './telegram/TelegramAlertsModal';
+import { errorText as telegramErrorText, inAlertScope, useTelegramAlerts } from './telegram/telegramOptions';
+import { telegramAlertsAPI } from '../../../../services/telegramAlertsAPI';
 import {
   DEFAULT_FILTERS,
   DEFAULT_SORT,
@@ -114,17 +119,48 @@ function PlanCell({ row }) {
   );
 }
 
+// "Pro · monthly · from Claude 2h ago" - what the tool's own billing page said
+// (backend utils/tool_subscription.py keeps the dates in step with it).
+function SubscriptionNote({ sub }) {
+  if (!sub) return null;
+  const parts = [sub.plan, sub.interval].filter(Boolean).join(' · ');
+  const ending = sub.endsAt && !sub.nextChargeDate;
+  const overdue = sub.status === 'past_due';
+  const cancelledNoEnd = sub.status === 'cancelled' && !sub.endsAt && !sub.nextChargeDate;
+  return (
+    <small className={`art-sub-note${ending || cancelledNoEnd ? ' art-sub-note--ending' : ''}${overdue ? ' art-sub-note--overdue' : ''}`}
+      title={`Read from ${sub.source || 'the tool'}'s billing page ${liveAge(sub.lastSeenAt)}${sub.status ? ` · status: ${sub.status}` : ''}`}>
+      {overdue ? 'Payment overdue · ' : ''}
+      {cancelledNoEnd ? 'Cancelled - won\'t renew · ' : ''}
+      {ending ? `Ends ${formatDate((sub.endsAt || '').slice(0, 10))} · ` : ''}
+      {parts ? `${parts} · ` : ''}from {sub.source || 'the tool'} {liveAge(sub.lastSeenAt)}
+    </small>
+  );
+}
+
 function RenewalCell({ row }) {
   if (row.renewalType === 'NOT_PURCHASED' || row.renewalType === 'FREE') return <span className="art-muted">—</span>;
   if (row.renewalType === 'CREDIT_CONSUMPTION') return <span className="art-muted">When credits run out</span>;
-  if (!row.renewalDate) return <span className="art-muted">Not set</span>;
+  if (!row.renewalDate) {
+    return row.liveSubscription ? <><span className="art-muted">Not set</span><SubscriptionNote sub={row.liveSubscription} /></> : <span className="art-muted">Not set</span>;
+  }
   return (
     <>
       {formatDate(row.renewalDate)}
       <div><small className="art-muted">{relativeDays(row.daysToRenewal)}</small></div>
+      <SubscriptionNote sub={row.liveSubscription} />
     </>
   );
 }
+
+const formatReportedPrice = (sub) => {
+  if (sub?.amount == null) return '';
+  try {
+    return new Intl.NumberFormat(undefined, { style: 'currency', currency: sub.currency || 'USD', maximumFractionDigits: 2 }).format(sub.amount);
+  } catch {
+    return `${sub.currency || ''} ${sub.amount}`.trim();
+  }
+};
 
 function liveAge(iso) {
   const minutes = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
@@ -189,13 +225,20 @@ function CreditsCell({ row }) {
 function CostCell({ row }) {
   if (row.renewalType === 'NOT_PURCHASED') return <span className="art-muted">—</span>;
   if (row.renewalType === 'FREE') return <span className="art-muted">Free</span>;
-  if (row.toolCost == null) return <span className="art-muted">Not set</span>;
+  const reported = formatReportedPrice(row.liveSubscription);
+  const reportedNote = reported && row.liveSubscription.currency !== 'INR' ? (
+    <small className="art-sub-note" title={`${row.liveSubscription.source || 'The tool'} bills ${reported} per ${row.liveSubscription.interval || 'period'}`}>
+      {row.liveSubscription.source || 'Tool'}: {reported}/{(row.liveSubscription.interval || '').replace(/ly$/, '') || 'period'}
+    </small>
+  ) : null;
+  if (row.toolCost == null) return <><span className="art-muted">Not set</span>{reportedNote}</>;
   const months = PLAN_PERIOD_MONTHS[row.renewalType];
   const per = months ? `per ${PERIOD_TEXT[months]}` : row.renewalType === 'CREDIT_CONSUMPTION' ? 'per pack' : '';
   return (
     <>
       ₹{row.toolCost.toLocaleString(undefined, { maximumFractionDigits: 2 })}
       {per && <div><small className="art-muted">{per}</small></div>}
+      {reportedNote}
     </>
   );
 }
@@ -206,9 +249,49 @@ export default function AdminToolRenewalsTab({ search }) {
   const [message, setMessage] = useState('');
   const [removingId, setRemovingId] = useState(null);
   const [configuringRow, setConfiguringRow] = useState(null);
+  const [historyFor, setHistoryFor] = useState(null);       // { toolId, credentialId } -> History modal
   const [filterKey, setFilterKey] = useState(() => readSavedView().chip || 'all');
   const [filters, setFilters] = useState(() => ({ ...DEFAULT_FILTERS, ...(readSavedView().filters || {}) }));
   const [sort, setSort] = useState(() => readSavedView().sort || DEFAULT_SORT);
+  const telegram = useTelegramAlerts();
+  const [telegramSection, setTelegramSection] = useState(null);   // open settings dialog at this section
+  const [telegramNotice, setTelegramNotice] = useState('');
+  const [telegramBusyId, setTelegramBusyId] = useState(null);
+  const mutedIds = useMemo(() => new Set(telegram.data?.mutedAccounts || []), [telegram.data]);
+  const telegramReady = Boolean(telegram.data?.configured)
+    && ((telegram.data?.groups || []).some((g) => g.enabled && !g.removed)
+      || (telegram.data?.people || []).some((p) => p.enabled && p.linked));
+
+  const sendToTelegram = async (row) => {
+    setTelegramBusyId(row.id);
+    try {
+      const result = await telegramAlertsAPI.notifyAccount(row.id);
+      const ok = (result?.sent || []).filter((e) => e.ok).length;
+      const failed = (result?.sent || []).length - ok;
+      setTelegramNotice(`${row.toolName} (${row.account}) sent to ${ok} chat${ok === 1 ? '' : 's'} on Telegram${failed ? `, ${failed} failed` : ''}.`);
+      void telegram.reload();
+    } catch (error) {
+      setTelegramNotice(telegramErrorText(error, 'Could not send to Telegram.'));
+    } finally {
+      setTelegramBusyId(null);
+    }
+  };
+
+  const toggleMute = async (row) => {
+    const muted = !mutedIds.has(row.id);
+    setTelegramBusyId(row.id);
+    try {
+      const result = await telegramAlertsAPI.muteAccount(row.id, muted);
+      telegram.setData((prev) => (prev ? { ...prev, mutedAccounts: result.mutedAccounts } : prev));
+      setTelegramNotice(muted
+        ? `Telegram alerts muted for ${row.toolName} (${row.account}).`
+        : `Telegram alerts back on for ${row.toolName} (${row.account}).`);
+    } catch (error) {
+      setTelegramNotice(telegramErrorText(error, 'Could not change Telegram alerts for this account.'));
+    } finally {
+      setTelegramBusyId(null);
+    }
+  };
 
   useEffect(() => {
     try {
@@ -256,6 +339,7 @@ export default function AdminToolRenewalsTab({ search }) {
             daysToRenewal: summary.daysToRenewal ?? null,
             toolCost: summary.toolCost ?? null,
             liveCredits: summary.liveCredits || null,   // the tool's own reported balance (Kling)
+            liveSubscription: summary.liveSubscription || null,   // the tool's own plan / price / next charge (Claude)
           });
         }
       }
@@ -329,7 +413,31 @@ export default function AdminToolRenewalsTab({ search }) {
         custom dates, free, or not purchased), whether it auto-renews, and its credits. Renewals are flagged a week
         ahead; credit usage still feeds the Consolidated report&apos;s Client Usage and Department tables.
       </p>
+      {!loading && rows.length > 0 && (
+        <div className="art-history-bar">
+          <button
+            type="button"
+            className="act-btn art-history-btn"
+            onClick={() => {
+              // Open on the tool the table is filtered to, else all tools.
+              const tool = filters.tool !== 'all' ? rows.find((r) => r.toolName === filters.tool) : null;
+              setHistoryFor({ toolId: tool?.toolId || null, credentialId: null });
+            }}
+          >
+            🕘 Subscription history
+          </button>
+          <span className="art-muted">Every plan, price, renewal and edit over time - per tool or per account.</span>
+        </div>
+      )}
       {message && <div className="act-message" role="alert">{message}</div>}
+
+      <TelegramAlertsBar
+        data={telegram.data}
+        error={telegram.error}
+        notice={telegramNotice}
+        onDismissNotice={() => setTelegramNotice('')}
+        onOpen={(section) => setTelegramSection(section)}
+      />
 
       {!loading && rows.length > 0 && (
         <div className="art-sticky">
@@ -399,13 +507,45 @@ export default function AdminToolRenewalsTab({ search }) {
                   <td><RenewalCell row={row} /></td>
                   <td><CreditsCell row={row} /></td>
                   <td><CostCell row={row} /></td>
-                  <td><StatusPill row={row} /></td>
+                  <td>
+                    <StatusPill row={row} />
+                    {mutedIds.has(row.id) ? (
+                      <span className="tga-row-muted" title="Telegram alerts are muted for this account">🔕 Muted</span>
+                    ) : telegram.data?.configured && !inAlertScope(row, telegram.data) ? (
+                      <span className="tga-row-scope" title="Not included under Telegram alerts → Alert rules → Which tools and accounts">
+                        🔕 Not in alerts
+                      </span>
+                    ) : null}
+                  </td>
                   <td>
                     <Menu
                       align="end"
                       menuLabel={`Actions for ${row.toolName} (${row.account})`}
                       items={[
                         { key: 'configure', label: 'Configure…', icon: '⚙️', onSelect: () => setConfiguringRow(row) },
+                        {
+                          key: 'history',
+                          label: 'History & timeline',
+                          icon: '🕘',
+                          onSelect: () => setHistoryFor({ toolId: row.toolId, credentialId: row.id }),
+                        },
+                        ...(telegram.data?.configured ? [
+                          { type: 'separator' },
+                          {
+                            key: 'telegram-send',
+                            label: telegramBusyId === row.id ? 'Sending…' : 'Send to Telegram now',
+                            icon: '✈',
+                            disabled: !telegramReady || telegramBusyId === row.id,
+                            onSelect: () => sendToTelegram(row),
+                          },
+                          {
+                            key: 'telegram-mute',
+                            label: mutedIds.has(row.id) ? 'Unmute Telegram alerts' : 'Mute Telegram alerts',
+                            icon: mutedIds.has(row.id) ? '🔔' : '🔕',
+                            disabled: telegramBusyId === row.id,
+                            onSelect: () => toggleMute(row),
+                          },
+                        ] : []),
                         { type: 'separator' },
                         {
                           key: 'remove',
@@ -436,6 +576,26 @@ export default function AdminToolRenewalsTab({ search }) {
           row={configuringRow}
           onClose={() => setConfiguringRow(null)}
           onSaved={loadAccounts}
+        />
+      )}
+
+      {historyFor && (
+        <SubscriptionHistoryModal
+          key={`${historyFor.toolId || 'all'}-${historyFor.credentialId || 'all'}`}
+          rows={rows}
+          initialToolId={historyFor.toolId}
+          initialCredentialId={historyFor.credentialId}
+          onClose={() => setHistoryFor(null)}
+        />
+      )}
+
+      {telegramSection && telegram.data && (
+        <TelegramAlertsModal
+          data={telegram.data}
+          setData={telegram.setData}
+          accounts={rows}
+          initialSection={telegramSection}
+          onClose={() => setTelegramSection(null)}
         />
       )}
     </div>

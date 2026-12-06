@@ -25,7 +25,7 @@ from datetime import datetime
 
 from sqlalchemy import Column, DateTime, Float, ForeignKey, Index, Integer, String, Text
 
-from database_config import Base
+from database_config import Base, Money
 from utils.datetime_utils import serialize_utc_datetime
 
 
@@ -100,7 +100,7 @@ class ClaudeCodeRequest(Base):
     session_id = Column(String(160), index=True)
     model = Column(String(120))
     # What Claude Code reports, at API list price. Null when it sent none.
-    cost_usd = Column(Float)
+    cost_usd = Column(Money)
     input_tokens = Column(Integer, nullable=False, default=0)
     output_tokens = Column(Integer, nullable=False, default=0)
     cache_read_tokens = Column(Integer, nullable=False, default=0)

@@ -4,6 +4,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import { ThemeProvider } from './context/ThemeContext';
+import AppErrorBoundary from './components/common/AppErrorBoundary';
 import './index.css';
 
 // Panels load their code on first open. A tab left open across a deploy asks
@@ -23,9 +24,13 @@ window.addEventListener('vite:preloadError', (event) => {
 
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
-    <ThemeProvider>
-      <App />
-    </ThemeProvider>
+    {/* Round 9 (BUG-F1-01): last line of defence - a crash anywhere shows a
+        recovery panel instead of a blank page. */}
+    <AppErrorBoundary>
+      <ThemeProvider>
+        <App />
+      </ThemeProvider>
+    </AppErrorBoundary>
   </React.StrictMode>
   
 );

@@ -1,3 +1,4 @@
+import { safeHref } from '../../utils/safeUrl';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { aiLibraryAPI } from '../../services/aiLibrary';
 import { downloadBlobResponse } from '../../services/reports';
@@ -8,6 +9,7 @@ import FilterPopover from '../leftsidebar/compofleftsidebar/trending/FilterPopov
 import { formatDateTimeIndia, toIndiaISODate } from '../../utils/dateTime';
 import { formatShortDateTime } from '../../utils/taskPresentation';
 import { formatBytes } from './aiLibraryFormat';
+import AiLibraryPreview from './AiLibraryPreview';
 
 /*
  * AI Library upload history: summary strip, one-row toolbar (date range,
@@ -260,6 +262,7 @@ export default function AiLibraryHistory({ isOpen, refreshKey, canManage }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const requestRef = useRef(0);
+  const [previewId, setPreviewId] = useState(null);  // upload shown in the preview window
 
   const invalid = invalidReason(filters);
   const params = useMemo(() => toParams(filters, search), [filters, search]);
@@ -380,7 +383,7 @@ export default function AiLibraryHistory({ isOpen, refreshKey, canManage }) {
                 <th className="num">Size</th>
                 <th>Uploaded</th>
                 <th>Status</th>
-                <th aria-label="Drive link" />
+                <th aria-label="Preview and Drive link" />
               </tr>
             </thead>
             <tbody>
@@ -394,7 +397,14 @@ export default function AiLibraryHistory({ isOpen, refreshKey, canManage }) {
                         </svg>
                       </span>
                       <div className="ail-file-text">
-                        <span className="ail-file-name" title={row.fileName}>{row.fileName}</span>
+                        {row.previewKind ? (
+                          <button type="button" className="ail-file-name ail-file-name--link" title={`Preview ${row.fileName}`}
+                            onClick={() => setPreviewId(row.id)}>
+                            {row.fileName}
+                          </button>
+                        ) : (
+                          <span className="ail-file-name" title={row.fileName}>{row.fileName}</span>
+                        )}
                         {row.folderPath && <span className="ail-file-path" title={row.folderPath}>{row.folderPath}</span>}
                       </div>
                     </div>
@@ -409,7 +419,10 @@ export default function AiLibraryHistory({ isOpen, refreshKey, canManage }) {
                     </span>
                   </td>
                   <td className="ail-open-cell">
-                    {row.driveLink && <a className="ail-open-link" href={row.driveLink} target="_blank" rel="noreferrer">Open in Drive</a>}
+                    {row.previewKind && (
+                      <button type="button" className="ail-open-link ail-preview-btn" onClick={() => setPreviewId(row.id)}>Preview</button>
+                    )}
+                    {row.driveLink && <a className="ail-open-link" href={safeHref(row.driveLink)} target="_blank" rel="noreferrer">Open in Drive</a>}
                   </td>
                 </tr>
               ))}
@@ -424,6 +437,15 @@ export default function AiLibraryHistory({ isOpen, refreshKey, canManage }) {
           <span>Page {page} of {totalPages} · {history.total.toLocaleString()} uploads</span>
           <button type="button" className="ail-secondary-btn" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>Next</button>
         </div>
+      )}
+
+      {previewId && (
+        <AiLibraryPreview
+          items={history.items}
+          startId={previewId}
+          canManage={canManage}
+          onClose={() => setPreviewId(null)}
+        />
       )}
     </section>
   );

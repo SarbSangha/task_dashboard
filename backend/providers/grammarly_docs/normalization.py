@@ -29,6 +29,7 @@ from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
+from providers.normalize_retry import normalize_with_race_retry
 from providers.grammarly_docs.constants import (
     EVENT_TYPE_DOC_CONTENT_CAPTURED,
     EVENT_TYPE_DOC_OPEN,
@@ -299,13 +300,11 @@ def normalize_capture_events_batch(db: Session, events: list[GrammarlyCaptureEve
         return stats
     pending_since_commit = 0
     for event in events:
-        savepoint = db.begin_nested()
         try:
-            normalized = normalize_capture_event(db, event)
-            savepoint.commit()
+            # BUG-014 (round 10): one retry after a lost insert race (providers/normalize_retry.py).
+            normalized = normalize_with_race_retry(db, normalize_capture_event, event)
             stats["normalized" if normalized is not None else "skipped"] += 1
         except Exception:
-            savepoint.rollback()
             stats["errors"] += 1
             logger.exception(
                 "grammarly normalization failed for capture_event_id=%s - skipped this cycle",

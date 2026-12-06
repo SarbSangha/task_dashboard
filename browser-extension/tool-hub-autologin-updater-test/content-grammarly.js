@@ -1201,6 +1201,26 @@ function start() {
   STATE.observer = new MutationObserver(() => handleMutations());
   STATE.observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
   STATE.keepAliveTimer = window.setInterval(() => scheduleAttempt(0), KEEP_ALIVE_MS);
+  // LEAK-006 (round 10): once auto-login has settled, stop watching the whole page
+  // (subtree MutationObserver + keep-alive timer ran for the life of the tab). If the
+  // script un-settles later (SPA navigation back to a login page, a new launch), both
+  // are re-attached with the same settings - auto-login behaves as before.
+  {
+    const rmwKeepAliveTick = () => scheduleAttempt(0);
+    let rmwWatchAsleep = false;
+    window.setInterval(() => {
+      if (STATE.settled && !rmwWatchAsleep) {
+        STATE.observer?.disconnect();
+        window.clearInterval(STATE.keepAliveTimer);
+        rmwWatchAsleep = true;
+      } else if (!STATE.settled && rmwWatchAsleep) {
+        STATE.observer?.observe(document.body || document.documentElement, { childList: true, subtree: true });
+        STATE.keepAliveTimer = window.setInterval(rmwKeepAliveTick, KEEP_ALIVE_MS);
+        rmwWatchAsleep = false;
+        rmwKeepAliveTick();
+      }
+    }, 5000);
+  }
   loadLaunchState()
     .catch(() => {
       STATE.launchChecked = true;

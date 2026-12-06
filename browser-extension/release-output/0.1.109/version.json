@@ -1,0 +1,10 @@
+{
+  "version": "0.1.109",
+  "name": "RMW Tool Hub Auto Login (Updater test)",
+  "size": 970769,
+  "sha256": "b047a0cde733e50ec8f97d36f50dc22e63afdf5ac271e6534eeb806fb8a4902e",
+  "signature": "uVHNhq1hw95vLNdNdkzN8/INxzaHi1/VR6dbbXBUh3Knff55KW/1Jyuh05K3NEijsvzxbgYMUqupA5aub/AHzw==",
+  "releasedAt": "2026-12-01T11:49:18+00:00",
+  "notes": "Flow: the full prompt is captured for long prompts - bound to the generation by its batch id from the generate request, and Flow's paraphrased summary titles are matched by word stem. Plus the round-10 security changes and 5-minute spread-out update checks.",
+  "files": 134
+}

@@ -5,8 +5,14 @@ import { formatDateIndia, formatDateTimeIndia } from '../../../../utils/dateTime
 import { buildFileOpenUrl } from '../../../../utils/fileLinks';
 import { useCustomDialogs } from '../../../common/CustomDialogs';
 import { taskAPI } from '../../../../services/api';
+import {
+  WITHDRAW_IMPROVEMENT_ACTION,
+  WITHDRAW_IMPROVEMENT_LABEL,
+  confirmAndWithdrawImprovement,
+} from '../../../../utils/withdrawImprovement';
 import FilePreviewModal from '../../../common/FilePreviewModal';
 
+import { safeHref } from '../../../../utils/safeUrl';
 const isWorkflowTask = (task) => Boolean(task?.workflowEnabled);
 const getActiveStageLabel = (task) => {
   if (!isWorkflowTask(task)) return '';
@@ -152,6 +158,26 @@ const TaskDetailModal = ({ task, onClose, onRefresh }) => {
     }
   };
 
+  const handleWithdrawImprovement = async () => {
+    setActionLoading(true);
+    try {
+      const withdrawn = await confirmAndWithdrawImprovement(taskDetails, showPrompt);
+      if (!withdrawn) return;
+      await showAlert('The task is back with the submitted work and can be approved.', {
+        title: 'Request Withdrawn',
+      });
+      onRefresh?.();
+      onClose?.();
+    } catch (error) {
+      console.error('Error withdrawing improvement request:', error);
+      await showAlert(error?.response?.data?.detail || 'Failed to withdraw the improvement request.', {
+        title: 'Withdraw Failed',
+      });
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const handleSubmitComplete = () => {
     setShowSubmitSection(false);
     onRefresh?.();
@@ -288,7 +314,7 @@ const TaskDetailModal = ({ task, onClose, onRefresh }) => {
               <h3>Task Links ({links.length})</h3>
               <div className="attachments-list">
                 {links.map((link, index) => (
-                  <a key={`${link}-${index}`} href={link} target="_blank" rel="noopener noreferrer" className="attachment-item">
+                  <a key={`${link}-${index}`} href={safeHref(link)} target="_blank" rel="noopener noreferrer" className="attachment-item">
                     {link}
                   </a>
                 ))}
@@ -354,7 +380,7 @@ const TaskDetailModal = ({ task, onClose, onRefresh }) => {
                               {workerLinks.map((link, index) => (
                                 <a
                                   key={`${link}-${index}`}
-                                  href={link}
+                                  href={safeHref(link)}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="attachment-item"
@@ -459,6 +485,16 @@ const TaskDetailModal = ({ task, onClose, onRefresh }) => {
               disabled={actionLoading}
             >
               {isWorkflowTask(taskDetails) ? '↺ Request Revision' : '✕ Reject'}
+            </button>
+          )}
+
+          {visibleActions.includes(WITHDRAW_IMPROVEMENT_ACTION) && (
+            <button
+              className="action-btn secondary"
+              onClick={handleWithdrawImprovement}
+              disabled={actionLoading}
+            >
+              ↶ {WITHDRAW_IMPROVEMENT_LABEL}
             </button>
           )}
 

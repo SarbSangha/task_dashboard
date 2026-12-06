@@ -43,6 +43,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from providers.conversation_links import chat_web_url
+from utils.url_safety import safe_web_url
+from providers.conversation_owner_guard import foreign_event_allowed, is_foreign_event, tag_foreign_prompt  # round 11
 from providers.chatgpt.models import (
     ConversationCaptureEvent,
     ConversationPrompt,
@@ -267,7 +269,12 @@ def _handle_conversation_snapshot_metadata(db: Session, record: ConversationReco
         record.model_label = payload["model"]
     if payload.get("url"):
         # The capture sends the intercepted API URL; keep the chat page instead.
-        record.conversation_url = chat_web_url(PROVIDER, record.provider_conversation_id, payload["url"]) or payload["url"]
+        # Never fall back to an unchecked captured value (SEC-015): http(s) only.
+        record.conversation_url = (
+            chat_web_url(PROVIDER, record.provider_conversation_id, payload["url"])
+            or safe_web_url(payload["url"])
+            or record.conversation_url
+        )
     provider_created_at = _parse_iso_datetime(payload.get("providerCreatedAt"))
     if provider_created_at and not record.provider_created_time:
         record.provider_created_time = provider_created_at
@@ -309,7 +316,17 @@ def normalize_capture_event(db: Session, event: ConversationCaptureEvent) -> Opt
     if record is None:
         return None
     _maybe_claim_by_typed_prompt(record, event)
-    handler(db, record, event)
+    # Round 11 (SEC-R11-B4-04): someone other than the owner may not edit or replace the owner's
+    # stored turns; a new turn they add is recorded with its real author (conversation_owner_guard).
+    foreign = is_foreign_event(record, event)
+    if foreign and not foreign_event_allowed(
+        db, record, event, prompt_model=ConversationPrompt, response_model=ConversationResponse,
+        edit_types=(), prompt_types=(EVENT_TYPE_PROMPT_CAPTURED,), response_types=(EVENT_TYPE_RESPONSE_COMPLETED,),
+    ):
+        return record
+    result = handler(db, record, event)
+    if foreign:
+        tag_foreign_prompt(result, event, ConversationPrompt)
     return record
 
 

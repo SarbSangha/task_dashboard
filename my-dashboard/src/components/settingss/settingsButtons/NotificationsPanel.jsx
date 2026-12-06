@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { subscribeRealtimeNotifications, taskAPI } from '../../../services/api';
 import { formatDateTimeIndia } from '../../../utils/dateTime';
 import NotificationSoundSettings from './NotificationSoundSettings';
+import { isSilentRealtimeEvent } from '../../../hooks/useBackgroundRealtimeAlerts';
 import './NotificationsPanel.css';
 
 const formatDateTime = (value) => {
@@ -42,7 +43,7 @@ const NotificationsPanel = ({ isOpen, onClose }) => {
     const unsubscribe = subscribeRealtimeNotifications({
       onMessage: (payload) => {
         if (!payload) return;
-        if (payload.eventType === 'group_message') return;
+        if (payload.eventType === 'group_message' || isSilentRealtimeEvent(payload.eventType)) return;
         loadNotifications();
       },
       onOpen: () => loadNotifications(),

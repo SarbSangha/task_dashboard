@@ -2600,3 +2600,17 @@
 
 .chat-thread-loading-bubble.is-short { width: min(180px, 35%); }
 .chat-thread-loading-bubble.is-mine { align-self: flex-end; }
+
+/* Round 9 (BUG-F3-04): page back through older chat history */
+.chat-load-older {
+  align-self: center;
+  margin: 6px auto;
+  padding: 5px 14px;
+  border: 1px solid var(--color-border, #d0d7e2);
+  border-radius: 999px;
+  background: var(--color-surface, #fff);
+  color: var(--color-text-muted, #5b6575);
+  font-size: 12px;
+  cursor: pointer;
+}
+.chat-load-older:disabled { opacity: 0.6; cursor: default; }

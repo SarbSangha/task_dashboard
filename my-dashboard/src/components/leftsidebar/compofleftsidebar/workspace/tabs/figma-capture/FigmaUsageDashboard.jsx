@@ -4,6 +4,7 @@ import { DAY, dayKey, fmtCredits, fmtDuration, fmtTime, normalizeApiError } from
 // The Cursor tab's look (.cut), shared so every usage page reads the same.
 import '../cursor-capture/CursorUsageDashboard.css';
 
+import { safeHref } from '../../../../../../utils/safeUrl';
 /**
  * The Figma tab - AI credits burned by Figma's AI agent, per person, fed by
  * GET /api/providers/figma/view. Every prompt's credits are Figma's own number
@@ -123,7 +124,7 @@ function ByFile({ files }) {
   return files.slice(0, 8).map((f) => (
     <div className="cut-model-row" key={f.fileKey || '-'} title={`${f.fileName || f.fileKey} · ${fmtCredits(f.credits)} credits · ${plural(f.prompts, 'prompt')}`}>
       <div className="name">
-        {f.fileUrl ? <a href={f.fileUrl} target="_blank" rel="noreferrer">{f.fileName || f.fileKey}</a> : (f.fileName || 'Unknown file')}
+        {f.fileUrl ? <a href={safeHref(f.fileUrl)} target="_blank" rel="noreferrer">{f.fileName || f.fileKey}</a> : (f.fileName || 'Unknown file')}
       </div>
       <div className="amt mono">{fmtCredits(f.credits)}</div>
       <div className="cut-track"><div className="cut-fill" style={{ width: `${((f.credits / total) * 100).toFixed(1)}%` }} /></div>
@@ -454,7 +455,7 @@ export default function FigmaUsageDashboard({ searchInput = '' }) {
                           <span>Status <b>{p.status}</b></span>
                           <span>Agent steps <b className="mono">{p.toolCalls ?? '—'}</b></span>
                           <span>Work time <b className="mono">{fmtDuration(p.workMs)}</b></span>
-                          {p.fileUrl && <span>File <b><a href={p.fileUrl} target="_blank" rel="noreferrer">{p.fileName || p.fileKey}</a></b></span>}
+                          {p.fileUrl && <span>File <b><a href={safeHref(p.fileUrl)} target="_blank" rel="noreferrer">{p.fileName || p.fileKey}</a></b></span>}
                           {p.figmaEmail && <span>Figma login <b>{p.figmaEmail}</b></span>}
                           {p.linkedClientName && <span>Client <b>{p.linkedClientName}</b></span>}
                           {p.linkedTaskName && <span>Task <b>{p.linkedTaskName}</b></span>}

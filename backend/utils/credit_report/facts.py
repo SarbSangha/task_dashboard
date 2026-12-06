@@ -40,8 +40,8 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Iterator, Optional
 
-from sqlalchemy import (Float, Integer, String, and_, case, cast, column, func, literal, or_, select, table, text,
-                        union_all)
+from sqlalchemy import (Float, Integer, Numeric, String, and_, case, cast, column, func, literal, or_, select, table,
+                        text, union_all)
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session, aliased
@@ -538,7 +538,10 @@ def _kling_select(start: date, end: date, dialect: str, display: DisplayConfig, 
     kling_tool_ids = select(ITPortalTool.id).where(
         func.lower(func.coalesce(ITPortalTool.slug, "")).in_(KLING_TOOL_SLUGS)
     )
-    sane = case((e.credits_burned.between(0, MAX_SANE_KLING_CREDITS), e.credits_burned), else_=0.0)
+    # Round 11 (ARCH-R11-05): the shared Kling credit rule (utils/kling_metrics.py).
+    from utils.kling_metrics import safe_credits_expr
+
+    sane = safe_credits_expr(e)
     # A job recorded twice keeps one row, credited to the person who started it (dedupe.py).
     overrides = kling.owner_override
     owner = (case(*[(e.id == kept, literal(uid, Integer) if uid is not None else cast(literal(None), Integer))
@@ -579,6 +582,13 @@ def _kling_select(start: date, end: date, dialect: str, display: DisplayConfig, 
     return q
 
 
+# MNT-003 (round 10): exact type for the rupee arithmetic. Round 11 (BUG-R11-B5-01): unconstrained
+# (no precision / scale - the same as database_config.Money). NUMERIC(24,10) had room for only 14
+# integer digits, so ONE captured credit value >= 1e14 failed the whole Usage & Spend report, the
+# Home spend cards and every export with "numeric field overflow".
+_MONEY = Numeric()
+
+
 def _costed(raw, filters: ReportFilters, dialect: str):
     """Add the rupee columns (see costing.py) on top of the raw union.
 
@@ -606,11 +616,17 @@ def _costed(raw, filters: ReportFilters, dialect: str):
     rate, not_set = cost.rate_sql(l1.c.tool, l1.c.account, l1.c.day)
     l1_charged = charge_status_expr(l1.c.status) == CHARGED
     l1_ppu = l1.c.tool.in_(PAY_PER_USE_TOOLS)
+    # MNT-003 (round 10): the rupee arithmetic (credits x rate, fee x weight / total weight)
+    # runs in exact decimals (NUMERIC) instead of binary floats; only the finished value is
+    # handed back as a float, so nothing that reads "rupees" changes.
+    def _exact(expr):
+        return cast(expr, _MONEY)
+
     rupees = case(
-        (~l1_charged, literal(0.0, Float)),
-        (l1_ppu, l1.c.credits * rate),
-        (l1.c.weight_total > 0, cost.fee_sql(l1.c.account) * l1.c.weight / l1.c.weight_total),
-        else_=literal(0.0, Float),
+        (~l1_charged, _exact(literal(0))),
+        (l1_ppu, _exact(l1.c.credits) * _exact(rate)),
+        (l1.c.weight_total > 0, _exact(cost.fee_sql(l1.c.account)) * _exact(l1.c.weight) / _exact(l1.c.weight_total)),
+        else_=_exact(literal(0)),
     )
     # A pay-per-use row whose account has no rate: ₹0 in every sum, "Not set" on the row.
     rate_not_set = case((and_(l1_charged, l1_ppu), not_set), else_=0)
@@ -778,8 +794,11 @@ class FactGroup:
 
 
 def _rupee_sums(facts) -> list:
-    return [func.coalesce(func.sum(facts.c.rupees), 0.0).label("rupees"),
-            func.coalesce(func.sum(case((facts.c.estimated == 1, facts.c.rupees), else_=0.0)), 0.0).label("rupees_est")]
+    # MNT-003 (round 10): summed as exact decimals, handed back as floats.
+    exact = cast(facts.c.rupees, _MONEY)
+    est = case((facts.c.estimated == 1, exact), else_=cast(literal(0), _MONEY))
+    return [cast(func.coalesce(func.sum(exact), 0), Float).label("rupees"),
+            cast(func.coalesce(func.sum(est), 0), Float).label("rupees_est")]
 
 
 def load_groups(db: Session, filters: ReportFilters) -> list:
@@ -1171,6 +1190,22 @@ def load_options(db: Session, display: Optional[DisplayConfig] = None) -> dict:
 
 
 def resolve_output_url(db: Session, tool: str, record_id: int) -> Optional[str]:
+    """Where a Generation Log "Open output" link ends up - http(s) only.
+
+    The stored URLs come from data the extension captures on third-party
+    sites (and some capture endpoints are anonymous), and the dashboard opens
+    the result with no click (OpenOutputPage), so a javascript:/data: value
+    must never be returned (SEC-015 / SEC-029)."""
+    from utils.url_safety import safe_web_url, sign_own_capture_link
+
+    raw = _resolve_output_url_unchecked(db, tool, record_id)
+    # Our own /api/files/open link (extension MediaSource captures) needs a
+    # login; sign its R2 key directly so the download proxy and no-login
+    # report links can still open it (FIX2-01).
+    return sign_own_capture_link(raw) or safe_web_url(raw)
+
+
+def _resolve_output_url_unchecked(db: Session, tool: str, record_id: int) -> Optional[str]:
     """Where a Generation Log "Open output" link ends up.
 
     A mirrored copy sits in the private R2 bucket, so it is signed at click

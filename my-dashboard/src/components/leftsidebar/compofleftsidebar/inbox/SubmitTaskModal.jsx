@@ -1,3 +1,4 @@
+import { safeHref } from '../../../../utils/safeUrl';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { fileAPI, isRequestCanceled } from '../../../../services/api';
 import {
@@ -69,11 +70,17 @@ const SubmitTaskModal = ({ isOpen, task, onClose, onSubmit }) => {
     attachmentKeySeqRef.current = 0;
   }, []);
 
+  // Round 9 (BUG-F4-03): reset only when the modal opens or a DIFFERENT task is
+  // chosen. Keyed on the task object, every background refetch (a new object for
+  // the same task) wiped the half-typed submission and aborted its uploads.
+  const taskRef = useRef(task);
+  taskRef.current = task;
+  const taskId = task?.id;
   useEffect(() => {
     if (!isOpen) return;
     resetUploadState();
-    setFormState(createInitialState(task));
-  }, [isOpen, resetUploadState, task]);
+    setFormState(createInitialState(taskRef.current));
+  }, [isOpen, resetUploadState, taskId]);
 
   useEffect(() => () => resetUploadState(), [resetUploadState]);
 
@@ -356,7 +363,7 @@ const SubmitTaskModal = ({ isOpen, task, onClose, onSubmit }) => {
           <div className="submit-link-list">
             {formState.links.map((link, index) => (
               <div key={`${link}-${index}`} className="submit-link-item">
-                <a href={link} target="_blank" rel="noreferrer">{link}</a>
+                <a href={safeHref(link)} target="_blank" rel="noreferrer">{link}</a>
                 <button type="button" onClick={() => removeLink(index)}>Remove</button>
               </div>
             ))}

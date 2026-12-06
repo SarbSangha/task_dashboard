@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from utils.url_safety import safe_web_url
+
 _UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 _CLAUDE_API = re.compile(rf"/chat_conversations/({_UUID})")
 
@@ -31,4 +33,5 @@ def chat_web_url(provider: str, conversation_id: Optional[str], stored_url: Opti
         if stored and "/backend-api/" not in stored and re.match(r"https://(chatgpt\.com|chat\.openai\.com)/", stored):
             return stored
         return f"https://chatgpt.com/c/{cid}" if cid else None
-    return stored or None
+    # Captured value: only ever hand back a real http(s) address (SEC-015).
+    return safe_web_url(stored)

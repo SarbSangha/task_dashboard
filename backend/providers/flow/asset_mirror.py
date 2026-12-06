@@ -37,9 +37,12 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
+
+from utils.safe_fetch import fetch_to_spool  # SEC-028 / LEAK-002: public hosts only, size-capped, streamed
 from sqlalchemy.orm import Session
 
-from providers.flow.constants import PROVIDER
+from utils.mirror_errors import changed_since_loaded, is_transient_mirror_error, snapshot_row, still_retryable  # round 9
+from providers.flow.constants import MEDIA_KIND_VIDEO, PROVIDER, flow_media_kind
 from providers.flow.models import FlowGeneration
 from utils import r2_storage
 
@@ -98,28 +101,60 @@ def _mirror_one_asset(http_client: httpx.Client, r2_client, *, source_url: str, 
     utils/r2_storage.py), so nothing should ever store a "permanent" link to
     it; a fresh presigned URL is minted from this key at serialization time
     instead (see models.py's _presigned_mirror_url)."""
-    response = http_client.get(source_url, timeout=FETCH_TIMEOUT_SECONDS)
     try:
-        response.raise_for_status()
+        body, content_type, _size = fetch_to_spool(http_client, source_url, timeout=FETCH_TIMEOUT_SECONDS)
     finally:
         time.sleep(REQUEST_PACING_SECONDS)
-    content_type = response.headers.get("content-type", "application/octet-stream")
+    try:
+        return _store_flow_asset(body, content_type, r2_client, source_url=source_url, key_prefix=key_prefix)
+    finally:
+        body.close()
+
+
+def _store_flow_asset(body, content_type: str, r2_client, *, source_url: str, key_prefix: str) -> str:
     # A generation's asset is an image or a video. Anything else - typically
     # an HTML sign-in or app page answered for a link that was never a media
     # file (seen 2026-11-06, row 44) - is a failure, not something to store.
     # A generic or missing type is judged by the file's own first bytes.
     declared = content_type.split(";")[0].strip().lower()
     if not declared.startswith(("image/", "video/")):
-        sniffed = _sniff_media_type(response.content) if declared in ("", "application/octet-stream", "binary/octet-stream") else None
+        head = body.read(4096)
+        body.seek(0)
+        sniffed = _sniff_media_type(head) if declared in ("", "application/octet-stream", "binary/octet-stream") else None
         if not sniffed:
             raise ValueError(f"not an image or video (content-type {declared or 'missing'})")
         content_type = sniffed
     key = f"{key_prefix}{_guess_extension(source_url, content_type)}"
-    r2_storage.put_object(key, response.content, content_type=content_type, client=r2_client)
+    r2_storage.put_fileobj(key, body, content_type=content_type, client=r2_client)
     return key
 
 
-def _mirror_generation(db: Session, generation: FlowGeneration, *, http_client: httpx.Client, r2_client) -> str:
+def _asset_slot_filled(generation: FlowGeneration) -> bool:
+    """Round 11 (PERF-R11-B4-06, ported from Freepik/HeyGen): the main file is
+    already stored - a retry only fetches what is still missing.
+
+    A key stored from the poster STILL does not count once media_url has
+    upgraded to the actual clip: normalization re-queues such rows to
+    "pending" precisely so this sweep replaces the still with the video
+    (see flow/normalization.py, upgraded_to_video)."""
+    if not generation.mirrored_asset_key:
+        return False
+    if flow_media_kind(generation.media_url) == MEDIA_KIND_VIDEO \
+            and flow_media_kind(generation.mirrored_asset_key) != MEDIA_KIND_VIDEO:
+        return False
+    return True
+
+
+def _discard_objects(keys: list, r2_client) -> None:
+    for key in keys:
+        try:
+            r2_storage.delete_object(key, client=r2_client)
+        except Exception:  # noqa: BLE001 - an orphan is only logged
+            logger.warning("asset mirror: could not delete the superseded object %s", key, exc_info=True)
+
+
+def _mirror_generation(db: Session, generation: FlowGeneration, *, http_client: httpx.Client, r2_client,
+                       uploaded: Optional[list] = None) -> str:
     """Mirrors one row's asset(s) and updates it in place. Returns "mirrored",
     "skipped" (nothing to mirror - shouldn't normally happen given the sweep
     query already filters on media_url IS NOT NULL, kept as a defensive
@@ -132,16 +167,42 @@ def _mirror_generation(db: Session, generation: FlowGeneration, *, http_client: 
         return "skipped"
 
     key_root = f"{MIRROR_KEY_PREFIX}/{generation.id}/{uuid4().hex[:8]}"
+    # Round 11 (PERF-R11-B4-06): a slot stored by an earlier attempt is not fetched again - a
+    # thumbnail that failed after the video was stored used to re-download and re-upload the
+    # whole video every sweep for up to 6 h (a new orphaned R2 copy each time).
+    uploaded = uploaded if uploaded is not None else []
     try:
-        if generation.media_url:
-            generation.mirrored_asset_key = _mirror_one_asset(
+        if generation.media_url and not _asset_slot_filled(generation):
+            previous_key = generation.mirrored_asset_key
+            key = _mirror_one_asset(
                 http_client, r2_client, source_url=generation.media_url, key_prefix=f"{key_root}-asset",
             )
-        if generation.thumbnail_url:
-            generation.mirrored_thumbnail_key = _mirror_one_asset(
+            uploaded.append(key)
+            generation.mirrored_asset_key = key
+            if previous_key and previous_key != key:
+                # The poster still was replaced by the actual clip - drop the
+                # superseded R2 copy so it doesn't linger as an orphan.
+                _discard_objects([previous_key], r2_client)
+        if generation.thumbnail_url and not generation.mirrored_thumbnail_key:
+            key = _mirror_one_asset(
                 http_client, r2_client, source_url=generation.thumbnail_url, key_prefix=f"{key_root}-thumb",
             )
+            uploaded.append(key)
+            generation.mirrored_thumbnail_key = key
     except Exception as exc:  # noqa: BLE001 - deliberately broad: any fetch/upload failure is just "failed", not a crash
+        # Round 9 (REL-B4-06): a temporary problem (timeout, DNS, 429/5xx, R2 5xx)
+        # leaves the row pending - the next sweep retries it - until the retry
+        # window after capture ends; only then, or for a permanent error, "failed".
+        if is_transient_mirror_error(exc) and still_retryable(generation):
+            generation.asset_mirror_attempted_at = datetime.utcnow()
+            generation.asset_mirror_error = f"retrying after a temporary error: {exc}"[:500]
+            return "retry"
+        if _asset_slot_filled(generation):
+            # Round 11 (PERF-R11-B4-06): the main file is stored; only the thumbnail is missing.
+            generation.asset_mirror_status = "mirrored"
+            generation.asset_mirror_attempted_at = datetime.utcnow()
+            generation.asset_mirror_error = f"thumbnail not stored: {exc}"[:500]
+            return "mirrored"
         generation.asset_mirror_status = "failed"
         generation.asset_mirror_attempted_at = datetime.utcnow()
         generation.asset_mirror_error = str(exc)[:500]
@@ -180,18 +241,31 @@ def mirror_pending_generations(db: Session, *, limit: int = 25) -> dict:
     )
     if not rows:
         return stats
+    # Give the connection back before the downloads and R2 uploads below (they
+    # can take minutes on a slow CDN). The rows stay loaded (expire_on_commit
+    # is off) and each row's own commit takes a connection just for its write.
+    db.commit()
 
+    snapshots = {g.id: snapshot_row(FlowGeneration, g) for g in rows}  # round 9 (BUG-B4-01)
     r2_client = r2_storage.build_client()
     with httpx.Client(follow_redirects=True) as http_client:
         for generation in rows:
             stats["scanned"] += 1
+            uploaded: list = []
             try:
-                outcome = _mirror_generation(db, generation, http_client=http_client, r2_client=r2_client)
+                outcome = _mirror_generation(db, generation, http_client=http_client, r2_client=r2_client,
+                                             uploaded=uploaded)
+                if changed_since_loaded(db, FlowGeneration, generation, snapshots.get(generation.id)):
+                    # Round 9 (BUG-B4-01): someone else updated the row while we
+                    # downloaded (media push / admin upload / fresh link) - keep theirs.
+                    db.expire(generation)
+                    outcome = "superseded"
+                    _discard_objects(uploaded, r2_client)  # round 11: not referenced by the row - don't orphan them
                 db.commit()
             except Exception as exc:  # noqa: BLE001 - a DB-layer failure on one row must not kill the whole sweep
                 db.rollback()
                 logger.warning("Flow asset mirror commit failed for generation id=%s: %s", generation.id, exc)
                 continue
-            stats[outcome] += 1
+            stats[outcome] = stats.get(outcome, 0) + 1
 
     return stats

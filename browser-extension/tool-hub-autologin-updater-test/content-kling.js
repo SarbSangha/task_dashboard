@@ -3344,8 +3344,26 @@ function reportAssetHistoryDiscoveryRow(row = {}, payload = {}) {
   // task-id-first merge (generation_backfill.py's
   // _find_generation_record_for_candidate) then coalesces both reports into
   // the same GenerationRecord row rather than creating a duplicate.
-  const hasMedia = Array.isArray(snapshot.metadata?.mediaAssets) && snapshot.metadata.mediaAssets.length > 0;
-  const dedupeKey = ['asset_discovery', snapshot.generationId, snapshot.metadata?.assetHistory?.createTime || '', hasMedia ? 'with_media' : 'no_media'].filter(Boolean).join('|');
+  //
+  // The key splits on whether the row carries a VIDEO, not just any media:
+  // a still-rendering row often already has a cover/first-frame image, a
+  // placeholder (temp.jpg) or a lip-sync job's audio track. Keyed on "any
+  // media", that early row took the 'with_media' slot and the finished row
+  // with the actual video was then dropped as its duplicate - the card kept
+  // its prompt, credits and image but never got the video (about 1 card in
+  // 10; seen on motion control, image-to-video HQ and lip-sync jobs).
+  // Kling's history rows list a finished video as renditions with no .mp4
+  // ("..._720p_hd_v2_<hash>" on v15-kling.klingai.com/bs2/), typed "media";
+  // images live on s15-kling.../kimg/. Count a bs2 file that isn't an audio
+  // track as the video (same rule as backend generation_backfill._asset_kind).
+  const isKlingVideoFile = (url) => /^https?:\/\/v\d+-kling\.klingai\.com\/bs2\//i.test(`${url || ''}`)
+    && !/(\.(mp3|wav|m4a|aac|ogg)([?#]|$)|\/minimax_tts\/|[_/-]tts[_/-]|\/audio[._-])/i.test(`${url || ''}`);
+  const assets = Array.isArray(snapshot.metadata?.mediaAssets) ? snapshot.metadata.mediaAssets : [];
+  const hasVideo = assets.some((asset) => asset?.assetType === 'video'
+    || isKlingVideoFile(asset?.url)
+    || inferCapturedAssetType(asset?.url, asset?.assetType || asset?.key) === 'video');
+  const mediaState = hasVideo ? 'with_video' : assets.length ? 'media_no_video' : 'no_media';
+  const dedupeKey = ['asset_discovery', snapshot.generationId, snapshot.metadata?.assetHistory?.createTime || '', mediaState].filter(Boolean).join('|');
   if (dedupeKey && USAGE_CTX.networkEventKeys.has(dedupeKey)) return 'duplicate';
   if (dedupeKey) {
     USAGE_CTX.networkEventKeys.set(dedupeKey, Date.now());

@@ -24,7 +24,9 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 os.environ.setdefault("DATABASE_URL", "postgresql://placeholder:placeholder@localhost:5432/placeholder")
 os.environ.setdefault("ARCHIVE_DATABASE_URL", os.environ["DATABASE_URL"])
 os.environ["STATE_MACHINE_FLUSH_SECONDS"] = "0.3"
-os.environ.pop("STATE_MACHINE_PERSIST", None)
+# This test checks persistence itself, against its own in-memory database (set up
+# below), so it turns saving on; every other test script has it off by default.
+os.environ["STATE_MACHINE_PERSIST"] = "on"
 os.environ.pop("STATE_MACHINE_ENFORCE", None)
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
@@ -218,6 +220,6 @@ with SessionLocal() as db:
     make_upload(db, "failed")
     db.commit()
 check(persist.pending_count() == 0, "STATE_MACHINE_PERSIST=off: nothing buffered")
-os.environ.pop("STATE_MACHINE_PERSIST")
+os.environ["STATE_MACHINE_PERSIST"] = "on"
 
 print("\nall state machine issue log checks passed")

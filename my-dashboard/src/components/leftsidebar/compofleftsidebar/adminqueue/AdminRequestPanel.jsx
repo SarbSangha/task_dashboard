@@ -22,6 +22,7 @@ import AdminClientsTab from './AdminClientsTab';
 import AdminToolRenewalsTab from './AdminToolRenewalsTab';
 import AdminCreditPricingTab from './AdminCreditPricingTab';
 import AdminLifecycleIssuesTab from './AdminLifecycleIssuesTab';
+import AdminServerErrorsTab from './AdminServerErrorsTab';
 import AdminExtensionVersionsTab from './AdminExtensionVersionsTab';
 import UserDetailDrawer from './UserDetailDrawer';
 import './AdminRequestPanel.css';
@@ -39,6 +40,7 @@ const TABS = [
   { id: 'renewals',  label: 'Tool Renewals' },
   { id: 'pricing',   label: 'Credit Pricing' },
   { id: 'lifecycle', label: 'Lifecycle Issues' },
+  { id: 'servererrors', label: 'Server Errors' },
   { id: 'extension', label: 'Extension Versions' },
 ];
 
@@ -63,6 +65,7 @@ const HEADER_SEARCH_PLACEHOLDERS = {
   clients: 'Search clients…',
   renewals: 'Search tools…',
   lifecycle: 'Search lifecycle, status or code…',
+  servererrors: 'Search endpoint, error, code line or ERR- reference…',
   extension: 'Search user, version or browser…',
 };
 
@@ -344,10 +347,11 @@ const AdminRequestPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) =
                   loading={loading}
                   formatDateTime={fmt}
                   onReview={async (requestId, approve) => {
-                    const notes = (await showPrompt(
+                    const notes = await showPrompt(
                       approve ? 'Approval note (optional):' : 'Reason for rejection (required):',
                       { title: approve ? 'Approve Request' : 'Reject Request', defaultValue: '' },
-                    )) ?? '';
+                    );
+                    if (notes === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
                     if (!approve && !notes.trim()) { setMessage('Rejection reason is required.'); return; }
                     try { await authAPI.reviewAdminRequest(requestId, approve, notes); await reload(); }
                     catch (e) { setMessage(e?.response?.data?.detail || 'Failed to review request'); }
@@ -414,6 +418,7 @@ const AdminRequestPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) =
               {activeTab === 'pricing' && <AdminCreditPricingTab />}
 
               {activeTab === 'lifecycle' && <AdminLifecycleIssuesTab search={search} />}
+              {activeTab === 'servererrors' && <AdminServerErrorsTab search={search} />}
 
               {activeTab === 'extension' && <AdminExtensionVersionsTab search={search} />}
             </div>

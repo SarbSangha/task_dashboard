@@ -1,0 +1,99 @@
+{
+  "01-tasks-a": [
+    "BUG-003",
+    "BUG-004",
+    "BUG-016",
+    "BUG-017",
+    "BUG-018",
+    "BUG-020",
+    "BUG-028",
+    "CHK-001",
+    "MNT-004"
+  ],
+  "02-tasks-b": [
+    "PERF-009",
+    "SEC-012",
+    "SEC-013",
+    "SEC-035",
+    "SEC-054",
+    "SEC-055",
+    "SEC-056",
+    "SEC-065"
+  ],
+  "03-auth": [
+    "SEC-002",
+    "CHK-002",
+    "SEC-017",
+    "SEC-018",
+    "BUG-006",
+    "SEC-041",
+    "SEC-042",
+    "ARCH-008",
+    "SEC-047",
+    "MNT-002",
+    "BUG-021"
+  ],
+  "04-core-infra": [
+    "ARCH-001",
+    "ARCH-002",
+    "LEAK-001",
+    "REL-003",
+    "SEC-016",
+    "ARCH-004",
+    "LEAK-003",
+    "REL-006",
+    "SEC-040",
+    "SEC-043",
+    "MNT-006"
+  ],
+  "05-files-reports": [
+    "SEC-005",
+    "SEC-006",
+    "SEC-007",
+    "BUG-015",
+    "SEC-031",
+    "LEAK-008",
+    "SEC-052",
+    "BUG-029",
+    "SEC-066",
+    "SEC-067",
+    "PERF-012"
+  ],
+  "06-tools-capture-ext": [
+    "SEC-001",
+    "SEC-003",
+    "SEC-004",
+    "BUG-001",
+    "SEC-009",
+    "SEC-010",
+    "LEAK-002",
+    "SEC-025",
+    "SEC-028",
+    "SEC-029",
+    "SEC-044",
+    "SEC-062"
+  ],
+  "07-messaging-frontend": [
+    "SEC-014",
+    "SEC-015",
+    "PERF-002",
+    "BUG-011",
+    "PERF-003",
+    "BUG-012",
+    "PERF-004",
+    "PERF-006",
+    "REL-008",
+    "BUG-023",
+    "LEAK-010",
+    "BUG-024"
+  ],
+  "08-ui-misc": [
+    "SEC-038",
+    "SEC-053",
+    "BUG-025",
+    "LEAK-011",
+    "REL-009",
+    "PERF-011",
+    "SEC-064"
+  ]
+}

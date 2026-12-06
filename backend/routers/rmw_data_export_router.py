@@ -14,19 +14,23 @@ access, every other tool's capture API is admin-only, so its export is too.
 from __future__ import annotations
 
 import io
+import os
 import re
+import threading
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
+from utils.http_headers import content_disposition  # round 11 (SEC-R11-B1-01 / BUG-R11-B6-09)
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from sqlalchemy import Text, cast, func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from database_config import get_operational_db
 from models_new import GenerationProject, GenerationRecord, User
@@ -111,7 +115,9 @@ def _kling_meta(record) -> dict:
 
 
 def _kling_account(record):
-    return _kling_meta(record).get("klingAccountLabel")
+    # Round 11 (BUG-R11-B3-07s): client metadata - only a text label counts.
+    label = _kling_meta(record).get("klingAccountLabel")
+    return label.strip() or None if isinstance(label, str) else None
 
 
 def _kling_output(record):
@@ -641,9 +647,13 @@ def _parse_date(value: Optional[str], name: str) -> Optional[date]:
     if not value:
         return None
     try:
-        return date.fromisoformat(value)
+        parsed = date.fromisoformat(value)
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid {name}: use YYYY-MM-DD")
+    # Round 9 (BUG-B3-09): 9999-12-31 + 1 day / 0001-01-01 - IST overflowed (500).
+    if not 2000 <= parsed.year <= 2100:
+        raise HTTPException(status_code=400, detail=f"Invalid {name}: pick a date between 2000 and 2100")
+    return parsed
 
 
 def _parse_number(value: Optional[str], name: str) -> Optional[float]:
@@ -809,14 +819,86 @@ def _time_expr(spec: SheetSpec):
     return cols[0] if len(cols) == 1 else func.coalesce(*cols)
 
 
+_WRITER_FUNCS = ("_write_data_sheet", "_write_summary", "_write_employee_sheet", "_build_workbook", "_query_rows")
+_HEAVY_CACHE: dict = {}
+
+
+def _code_names(fn, seen: set) -> set:
+    """Attribute / global names a function (and the module helpers it calls) reads."""
+    names: set = set()
+    stack = [getattr(fn, "__code__", None)]
+    while stack:
+        code = stack.pop()
+        if code is None or id(code) in seen:
+            continue
+        seen.add(id(code))
+        names.update(code.co_names)
+        for const in code.co_consts:
+            if hasattr(const, "co_names"):
+                stack.append(const)
+        for name in code.co_names:
+            helper = globals().get(name)
+            if callable(helper) and getattr(helper, "__module__", None) == __name__ and hasattr(helper, "__code__"):
+                stack.append(helper.__code__)
+    return names
+
+
+def _unused_heavy_columns(spec: SheetSpec) -> tuple:
+    """Round 9 (PERF-B3-01): JSON / Text columns of the sheet's model that nothing in
+    the export reads (raw capture payloads, ledgers, admin edits...). Found by walking
+    the column getters and writer code, so deferring them never causes a lazy load
+    per row; a column whose name appears in any of that code is still loaded."""
+    cached = _HEAVY_CACHE.get(spec.title, {}).get(spec.model)
+    if cached is not None:
+        return cached
+    from sqlalchemy import JSON as _JSON, Text as _Text
+
+    used: set = set()
+    seen: set = set()
+    for col in spec.columns:
+        used.update(part for part in (col.attr or "").split("|") if part)
+        if col.getter:
+            used |= _code_names(col.getter, seen)
+    for attr in (spec.owner_attr, spec.status_attr, spec.credits_attr, spec.archived_attr, *spec.time_attrs, *spec.search_attrs):
+        if attr:
+            used.add(attr)
+    for fn in (spec.credits_getter, spec.base_filter, *[b[1] for b in spec.breakdowns if isinstance(b, tuple) and len(b) > 1]):
+        if callable(fn):
+            used |= _code_names(fn, seen)
+    for name in _WRITER_FUNCS:
+        if name in globals():
+            used |= _code_names(globals()[name], seen)
+    for fd in _sheet_filters(spec):  # summary breakdowns read filter attrs via getattr
+        used.add(fd.attr)
+    for name in list(used):  # a model @property reads other columns
+        attr = getattr(spec.model, name, None)
+        if isinstance(attr, property) and attr.fget is not None:
+            used |= set(attr.fget.__code__.co_names)
+    heavy = tuple(
+        column.name
+        for column in spec.model.__table__.columns
+        if not column.primary_key
+        and (isinstance(column.type, (_JSON, _Text)) or "JSON" in column.type.__class__.__name__)
+        and column.name not in used
+        and hasattr(spec.model, column.name)
+    )
+    _HEAVY_CACHE.setdefault(spec.title, {})[spec.model] = heavy
+    return heavy
+
+
 def _query_rows(db: Session, spec: SheetSpec, q: Optional[str], date_from: Optional[date], date_to: Optional[date],
-                extra_filter: Optional[Callable[[Any], Any]] = None):
+                extra_filter: Optional[Callable[[Any], Any]] = None, max_rows: Optional[int] = None):
     model = spec.model
     owner_col = getattr(model, spec.owner_attr) if spec.owner_attr else None
     entities = [model]
     if owner_col is not None:
         entities.append(User)
     query = db.query(*entities)
+    if owner_col is not None:
+        query = query.options(defer(User.avatar))  # round 9 (PERF-B3-01): never the base64 avatar per row
+    heavy = _unused_heavy_columns(spec)
+    if heavy:
+        query = query.options(*[defer(getattr(model, name)) for name in heavy])
     if owner_col is not None:
         query = query.outerjoin(User, owner_col == User.id)
     if spec.base_filter:
@@ -841,9 +923,10 @@ def _query_rows(db: Session, spec: SheetSpec, q: Optional[str], date_from: Optio
             query = query.filter(or_(*clauses))
 
     query = query.order_by(time_col.desc().nullslast(), model.id.desc())
-    rows = query.limit(MAX_ROWS_PER_SHEET + 1).all()
-    truncated = len(rows) > MAX_ROWS_PER_SHEET
-    rows = rows[:MAX_ROWS_PER_SHEET]
+    cap = min(MAX_ROWS_PER_SHEET, max_rows) if max_rows is not None else MAX_ROWS_PER_SHEET
+    rows = query.limit(cap + 1).all()
+    truncated = len(rows) > cap
+    rows = rows[:cap]
     if owner_col is None:
         rows = [(row, None) for row in rows]
     return rows, truncated
@@ -872,8 +955,30 @@ def _write_data_sheet(ws, spec: SheetSpec, rows, project_names: dict[int, str]):
     ]
     data_cols = list(spec.columns) + filter_cols
     columns = [Col("Date (IST)", kind="datetime", width=19)] + owner_headers + data_cols + [Col("Record ID", "id", "number", 10)]
-    ws.append([c.header for c in columns])
-    _style_header(ws, 1, len(columns))
+    # Round 10 (PERF-B3-01): ws is a WRITE-ONLY sheet - rows stream to a temp file, so
+    # widths / freeze / filter are set first and each cell is styled as it is written.
+    from utils.xlsx_stream import cell as _cell
+
+    for index, col in enumerate(columns, start=1):
+        ws.column_dimensions[get_column_letter(index)].width = col.width
+    ws.freeze_panes = "B2"
+    if rows:
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{len(rows) + 1}"
+    ws.row_dimensions[1].height = 22
+    header_alignment = Alignment(vertical="center", wrap_text=True)
+    ws.append([_cell(ws, c.header, font=HEADER_FONT, fill=BRAND_FILL, alignment=header_alignment) for c in columns])
+    wrap_top = Alignment(wrap_text=True, vertical="top")
+
+    def styled(col, value):
+        if col.kind == "datetime":
+            return _cell(ws, value, number_format="dd mmm yyyy, hh:mm")
+        if col.kind == "long":
+            return _cell(ws, value, alignment=wrap_top)
+        if col.kind == "number":
+            return _cell(ws, value, number_format=_number_format(value))
+        if col.kind == "url" and isinstance(value, str) and value.startswith(("http://", "https://")):
+            return _cell(ws, value, hyperlink=value, style="Hyperlink")
+        return _cell(ws, value)
 
     for record, owner in rows:
         values = [_to_ist_naive(_first_value(record, "|".join(spec.time_attrs)))]
@@ -894,29 +999,7 @@ def _write_data_sheet(ws, spec: SheetSpec, rows, project_names: dict[int, str]):
                 value = "Yes" if value else "No"
             values.append(_clean(_to_ist_naive(value)))
         values.append(record.id)
-        ws.append(values)
-
-    for index, col in enumerate(columns, start=1):
-        letter = get_column_letter(index)
-        ws.column_dimensions[letter].width = col.width
-        if col.kind == "datetime":
-            for cell in ws[letter][1:]:
-                cell.number_format = "dd mmm yyyy, hh:mm"
-        elif col.kind == "long":
-            for cell in ws[letter][1:]:
-                cell.alignment = Alignment(wrap_text=True, vertical="top")
-        elif col.kind == "number":
-            for cell in ws[letter][1:]:
-                cell.number_format = _number_format(cell.value)
-        elif col.kind == "url":
-            for cell in ws[letter][1:]:
-                if isinstance(cell.value, str) and cell.value.startswith(("http://", "https://")):
-                    cell.hyperlink = cell.value
-                    cell.style = "Hyperlink"
-
-    ws.freeze_panes = "B2"
-    if rows:
-        ws.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{len(rows) + 1}"
+        ws.append([styled(col, value) for col, value in zip(columns, values)])
 
 
 def _number_format(value) -> str:
@@ -991,7 +1074,7 @@ def _write_summary(ws, tool: ToolSpec, sheet_results, *, generated_by: User, fil
         if spec.credits_getter or spec.credits_attr:
             getter = spec.credits_getter or (lambda r, a=spec.credits_attr: getattr(r, a, None))
             credits = round(sum(float(getter(record) or 0) for record, _ in rows), 2)
-        note = f"Capped at {MAX_ROWS_PER_SHEET:,} rows" if truncated else ""
+        note = _cap_note(rows, truncated)
         totals.append([spec.title, len(rows), credits if credits is not None else "—", note])
     row = _write_table(ws, row, "Totals", ["Sheet", "Records", "Credits / cost", "Note"], totals)
 
@@ -1107,7 +1190,7 @@ def _write_employee_sheet(ws, tool: ToolSpec, sheet_results):
 
         title = spec.title if len(sheet_results) > 1 else f"{tool.label} {spec.title.lower()} by employee"
         if truncated:
-            title += f" (first {MAX_ROWS_PER_SHEET:,} records)"
+            title += f" (first {len(rows):,} records)"
         header_row = row + 1
         end_row = _write_table(ws, row, title, headers, table)
 
@@ -1151,37 +1234,112 @@ def _range_label(date_from: Optional[date], date_to: Optional[date]) -> str:
     return "All time"
 
 
+def _cap_note(rows, truncated: bool) -> str:
+    """Round 9 (PERF-B3-01): the real cut point - a sheet can be cut by the
+    50,000-per-sheet cap or by the workbook-wide row budget."""
+    if not truncated:
+        return ""
+    if not rows:
+        return "Not included - the export's row limit was reached; narrow the dates or filters"
+    return f"Capped at {len(rows):,} rows - narrow the dates or filters for the rest"
+
+
 def _build_workbook(db: Session, tool: ToolSpec, current_user: User, q, date_from, date_to,
                     extra_filter=None, applied_filters: Optional[list[str]] = None,
                     include=None) -> bytes:
-    """extra_filter(query, spec) narrows each sheet; include(spec) picks sheets."""
-    workbook = Workbook()
-    summary = workbook.active
-    sheet_results = []
-    for spec in tool.sheets:
-        if include is not None and not include(spec):
-            continue
-        sheet_filter = (lambda query, spec=spec: extra_filter(query, spec)) if extra_filter else None
-        rows, truncated = _query_rows(db, spec, q, date_from, date_to, sheet_filter)
-        project_names = {}
-        if spec.model is GenerationRecord:
-            ids = {getattr(record, "project_id", None) for record, _ in rows} - {None}
-            if ids:
-                project_names = dict(
-                    db.query(GenerationProject.id, GenerationProject.name).filter(GenerationProject.id.in_(ids)).all()
-                )
-        _write_data_sheet(workbook.create_sheet(spec.title), spec, rows, project_names)
-        sheet_results.append((spec, rows, truncated))
+    """extra_filter(query, spec) narrows each sheet; include(spec) picks sheets.
 
-    _write_summary(
-        summary, tool, sheet_results, generated_by=current_user,
-        filters={"q": (q or "").strip(), "range_label": _range_label(date_from, date_to), "applied": applied_filters},
-    )
-    if any(spec.owner_attr is not None for spec, _, _ in sheet_results):
-        _write_employee_sheet(workbook.create_sheet("By employee", 1), tool, sheet_results)
-    buffer = io.BytesIO()
-    workbook.save(buffer)
-    return excel_safe(buffer.getvalue())
+    Round 10 (PERF-B3-01): a WRITE-ONLY (streaming) workbook - the data sheets'
+    rows go to temp files instead of living as openpyxl cell objects. The small
+    Summary / By employee sheets are built as before in a scratch workbook and
+    copied in (utils.xlsx_stream.copy_sheet_into); sheet order is unchanged."""
+    from utils.xlsx_stream import copy_sheet_into, discard, stream_workbook
+
+    workbook = stream_workbook()
+    try:
+        summary_out = workbook.create_sheet("Summary")
+        included = [spec for spec in tool.sheets if include is None or include(spec)]
+        employee_out = (
+            workbook.create_sheet("By employee") if any(spec.owner_attr is not None for spec in included) else None
+        )
+        sheet_results = []
+        # Round 9 (PERF-B3-01): one row budget for the whole workbook, not 50,000 per
+        # sheet for every sheet (all held as ORM rows + a full openpyxl workbook).
+        budget = max(1, int(os.getenv("RMW_EXPORT_MAX_TOTAL_ROWS") or 150_000))
+        for spec in tool.sheets:
+            if include is not None and not include(spec):
+                continue
+            sheet_filter = (lambda query, spec=spec: extra_filter(query, spec)) if extra_filter else None
+            rows, truncated = _query_rows(db, spec, q, date_from, date_to, sheet_filter, max_rows=max(budget, 0))
+            budget -= len(rows)
+            project_names = {}
+            if spec.model is GenerationRecord:
+                ids = {getattr(record, "project_id", None) for record, _ in rows} - {None}
+                if ids:
+                    project_names = dict(
+                        db.query(GenerationProject.id, GenerationProject.name).filter(GenerationProject.id.in_(ids)).all()
+                    )
+            _write_data_sheet(workbook.create_sheet(spec.title), spec, rows, project_names)
+            sheet_results.append((spec, rows, truncated))
+
+        scratch = Workbook()  # the small layout sheets, copied into the streaming workbook
+        summary = scratch.active
+        _write_summary(
+            summary, tool, sheet_results, generated_by=current_user,
+            filters={"q": (q or "").strip(), "range_label": _range_label(date_from, date_to), "applied": applied_filters},
+        )
+        copy_sheet_into(summary, summary_out)
+        if employee_out is not None:
+            employee = scratch.create_sheet("By employee")
+            _write_employee_sheet(employee, tool, sheet_results)
+            copy_sheet_into(employee, employee_out)
+        # SEC-031: every cell written above went through the per-cell formula guard
+        # (utils.xlsx_stream); neutralize_formulas skips write-only sheets (kept as the
+        # standard last step before every save - tests check it is there).
+        buffer = io.BytesIO()
+        from utils.xlsx_safe import neutralize_formulas
+        neutralize_formulas(workbook)
+        workbook.save(buffer)
+        return excel_safe(buffer.getvalue())
+    except BaseException:
+        discard(workbook)  # no half-written temp files left behind
+        raise
+
+
+# Round 9 (PERF-B3-01): workbooks are built fully in memory, so only
+# RMW_EXPORT_MAX_CONCURRENT (default 1) run at once per worker; the next one
+# waits up to 30 s, then gets "busy, retry" instead of stacking up.
+_EXPORT_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("RMW_EXPORT_MAX_CONCURRENT") or 1)))
+
+
+@contextmanager
+def _export_slot(wait_seconds: float = 30, db: Optional[Session] = None):
+    # Round 11 (ARCH-R11-06): the wait below and the build both hold a request thread, so
+    # they count against the shared slow-work bulkhead (503 at once when it is full).
+    from utils.bulkhead import slow_work
+
+    with slow_work("export"):
+        with _export_slot_inner(wait_seconds, db):
+            yield
+
+
+@contextmanager
+def _export_slot_inner(wait_seconds: float, db: Optional[Session]):
+    # Round 11 (PERF-R11-A-01): when the slot is busy, give the request's pooled connection
+    # back BEFORE waiting (up to 30 s) - a few queued exports used to pin connections every
+    # other request needs. The session reconnects for the build once the slot is ours.
+    acquired = _EXPORT_SLOTS.acquire(blocking=False)
+    if not acquired:
+        if db is not None:
+            db.rollback()
+        acquired = _EXPORT_SLOTS.acquire(timeout=wait_seconds)
+    if not acquired:
+        raise HTTPException(status_code=503, detail="Another data export is running - please try again in a moment",
+                            headers={"Retry-After": "10"})
+    try:
+        yield
+    finally:
+        _EXPORT_SLOTS.release()
 
 
 def _export_response(content: bytes, tool: ToolSpec, date_from, date_to) -> StreamingResponse:
@@ -1195,7 +1353,7 @@ def _export_response(content: bytes, tool: ToolSpec, date_from, date_to) -> Stre
         io.BytesIO(content),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": content_disposition(filename),
             "Access-Control-Expose-Headers": "Content-Disposition",
             "Cache-Control": "no-store",
         },
@@ -1231,17 +1389,39 @@ def export_kling(
 ):
     """Takes exactly the Kling tab's filters (KlingFilterParams), so an export
     matches what the tab shows."""
-    tool = TOOLS["kling"]
+    is_admin = bool(getattr(current_user, "is_admin", False) or has_any_role(current_user, {"admin", "super_admin"}))
+    tool = TOOLS["kling"] if is_admin else _kling_tool_without_accounts()
+    if not is_admin:
+        # The Kling account is the company login email (SEC-B3-07): RMW Data grant holders
+        # who are not admins get no account column / sheet, and can't filter or search by it.
+        filters.account = None
 
     def kling_filter(query, _spec=None):
         query = query.outerjoin(GenerationProject, GenerationRecord.project_id == GenerationProject.id)
-        return apply_kling_filters(query, filters)
+        return apply_kling_filters(query, filters, account_search=is_admin)
 
-    content = _build_workbook(
-        db, tool, current_user, None, None, None,
-        extra_filter=kling_filter, applied_filters=filters.describe(db),
-    )
+    with _export_slot(db=db):
+        content = _build_workbook(
+            db, tool, current_user, None, None, None,
+            extra_filter=kling_filter, applied_filters=filters.describe(db),
+        )
     return _export_response(content, tool, filters.date_from, filters.date_to)
+
+
+def _kling_tool_without_accounts() -> ToolSpec:
+    """The Kling workbook for non-admins (user decision 2026-11-30, SEC-B3-07): the same
+    sheets minus the "Kling account" column and the "By Kling account" summary table -
+    the account label is usually the company Kling login email."""
+    tool = TOOLS["kling"]
+    sheets = tuple(
+        replace(
+            sheet,
+            columns=tuple(col for col in sheet.columns if col.header != "Kling account"),
+            breakdowns=tuple(b for b in sheet.breakdowns if b[0] != "By Kling account"),
+        )
+        for sheet in tool.sheets
+    )
+    return replace(tool, sheets=sheets)
 
 
 def _admin_tool(tool_key: str) -> ToolSpec:
@@ -1615,10 +1795,11 @@ def export_tool(
 ):
     tool = _admin_tool(tool_key)
     f = parse_tool_filters(request, tool)
-    content = _build_workbook(
-        db, tool, current_user, f.q, f.date_from, f.date_to,
-        extra_filter=lambda query, spec: apply_tool_filters(query, spec, f),
-        applied_filters=f.describe(db, tool),
-        include=f.includes,
-    )
+    with _export_slot(db=db):
+        content = _build_workbook(
+            db, tool, current_user, f.q, f.date_from, f.date_to,
+            extra_filter=lambda query, spec: apply_tool_filters(query, spec, f),
+            applied_filters=f.describe(db, tool),
+            include=f.includes,
+        )
     return _export_response(content, tool, f.date_from, f.date_to)

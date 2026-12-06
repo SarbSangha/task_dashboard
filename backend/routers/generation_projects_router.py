@@ -9,7 +9,8 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from database_config import get_operational_db
-from utils.avatar_urls import avatar_url
+from utils.generation_visibility import generation_payload  # round 11 (SEC-R11-B3-01)
+from utils.avatar_urls import avatar_url, user_avatar_url
 from models_new import GenerationProject, GenerationProjectEvent, GenerationRecord, User
 from utils.generation_events import record_generation_project_event
 from utils.permissions import require_user
@@ -121,7 +122,7 @@ def _serialize_project_with_counts(project: GenerationProject, generation_count:
 def _serialize_project_with_owner(project: GenerationProject, owner: Optional[User], generation_count: int) -> dict:
     payload = _serialize_project_with_counts(project, generation_count)
     payload["ownerName"] = owner.name if owner else None
-    payload["ownerAvatar"] = avatar_url(owner.avatar) if owner else None
+    payload["ownerAvatar"] = user_avatar_url(owner) if owner else None
     payload["ownerDepartment"] = owner.department if owner else None
     return payload
 
@@ -328,7 +329,7 @@ def list_generation_project_generations(
     )
     return {
         "success": True,
-        "data": [generation.to_dict() for generation in generations],
+        "data": [generation_payload(generation, current_user) for generation in generations],
         "pagination": {
             "limit": resolved_limit,
             "offset": resolved_offset,
@@ -374,9 +375,9 @@ def list_generation_project_generations_directory(
         "success": True,
         "data": [
             {
-                **generation.to_dict(),
+                **generation_payload(generation, current_user),
                 "ownerName": generation_owner.name if generation_owner else None,
-                "ownerAvatar": avatar_url(generation_owner.avatar) if generation_owner else None,
+                "ownerAvatar": user_avatar_url(generation_owner) if generation_owner else None,
             }
             for generation, generation_owner in rows
         ],
@@ -443,7 +444,7 @@ def assign_generation_to_project(
     db.refresh(generation)
     return {
         "success": True,
-        "data": generation.to_dict(),
+        "data": generation_payload(generation, current_user),
     }
 
 
@@ -480,7 +481,7 @@ def remove_generation_from_project(
     db.refresh(generation)
     return {
         "success": True,
-        "data": generation.to_dict(),
+        "data": generation_payload(generation, current_user),
     }
 
 
@@ -513,7 +514,7 @@ def get_generation_project_timeline(
             {
                 **event.to_dict(),
                 "actorName": actor.name if actor else None,
-                "actorAvatar": avatar_url(actor.avatar) if actor else None,
+                "actorAvatar": user_avatar_url(actor) if actor else None,
             }
             for event, actor in rows
         ],

@@ -6,6 +6,7 @@ import DeveloperToolsDrawer from './DeveloperToolsDrawer';
 import ChatGptConversationsByPerson from './ChatGptConversationsByPerson';
 import { normalizeApiError } from './chatgptCaptureUtils';
 import '../ChatGptCaptureCenterTab.css';
+import { whenVisible } from '../../../../../../utils/visiblePoll'; // PERF-010 (round 10)
 
 const METRICS_REFRESH_MS = 20000;
 
@@ -56,7 +57,7 @@ export default function ChatGptExplorerBody({ breadcrumbPrefix = ['ChatGPT'] }) 
   useEffect(() => {
     if (!isAdmin) return undefined;
     fetchMetrics();
-    const timer = window.setInterval(() => fetchMetrics({ silent: true }), METRICS_REFRESH_MS);
+    const timer = window.setInterval(whenVisible(() => fetchMetrics({ silent: true })), METRICS_REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [fetchMetrics, isAdmin]);
 

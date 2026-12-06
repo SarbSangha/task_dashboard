@@ -3,8 +3,9 @@
 const vscode = require('vscode');
 const os = require('os');
 const fs = require('fs');
+const { computeSinceMs } = require('./lib/syncWindow');
 const claudeSetup = require('./lib/claudeSetup');
-const { defaultDbPath, openDb, readAuth, readPrompts, fetchUsageEvents } = require('./lib/collector');
+const { defaultDbPath, collectLocal, fetchUsageEvents } = require('./lib/collector');
 
 const DAY = 24 * 60 * 60 * 1000;
 let timer = null;
@@ -125,19 +126,18 @@ async function sync(context, { manual = false } = {}) {
 }
 
 async function syncWith(context, c, dash, manual) {
-  let db;
   try {
     const lastSync = context.globalState.get('lastSyncMs');
-    let sinceMs = Date.now() - (lastSync ? c.lookbackDays : c.firstSyncDays) * DAY;
+    // Round 11 (BUG-R11-E-07): from the last successful sync (minus a margin), not a fixed 3 days.
+    let sinceMs = computeSinceMs(Date.now(), lastSync, c);
     // After an admin switched this computer to another person, earlier
     // prompts were (or should have been) sent as the previous person.
     if (dash && dash.sendFromMs) sinceMs = Math.max(sinceMs, dash.sendFromMs);
 
-    db = await openDb(c.dbPath);
-    const auth = readAuth(db);
-    const prompts = readPrompts(db, { sinceMs, includeText: c.sendPromptText, maxTextChars: c.maxPromptChars });
-    db.close(); db = null;
-    log(`Read ${prompts.length} prompts from local Cursor history (${c.dbPath}).`);
+    // Round 11 (PERF-R11-A-02): read on a worker thread - the editor never waits on the scan.
+    const { auth, prompts, engine, worker } = await collectLocal(
+      c.dbPath, { sinceMs, includeText: c.sendPromptText, maxTextChars: c.maxPromptChars });
+    log(`Read ${prompts.length} prompts from local Cursor history (${c.dbPath}, ${engine}${worker ? ', worker thread' : ''}).`);
 
     let events = [];
     let usageError = null;
@@ -209,8 +209,6 @@ async function syncWith(context, c, dash, manual) {
       setStatus('$(warning) Tracker', `Sync failed: ${e.message}`, 'cursorTracker.showLog');
       if (manual) vscode.window.showErrorMessage(`Cursor Tracker: ${e.message}`);
     }
-  } finally {
-    if (db) try { db.close(); } catch {}
   }
 }
 

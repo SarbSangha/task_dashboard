@@ -112,11 +112,29 @@ r = row()
 apply(r, 70, 0, 0, device="bad id!", ts=T0)
 check("invalid device id -> legacy key", list(r.device_counters_json) == [LEGACY_DEVICE_KEY], r.device_counters_json)
 
-# 12. Per-value clamp at one day, and sum clamp at one day.
+# 12. Per-value clamp at one day, and sum clamp at one day (late in the day, so the
+#     round-10 elapsed-time budget below allows a near-full day per device).
+T_LATE = int(datetime(2026, 11, 13, 23, 58, tzinfo=timezone.utc).timestamp())
 r = row()
-apply(r, 10 ** 9, 0, 0, device=DEV_A, ts=T0)
-apply(r, 80_000, 0, 0, device=DEV_B, ts=T0 + 1)
+apply(r, 10 ** 9, 0, 0, device=DEV_A, ts=T_LATE)
+apply(r, 80_000, 0, 0, device=DEV_B, ts=T_LATE + 1)
 check("values and sums clamped to 24 h", r.active_time == DAY_SECONDS, r.active_time)
+
+# 15. SEC-033 (round 10): a browser can't claim more time than really passed.
+r = row()
+apply(r, DAY_SECONDS, 0, 0, ts=T0)  # 09:00 UTC: only 9 h of the day have passed
+check("first report capped at the time since the day began", r.active_time <= 9 * 3600 + 120, r.active_time)
+r = row()
+apply(r, 600, 0, 0, ts=T0)
+apply(r, 600 + 50_000, 0, 0, ts=T0 + 60)  # +50,000 s claimed one minute later
+check("growth capped at the server time since the last report", r.active_time <= 600 + 60 + 120, r.active_time)
+r = row()
+apply(r, 600, 100, 0, ts=T0)
+apply(r, 1200, 400, 0, ts=T0 + 3600)  # +900 s in an hour: normal use, untouched
+check("normal heartbeats are not scaled", (r.active_time, r.idle_time) == (1200, 400), (r.active_time, r.idle_time))
+r = row()
+apply(r, DAY_SECONDS, 0, 0, device=None, day=None, ts=T0)  # leaving device_id off
+check("no device id doesn't skip the budget (legacy key)", r.active_time <= 9 * 3600 + 120, r.active_time)
 
 # 13. Device cap: the 21st device falls back to the legacy key (JSON stays bounded).
 r = row()

@@ -38,6 +38,7 @@ from providers.flow.schemas import (
 from utils.permissions import require_admin
 
 router = APIRouter(prefix="/api/providers/flow", tags=["flow"])
+from utils.db_errors import is_transient_db_error  # round 9 fix-check
 logger = logging.getLogger("flow_router")
 
 DEFAULT_LIMIT = 50
@@ -142,30 +143,54 @@ def capture_events(
             credential_id = credential.id if credential else None
             resolution_cache[cache_key] = (current_user, credential_id, None)
 
-        outcome = ingest_capture_event(
-            db,
-            tool=tool,
-            credential_id=credential_id,
-            user=current_user,
-            event_type=item.event_type,
-            client_event_id=item.client_event_id,
-            creation_id=item.creation_id,
-            family_id=item.family_id,
-            payload=item.payload,
-            capture_version=item.capture_version,
-            extension_version=item.extension_version,
-            browser=item.browser,
-            tab_id=item.tab_id,
-            session_id=item.session_id,
-            extension_session_id=item.extension_session_id,
-            event_date=item.event_date,
-            task_id=item.linked_task_id,
-            client_id=item.linked_client_id,
-            ownership_confidence=_ownership_confidence(
-                is_reconciliation=item.is_reconciliation,
-                has_ticket=bool(item.usage_ticket or item.extension_ticket),
-            ),
-        )
+        # Round 9 (REL-B4-02): one bad event (e.g. an int too big for its column,
+        # a NUL byte JSONB can't store) used to 500 the whole 200-event batch;
+        # the extension retried it forever and its queue stayed blocked. Each
+        # event gets its own savepoint: a failure rolls back only that event
+        # (earlier events of the uncommitted chunk are kept) and is answered
+        # 'rejected', the other events still succeed - same as ChatGPT/Claude.
+        try:
+            with db.begin_nested():
+                outcome = ingest_capture_event(
+                    db,
+                    tool=tool,
+                    credential_id=credential_id,
+                    user=current_user,
+                    event_type=item.event_type,
+                    client_event_id=item.client_event_id,
+                    creation_id=item.creation_id,
+                    family_id=item.family_id,
+                    payload=item.payload,
+                    capture_version=item.capture_version,
+                    extension_version=item.extension_version,
+                    browser=item.browser,
+                    tab_id=item.tab_id,
+                    session_id=item.session_id,
+                    extension_session_id=item.extension_session_id,
+                    event_date=item.event_date,
+                    task_id=item.linked_task_id,
+                    client_id=item.linked_client_id,
+                    ownership_confidence=_ownership_confidence(
+                        is_reconciliation=item.is_reconciliation,
+                        has_ticket=bool(item.usage_ticket or item.extension_ticket),
+                    ),
+                )
+        except Exception as exc:
+            # Fix-check (round 9): a TRANSIENT database problem (lost connection,
+            # timeout, deadlock, aborted transaction) must fail the whole batch
+            # (500) so the extension retries it - 'rejected' events are dropped
+            # by the extension for good. Only a bad-data error rejects one event.
+            if is_transient_db_error(exc):
+                raise
+            logger.exception("flow capture event ingest failed, rejecting this event only client_event_id=%s", item.client_event_id)
+            results.append(
+                CaptureEventResult(
+                    client_event_id=item.client_event_id,
+                    status="rejected",
+                    reason="internal error while storing this event - see server logs",
+                )
+            )
+            continue
         if outcome.status == "created" and outcome.event is not None:
             newly_created_events.append(outcome.event)
         results.append(

@@ -8,6 +8,7 @@ import FilePreviewModal from '../../../common/FilePreviewModal';
 import TaskWorkflow from '../../../taskWorkflow/TaskWorkflow';
 import './CompanyMemberPreview.css';
 
+import { safeHref } from '../../../../utils/safeUrl';
 const NAV_ITEMS = [
   { id: 'inbox', label: 'Inbox', group: 'functional', description: 'Tasks assigned to this employee.' },
   { id: 'outbox', label: 'Outbox', group: 'functional', description: 'Tasks created or submitted by this employee.' },
@@ -496,7 +497,7 @@ function TaskArtifactsSection({ title, items, type = 'files', onPreviewFile }) {
             return (
               <a
                 key={`${title}-${href}-${index}`}
-                href={href}
+                href={safeHref(href)}
                 target="_blank"
                 rel="noreferrer"
                 className="company-member-preview-link-item"
@@ -525,7 +526,7 @@ function TaskArtifactsSection({ title, items, type = 'files', onPreviewFile }) {
                   </button>
                 )}
                 {hasPreview && (
-                  <a href={downloadHref}>
+                  <a href={safeHref(downloadHref)}>
                     Download
                   </a>
                 )}

@@ -18,7 +18,7 @@ os.environ.setdefault("DATABASE_URL", "postgresql://placeholder:placeholder@loca
 os.environ.setdefault("ARCHIVE_DATABASE_URL", os.environ["DATABASE_URL"])
 
 from models_new import (  # noqa: E402
-    Base, ContentRequest, TrackedSheet, TrackedSheetMember, User, UserFeatureAccess, UserRole,
+    Base, ContentRequest, SheetActivity, TrackedSheet, TrackedSheetMember, User, UserFeatureAccess, UserRole,
 )
 from routers import sheets_router as R  # noqa: E402
 from services.feature_access_service import FEATURE_SHEETS_ADD, set_feature_access  # noqa: E402
@@ -28,6 +28,7 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base.metadata.create_all(bind=engine, tables=[
     User.__table__, UserRole.__table__, UserFeatureAccess.__table__,
     TrackedSheet.__table__, TrackedSheetMember.__table__, ContentRequest.__table__,
+    SheetActivity.__table__,  # round 10 (SEC-060): creating a sheet checks for tracked edit history
 ])
 
 # Creating a sheet polls Google right away; not here.

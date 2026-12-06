@@ -118,9 +118,22 @@ export function startDriveUpload({ file, uploadUrl, chunkSize, onProgress }) {
         return parseFile(res.text);
       }
       if (res.status === 308) {
-        offset = nextOffsetFromRange(res.range) ?? end;
-        retries = 0;
+        // Round 9 (BUG-F1-07): a 308 WITHOUT a Range header means Drive stored no
+        // bytes yet - it used to be read as "the whole chunk landed" (a corrupt file).
+        // Retries reset only when the offset really moved; a stuck offset counts
+        // against MAX_RETRIES with backoff instead of looping forever.
+        const confirmed = nextOffsetFromRange(res.range) ?? 0;
+        if (confirmed > offset) {
+          offset = confirmed;
+          retries = 0;
+          report(offset);
+          continue;
+        }
+        if (retries >= MAX_RETRIES) throw new Error('Google Drive is not accepting the upload - please try again.');
+        retries += 1;
+        offset = confirmed;
         report(offset);
+        await sleep(BASE_BACKOFF_MS * 2 ** (retries - 1), signal);
         continue;
       }
       if (res.status === 404 || res.status === 410) throw new UploadSessionExpiredError();

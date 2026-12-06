@@ -154,6 +154,30 @@ async function run() {
   check('a page-captured video alone is not identity',
     hasIdentity({}, { metadata: { mediaAssets: [{ url: VIDEO('replayed'), source: 'mediasource_upload' }] } }) === false);
 
+  // 2026-11-25: a history row first seen while the job still renders often
+  // already carries an image (cover/first frame, a temp.jpg placeholder, or a
+  // lip-sync job's audio). That early row must not block the finished row
+  // carrying the video - it used to share the 'with_media' dedupe key, so the
+  // video was dropped and the card stayed on the image (~1 card in 10).
+  const report = sandbox.reportAssetHistoryDiscoveryRow;
+  const row = (mediaAssets) => ({ taskId: '324599999900001', createTime: 1795000000000, taskType: 'm2v_img2video_hq', mediaAssets });
+  const cover = { url: 'https://s15-kling.klingai.com/kimg/EMXN1y8qQAoGdXBsb2Fk.origin?x-kcdn-pid=112372', assetType: 'media', assetRole: 'output', source: 'asset_history_works' };
+  const audio = { url: 'https://v15-kling.klingai.com/bs2/upload-ylab-stunt-sgp/minimax_tts/abc/audio.mp3', assetType: 'media', assetRole: 'output', source: 'asset_history_works' };
+  const video = { url: VIDEO('finished-hq'), assetType: 'video', assetRole: 'output', source: 'asset_history_works' };
+  check('rendering row with only a cover image is reported', report(row([cover]), {}) === 'reported');
+  check('the same image-only row again is a duplicate', report(row([cover]), {}) === 'duplicate');
+  check('the finished row with the video is NOT dropped as a duplicate', report(row([cover, video]), {}) === 'reported');
+  check('the finished row again is a duplicate', report(row([cover, video]), {}) === 'duplicate');
+  const lipSync = (mediaAssets) => ({ taskId: '324599999900002', createTime: 1795000000001, mediaAssets });
+  check('lip-sync row with only its audio track is reported', report(lipSync([audio]), {}) === 'reported');
+  check('lip-sync row once its video exists is reported too', report(lipSync([audio, { ...video, url: VIDEO('lipsync') }]), {}) === 'reported');
+  // History rows often name the finished video only as renditions - no .mp4,
+  // typed "media" - which must still count as the video.
+  const rendition = { url: 'https://v15-kling.klingai.com/bs2/upload-ylab-stunt-sgp/3f77_068e-VS7sSvd2-kling_720p_hd_v2_9ae10b40?x-kcdn-pid=112372', assetType: 'media', assetRole: 'output', source: 'asset_history_works' };
+  const motion = (mediaAssets) => ({ taskId: '324599999900003', createTime: 1795000000002, mediaAssets });
+  check('motion-control row with only its first frame is reported', report(motion([cover]), {}) === 'reported');
+  check('finished row whose video is only a rendition (no .mp4) is reported', report(motion([cover, rendition]), {}) === 'reported');
+
   console.log(failures ? `\n${failures} CHECK(S) FAILED` : '\nALL CHECKS PASSED');
   process.exit(failures ? 1 : 0);
 }

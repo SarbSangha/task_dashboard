@@ -22,7 +22,8 @@ from database_config import get_operational_db
 from routers.it_tools_router import (
     ExtensionCredentialPayload,
     _find_extension_tool,
-    _flow_account_for_login,          # generic: the company account of `tool_id` whose login is `login`
+    _balance_account_for_login,       # round 9: company account of that login, only if this user may update it
+    BALANCE_ACCOUNT_SKIPPED,
     _normalize_login_identifier,
     _resolve_usage_event_actor,
     _store_reported_balance,
@@ -68,10 +69,9 @@ def report_epidemicsound_balance(
     explicit_credential_id = payload.credential_id
     login = _normalize_login_identifier(payload.account_email)
     if login:
-        matched = _flow_account_for_login(db, tool.id, login)
+        matched = _balance_account_for_login(db, tool, current_user, login)  # round 9 (SEC-B3-02)
         if matched is None:
-            return {"success": True, "changed": False,
-                    "skipped": "Signed-in Epidemic Sound login is not a company Epidemic Sound account"}
+            return {"success": True, "changed": False, "skipped": BALANCE_ACCOUNT_SKIPPED}
         explicit_credential_id = matched.id
     return _store_reported_balance(db, tool=tool, user=current_user, explicit_credential_id=explicit_credential_id,
-                                   parsed=parsed, scope="WORKSPACE")
+                                   parsed=parsed, scope="WORKSPACE", server_matched=bool(login))

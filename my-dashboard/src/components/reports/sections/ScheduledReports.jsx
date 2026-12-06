@@ -7,9 +7,11 @@ const CADENCES = ['daily', 'weekly', 'monthly'];
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const ALL_FORMATS = ['pdf', 'xlsx', 'pptx', 'csv'];
 
+// Round 9 (BUG-F5-05): shown in UTC - the column says "Next run (UTC)" and the
+// hour is entered in UTC; the browser's zone (IST) showed 08:00 UTC as 1:30 PM.
 const fmtDate = (iso) => {
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' });
 };
 
 // Sender configuration. The password is write-only: the API never returns it,
@@ -151,6 +153,9 @@ const ScheduledReports = () => {
 
   const create = async () => {
     if (!form.sourceId) { flash('Choose a saved report to schedule.'); return; }
+    // Round 9 (BUG-F5-05): an emptied hour was Number('') = 0 -> 00:00 UTC silently.
+    const hourText = `${form.hourUtc ?? ''}`.trim();
+    if (!/^\d{1,2}$/.test(hourText) || Number(hourText) > 23) { flash('Enter the hour (UTC) as a number from 0 to 23.'); return; }
     setCreating(true);
     try {
       const src = await reportsAPI.getReport(form.sourceId);

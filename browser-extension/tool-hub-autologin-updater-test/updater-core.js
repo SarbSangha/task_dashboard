@@ -181,20 +181,62 @@
     return manifest;
   }
 
+  // On Windows Chrome runs a safety check on every .js file a page writes
+  // (about 1-2 s each), so writing ~130 files one by one took 3+ minutes.
+  // Files already on disk with the same bytes are skipped (an update usually
+  // changes a handful), the rest are written WRITE_CONCURRENCY at a time,
+  // folder handles are made once, and the last file in `order`
+  // (manifest.json) is written only after everything else succeeded.
+  const WRITE_CONCURRENCY = 8;
+
+  function sameBytes(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
   async function writeRelease(dirHandle, prepared, onProgress) {
+    const order = prepared.order;
+    const dirs = new Map([['', Promise.resolve(dirHandle)]]);
+    const folderFor = (path) => {
+      let key = '';
+      for (const part of path.split('/').slice(0, -1)) {
+        const parentKey = key;
+        key = key ? `${key}/${part}` : part;
+        if (!dirs.has(key)) dirs.set(key, dirs.get(parentKey).then((parent) => parent.getDirectoryHandle(part, { create: true })));
+      }
+      return dirs.get(key);
+    };
+
     let done = 0;
-    for (const path of prepared.order) {
-      const parts = path.split('/');
-      let dir = dirHandle;
-      for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part, { create: true });
-      const fileHandle = await dir.getFileHandle(parts[parts.length - 1], { create: true });
-      const writable = await fileHandle.createWritable();
-      await writable.write(prepared.files.get(path));
-      await writable.close();
+    let written = 0;
+    const writeOne = async (path) => {
+      const dir = await folderFor(path);
+      const name = path.split('/').pop();
+      const data = prepared.files.get(path);
+      let unchanged = false;
+      try {
+        const existing = await (await dir.getFileHandle(name)).getFile();
+        unchanged = existing.size === data.length && sameBytes(new Uint8Array(await existing.arrayBuffer()), data);
+      } catch { /* not there yet */ }
+      if (!unchanged) {
+        const writable = await (await dir.getFileHandle(name, { create: true })).createWritable();
+        await writable.write(data);
+        await writable.close();
+        written += 1;
+      }
       done += 1;
-      if (onProgress) onProgress(done, prepared.order.length, path);
-    }
-    return done;
+      if (onProgress) onProgress(done, order.length, path);
+    };
+
+    const last = order[order.length - 1];
+    const queue = order.slice(0, -1);
+    const workers = Array.from({ length: Math.min(WRITE_CONCURRENCY, queue.length) }, async () => {
+      while (queue.length) await writeOne(queue.shift());
+    });
+    await Promise.all(workers);
+    if (last) await writeOne(last);
+    return written;
   }
 
   const api = { compareVersions, sha256Hex, verifySignature, readZip, safePath, rootFiles, prepareRelease, resolveExtensionFolder, assertSameExtension, writeRelease };

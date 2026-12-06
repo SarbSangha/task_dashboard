@@ -148,6 +148,7 @@ function runHeygenCaptureFlush() {
 }
 
 async function enqueueHeygenCaptureEvent(event) {
+  if (typeof armCaptureFlushBackstop === 'function') armCaptureFlushBackstop();  // round 11 (BUG-R11-E-03)
   let shouldFlushNow = false;
   let shouldScheduleFlush = false;
 
@@ -240,7 +241,7 @@ async function flushHeygenCaptureQueue() {
     return { attempted: 0, remaining: queue.length };
   }
 
-  const batch = readyItems.slice(0, HEYGEN_CAPTURE_BATCH_MAX);
+  const batch = captureBatchOf(readyItems, HEYGEN_CAPTURE_BATCH_MAX);  // round 11 (BUG-R11-E-04)
   const batchKeys = new Set(batch.map((item) => item.key));
   const startedAt = Date.now();
 
@@ -296,7 +297,13 @@ async function flushHeygenCaptureQueue() {
           updated.push(item);
           continue;
         }
-        const attempts = Number(item.attempts || 0) + 1;
+        // Round 11 (BUG-R11-E-04): see classifyCaptureUploadFailure (background-main.js).
+        const failure = classifyCaptureUploadFailure(uploadError, batch.length);
+        if (failure.refused) {
+          heygenCaptureTelemetry.totalRejected = (heygenCaptureTelemetry.totalRejected || 0) + 1;
+          continue;
+        }
+        const attempts = Number(item.attempts || 0) + (failure.countsAsAttempt ? 1 : 0);
         if (attempts > HEYGEN_CAPTURE_RETRY_MAX_ATTEMPTS) {
           // BEST_EFFORT ceiling reached - drop, don't retry forever (see this
           // file's top comment).
@@ -306,8 +313,9 @@ async function flushHeygenCaptureQueue() {
         updated.push({
           ...item,
           attempts,
+          isolate: Boolean(item.isolate || failure.isolate),
           lastError: errorMessage,
-          nextAttemptAt: now + getHeygenCaptureRetryDelayMs(attempts),
+          nextAttemptAt: now + (failure.delayMs ?? getHeygenCaptureRetryDelayMs(Math.max(1, attempts))),
         });
       }
       await writeHeygenCaptureQueue(updated);
@@ -382,7 +390,7 @@ async function handleHeygenBalanceMessage(message, senderTabId = 0, openerTabId 
     return { ok: false, error: 'Invalid usage payload' };
   }
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'heygen');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'heygen');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -419,7 +427,7 @@ async function handleHeygenCaptureEventMessage(message, senderTabId = 0, openerT
   // the time a batch actually uploads (possibly minutes later, after
   // retries), the originating tab may be closed and its launch record gone.
   // Mirrors handleFreepikCaptureEventMessage's exact resolution order.
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'heygen');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'heygen');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -474,7 +482,7 @@ async function handleHeygenSyncProgressMessage(message, senderTabId = 0, openerT
 // generation is actively blocked waiting on this, so a failure must surface
 // to the modal immediately as a "Retry" state, not silently retry later.
 async function handleHeygenFetchMyActiveTasksMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'heygen');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'heygen');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -486,8 +494,11 @@ async function handleHeygenFetchMyActiveTasksMessage(message, senderTabId = 0, o
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
     // Tells the backend to validate the ticket against the HeyGen tool row
     // instead of defaulting to Freepik (see utils/generation_gate.py's
     // resolve_generation_gate_tool) - without this a perfectly valid HeyGen
@@ -501,7 +512,7 @@ async function handleHeygenFetchMyActiveTasksMessage(message, senderTabId = 0, o
     const response = await fetch(`${settings.apiBase}/api/tasks/my-active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {
@@ -518,7 +529,7 @@ async function handleHeygenFetchMyActiveTasksMessage(message, senderTabId = 0, o
 // same ticket-based identity, same non-queued/immediate-failure posture as
 // handleHeygenFetchMyActiveTasksMessage above.
 async function handleHeygenFetchActiveClientsMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'heygen');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'heygen');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -530,8 +541,11 @@ async function handleHeygenFetchActiveClientsMessage(message, senderTabId = 0, o
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
     // See the identical comment in handleHeygenFetchMyActiveTasksMessage above.
     params.set('tool_slug', 'heygen');
 
@@ -541,7 +555,7 @@ async function handleHeygenFetchActiveClientsMessage(message, senderTabId = 0, o
     const response = await fetch(`${settings.apiBase}/api/clients/active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {

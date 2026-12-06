@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useRef } from 'react';
 import { WorkspaceSkeleton } from '../../../../ui/WorkspaceSkeleton';
 import { generationRecoveryAPI } from '../../../../../services/api';
 import { usePermissions } from '../../../../../hooks/usePermissions';
@@ -195,7 +195,11 @@ export default function CaptureCenterTab() {
     };
   }, [dateFrom, dateMode, dateTo]);
 
+  // Round 9 (BUG-F2-05): only the newest page request is applied.
+  const auditsSeqRef = useRef(0);
+
   const fetchAudits = async ({ offset = auditOffset, silent = false } = {}) => {
+    const seq = ++auditsSeqRef.current;
     if (!silent) {
       setAuditsLoading(true);
     }
@@ -205,19 +209,21 @@ export default function CaptureCenterTab() {
         limit: AUDIT_PAGE_SIZE,
         offset,
       });
+      if (seq !== auditsSeqRef.current) return;
       setAudits(Array.isArray(response?.data) ? response.data : []);
       setAuditPagination({
         ...EMPTY_AUDIT_PAGINATION,
         ...(response?.pagination || {}),
       });
     } catch (error) {
+      if (seq !== auditsSeqRef.current) return;
       console.error('Failed to load generation recovery audits:', error);
       setAuditsError(normalizeApiError(error, 'Could not load recovery audits right now.'));
       if (!silent) {
         setAudits([]);
       }
     } finally {
-      if (!silent) {
+      if (!silent && seq === auditsSeqRef.current) {
         setAuditsLoading(false);
       }
     }

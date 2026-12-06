@@ -433,7 +433,7 @@ function mountFreepikTaskModal(resolve, anchorElement = null) {
 
   const host = document.createElement('div');
   host.id = FREEPIK_TASK_MODAL_HOST_ID;
-  const shadow = host.attachShadow({ mode: 'open' });
+  const shadow = host.attachShadow({ mode: 'closed' });  // round 11 (SEC-R11-E-05): the tool page can't read the task / client list through host.shadowRoot
 
   const style = document.createElement('style');
   style.textContent = freepikTaskModalStyles();

@@ -75,8 +75,13 @@ const UsageIntelligence = ({ filters, onOpenUser }) => {
   const k = data?.kpis || {};
   const period = data?.period || {};
   const preview = data?.preview || {};
-  const individual = detailQuery.data?.individual || data?.individual;
-  const teamReport = detailQuery.data?.team || data?.team;
+  // Round 11 (BUG-R11-F5-03): while the overview still shows the PREVIOUS selection
+  // (keepPreviousData) its numbers must not appear under the newly picked person / team:
+  // the panel waits for the new answer and the KPI cards are marked as updating.
+  const showingPrevious = overviewQuery.isPlaceholderData
+    || (detailQuery.isFetching && !detailQuery.data && ((reportType === 'individual' && !!scopedUser) || (reportType === 'team' && !!scopedTeam)));
+  const individual = detailQuery.data?.individual || (overviewQuery.isPlaceholderData ? undefined : data?.individual);
+  const teamReport = detailQuery.data?.team || (overviewQuery.isPlaceholderData ? undefined : data?.team);
 
   const generate = async () => {
     if (busy) return;
@@ -261,7 +266,12 @@ const UsageIntelligence = ({ filters, onOpenUser }) => {
         </InsightBanner>
       )}
 
-      <div className="rpt-kpi-grid">
+      {showingPrevious && (
+        <div className="ui-updating" role="status" aria-live="polite">
+          Loading {reportType === 'individual' ? 'the selected person' : reportType === 'team' ? 'the selected team' : 'the new selection'}…
+        </div>
+      )}
+      <div className={`rpt-kpi-grid${overviewQuery.isPlaceholderData ? ' is-stale' : ''}`} aria-busy={overviewQuery.isPlaceholderData || undefined}>
         <KpiCard label="Active users" metric={k.activeUsers} />
         <KpiCard label="Usage time" metric={k.usageHours} format="full" />
         <KpiCard label="Generations" metric={k.generations} />
@@ -287,11 +297,11 @@ const UsageIntelligence = ({ filters, onOpenUser }) => {
         </div>
       </div>
 
-      {reportType === 'individual' && individual && (
+      {reportType === 'individual' && individual && !showingPrevious && (
         <IndividualPanel user={individual} />
       )}
 
-      {reportType === 'team' && teamReport && (
+      {reportType === 'team' && teamReport && !showingPrevious && (
         <TeamPanel team={teamReport} onOpenUser={onOpenUser} />
       )}
 

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { heygenCaptureAPI } from '../../../../../../services/api';
 import JsonViewer from './JsonViewer';
 import { formatCount, formatCredits, formatRelativeTime, normalizeApiError, truncate } from './heygenCaptureUtils';
+import { whenVisible } from '../../../../../../utils/visiblePoll'; // PERF-010 (round 10)
 
 const LIVE_FEED_POLL_MS = 5000;
 
@@ -218,7 +219,7 @@ function LiveCaptureFeed({ active }) {
     };
 
     poll();
-    const timer = window.setInterval(poll, LIVE_FEED_POLL_MS);
+    const timer = window.setInterval(whenVisible(poll), LIVE_FEED_POLL_MS);
     return () => {
       cancelled = true;
       window.clearInterval(timer);

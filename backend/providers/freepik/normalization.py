@@ -29,6 +29,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from models_new import GenerationRecord
+from providers.normalize_retry import normalize_with_race_retry
+from providers.safe_values import finite_float, finite_int  # round 11 (BUG-R11-B4-03)
 from providers.freepik.constants import (
     EVENT_TYPE_DOWNLOAD_CLICK,
     EVENT_TYPE_SEARCH_QUERY,
@@ -47,6 +49,8 @@ from providers.freepik.constants import (
 )
 from providers.freepik.models import FreepikCaptureEvent, FreepikDownload, FreepikGeneration, FreepikSearchQuery
 
+from providers.owner_guard import guarded_merge, is_other_owners_row  # round 10 (SEC-B4-07) / round 11
+
 logger = logging.getLogger("freepik_normalization")
 
 # FreepikGeneration.status -> GenerationRecord.capture_status. Only "completed"
@@ -60,6 +64,12 @@ _CAPTURE_STATUS_BY_PROVIDER_STATUS = {
 }
 
 
+
+def _already_projected(db: Session, model, event):
+    """The row an earlier run already projected from this capture event (round 11, BUG-R11-B4-07)."""
+    return (db.query(model).filter(model.source_capture_event_id == event.id)
+            .order_by(model.id.asc()).first())
+
 def _s(value: Any, max_length: Optional[int] = None) -> Optional[str]:
     if value is None:
         return None
@@ -70,17 +80,12 @@ def _s(value: Any, max_length: Optional[int] = None) -> Optional[str]:
 
 
 def _i(value: Any) -> Optional[int]:
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    return finite_int(value)  # round 11 (BUG-R11-B4-03): int(inf) raised OverflowError
 
 
 def _f(value: Any) -> Optional[float]:
-    try:
-        return float(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    # Round 11 (BUG-R11-B4-03): NaN / Infinity / absurd numbers -> None, never into Money columns.
+    return finite_float(value)
 
 
 def _b(value: Any) -> Optional[bool]:
@@ -313,6 +318,10 @@ def _requeue_video_backup_on_fresh_link(generation: FreepikGeneration, previous_
         generation.asset_mirror_error = None
 
 
+# Round 10 (SEC-B4-07): the owner's content a teammate's event may not replace.
+_OWNER_PROMPT_FIELDS = ("prompt", "prompt_length", "prompt_hash")
+_OWNER_URL_FIELDS = ("preview_url", "thumbnail_url", "large_preview_url", "raw_url", "download_url", "web_url")
+
 def _is_stale_snapshot(generation: FreepikGeneration, fields: dict) -> bool:
     """True when this payload describes an OLDER state of the creation than
     the one already stored.
@@ -348,6 +357,11 @@ def _normalize_search_query_event(db: Session, event: FreepikCaptureEvent) -> Fr
     trustworthy here. One row per search, never merged/updated - unlike a
     generation, a search has no "processing -> completed" lifecycle to
     reconcile snapshots of."""
+    # Round 11 (BUG-R11-B4-07): one row per capture event - a replay (backfill_all, the retry
+    # sweep) returns the row already projected instead of inserting a duplicate.
+    existing = _already_projected(db, FreepikSearchQuery, event)
+    if existing is not None:
+        return existing
     payload = event.payload_json or {}
     row = FreepikSearchQuery(
         provider=PROVIDER,
@@ -378,6 +392,11 @@ def _normalize_download_click_event(db: Session, event: FreepikCaptureEvent) -> 
     capture.py has already re-validated both against the live task/client
     tables before this ever runs (see ingest_capture_event), so they're
     trusted as-is here, no re-validation needed a second time."""
+    # Round 11 (BUG-R11-B4-07): one row per capture event - a replay (backfill_all, the retry
+    # sweep) returns the row already projected instead of inserting a duplicate.
+    existing = _already_projected(db, FreepikDownload, event)
+    if existing is not None:
+        return existing
     payload = event.payload_json or {}
     row = FreepikDownload(
         provider=PROVIDER,
@@ -446,6 +465,8 @@ def normalize_capture_event(db: Session, event: FreepikCaptureEvent) -> Optional
     #   1. an outright older snapshot leaves the stored columns untouched;
     #   2. otherwise a None never overwrites a value we already have.
     is_stale_snapshot = (not is_new) and _is_stale_snapshot(generation, fields)
+    # Round 9/10 (SEC-B4-07): someone else's generation seen by a teammate - see providers/owner_guard.py.
+    other_owners_row = is_other_owners_row(generation, event, is_new=is_new)
     previous_clip_links = (generation.download_url, generation.raw_url)
     if is_stale_snapshot:
         logger.info(
@@ -457,9 +478,11 @@ def normalize_capture_event(db: Session, event: FreepikCaptureEvent) -> Optional
             generation.provider_updated_at,
         )
     else:
-        for field_name, value in fields.items():
-            if is_new or value is not None:
-                setattr(generation, field_name, value)
+        # Round 11 (BUG-R11-B4-02): metadata_json / source_metadata_json are merged, never replaced
+        # wholesale - a teammate's (or any thinner) snapshot used to wipe the owner's prompt and
+        # video duration through them.
+        guarded_merge(generation, fields, is_new=is_new, other_owners_row=other_owners_row,
+                      prompt_fields=_OWNER_PROMPT_FIELDS, url_fields=_OWNER_URL_FIELDS)
 
     if not is_stale_snapshot:
         # Points at the capture event whose state the row currently reflects,
@@ -467,16 +490,21 @@ def normalize_capture_event(db: Session, event: FreepikCaptureEvent) -> Optional
         generation.source_capture_event_id = event.id
         if not is_new:
             _requeue_video_backup_on_fresh_link(generation, previous_clip_links)
+    # Round 9 (SEC-B4-07): a teammate on the shared account seeing someone else's
+    # (already owned) generation must not re-attribute it - their event may refresh
+    # provider state, but the task / client link and the account are only filled in
+    # when empty, never replaced.
     generation.tool_id = event.tool_id
-    generation.credential_id = event.credential_id
+    if not other_owners_row or generation.credential_id is None:
+        generation.credential_id = event.credential_id
     # Task Mapping - sticky like ownership below: only ever set from an event
     # that actually carries a validated task (organic live-capture), never
     # cleared by a later reconciliation/history-scan re-normalization pass
     # that naturally has no task attribution of its own.
-    if event.linked_task_id is not None:
+    if event.linked_task_id is not None and (not other_owners_row or generation.linked_task_id is None):
         generation.linked_task_id = event.linked_task_id
         generation.linked_task_name = event.linked_task_name
-    if event.linked_client_id is not None:
+    if event.linked_client_id is not None and (not other_owners_row or generation.linked_client_id is None):
         generation.linked_client_id = event.linked_client_id
         generation.linked_client_name = event.linked_client_name
     if not is_stale_snapshot:
@@ -662,15 +690,13 @@ def normalize_capture_events_batch(db: Session, events: list[FreepikCaptureEvent
         return stats
     pending_since_commit = 0
     for event in events:
-        savepoint = db.begin_nested()
         try:
-            generation = normalize_capture_event(db, event)
-            savepoint.commit()
+            # BUG-014 (round 10): one retry after a lost insert race (providers/normalize_retry.py).
+            generation = normalize_with_race_retry(db, normalize_capture_event, event)
             # A None return is the deliberate "no identity field in this
             # payload" skip, not a failure - see normalize_capture_event.
             stats["normalized" if generation is not None else "skipped"] += 1
         except Exception:
-            savepoint.rollback()
             stats["errors"] += 1
             logger.exception(
                 "freepik normalization failed for capture_event_id=%s - skipped this cycle, "

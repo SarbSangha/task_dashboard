@@ -1112,3 +1112,49 @@
     display: none;
   }
 }
+
+/* Round 11 (BUG-R11-F5-01): a failed report load is an error, never a row of zeros. */
+.zrs-load-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 16px 0;
+  padding: 18px 20px;
+  border: 1px solid #f3c1c1;
+  border-radius: 12px;
+  background: #fff5f5;
+  color: #8a1c1c;
+}
+.zrs-load-error strong { font-size: 15px; }
+.zrs-load-error-note { color: #6b4b4b; font-size: 12px; }
+.zrs-load-error button {
+  margin-top: 6px;
+  padding: 6px 14px;
+  border: 1px solid #d9534f;
+  border-radius: 8px;
+  background: #fff;
+  color: #b52b27;
+  cursor: pointer;
+}
+.zrs-load-error button:disabled { opacity: 0.6; cursor: default; }
+
+/* Round 11 (BUG-R11-F5-05): the Activity tab says when it holds only the newest rows. */
+.zrs-log-partial {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid #f0d58a;
+  border-radius: 8px;
+  background: #fffaeb;
+  color: #6b5200;
+  font-size: 12.5px;
+}
+.zrs-link-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #1d5fd1;
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}

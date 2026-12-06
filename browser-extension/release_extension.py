@@ -4,6 +4,9 @@
     # its PUBLIC half into the extension (update-config.js) and the backend
     # (backend/extension_release_public_key.txt, used to check uploads)
     python release_extension.py init-key --ext tool-hub-autologin-updater-test
+    # the key is stored ENCRYPTED: builds ask for its passphrase (or read
+    # RMW_SIGNING_PASSPHRASE). A key made before that: encrypt it once with
+    python release_extension.py encrypt-key
 
     # every release: raise "version" in manifest.json, then
     python release_extension.py build --ext tool-hub-autologin-updater-test --notes "Fixes Freepik logout"
@@ -58,10 +61,68 @@ globalThis.RMW_UPDATE_CONFIG = {{
 """
 
 
+PASSPHRASE_ENV = "RMW_SIGNING_PASSPHRASE"
+MIN_PASSPHRASE = 12
+
+
+def _passphrase(confirm: bool = False) -> bytes:
+    """LEAK-007 (round 10): the signing key is stored encrypted with this passphrase -
+    from RMW_SIGNING_PASSPHRASE (scripted builds) or typed at a hidden prompt."""
+    import getpass
+    import os
+
+    value = os.environ.get(PASSPHRASE_ENV)
+    if value is None:
+        value = getpass.getpass("Signing key passphrase: ")
+        if confirm and getpass.getpass("Repeat the passphrase: ") != value:
+            sys.exit("The two passphrases differ - nothing was written.")
+    if confirm and len(value) < MIN_PASSPHRASE:
+        sys.exit(f"Use a passphrase of at least {MIN_PASSPHRASE} characters.")
+    return value.encode("utf-8")
+
+
+def _write_encrypted_key(path: Path, key: ec.EllipticCurvePrivateKey, passphrase: bytes) -> None:
+    import os
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                      serialization.BestAvailableEncryption(passphrase)))
+    try:
+        os.chmod(tmp, 0o600)  # owner-only where the OS supports it (no-op on Windows ACLs)
+    except OSError:
+        pass
+    tmp.replace(path)
+
+
 def _load_key(path: Path) -> ec.EllipticCurvePrivateKey:
     if not path.exists():
         sys.exit(f"No signing key at {path}. Run: python release_extension.py init-key --ext <extension folder>")
-    return serialization.load_pem_private_key(path.read_bytes(), password=None)
+    data = path.read_bytes()
+    try:
+        key = serialization.load_pem_private_key(data, password=None)
+    except TypeError:  # encrypted (LEAK-007) - the normal case for keys made since round 10
+        try:
+            return serialization.load_pem_private_key(data, password=_passphrase())
+        except ValueError:
+            sys.exit("Wrong passphrase for the signing key.")
+    print(f"WARNING: {path} is not encrypted - anyone who copies it can sign releases. "
+          f"Run: python release_extension.py encrypt-key", file=sys.stderr)
+    return key
+
+
+def encrypt_key(args) -> None:
+    """LEAK-007 (round 10): encrypt an existing plain signing key in place. The public half
+    does not change, so published releases and installed extensions keep verifying."""
+    key_path = Path(args.key).expanduser()
+    if not key_path.exists():
+        sys.exit(f"No signing key at {key_path}.")
+    try:
+        key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+    except TypeError:
+        sys.exit(f"{key_path} is already encrypted - nothing to do.")
+    _write_encrypted_key(key_path, key, _passphrase(confirm=True))
+    print(f"Encrypted {key_path}. Builds now ask for the passphrase (or read {PASSPHRASE_ENV}).")
 
 
 def _public_b64(key: ec.EllipticCurvePrivateKey) -> str:
@@ -76,10 +137,9 @@ def init_key(args) -> None:
         print(f"Using the existing signing key {key_path}")
     else:
         key = ec.generate_private_key(ec.SECP256R1())
-        key_path.parent.mkdir(parents=True, exist_ok=True)
-        key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                               serialization.NoEncryption()))
-        print(f"Created a new signing key: {key_path}  (keep it private, never commit it)")
+        # LEAK-007 (round 10): written encrypted, never as a plain PEM.
+        _write_encrypted_key(key_path, key, _passphrase(confirm=True))
+        print(f"Created a new signing key: {key_path}  (encrypted; keep it private, never commit it)")
     config = Path(args.ext) / "update-config.js"
     config.write_text(CONFIG_TEMPLATE.format(public_key=_public_b64(key)), encoding="utf-8")
     print(f"Wrote the public key into {config}")
@@ -101,6 +161,25 @@ def _version_tuple(value: str):
     return tuple(int(part) if part.isdigit() else 0 for part in f"{value}".split("."))
 
 
+# SEC-061 (round 10): the SEC-001 fix sat in the code while the released zip still had the
+# old wildcard trust. A release now refuses any script that trusts a whole hosting domain
+# (the old DASHBOARD_HOST_SUFFIXES list or a bare '.onrender.com' / '.workers.dev' suffix).
+# Exact host names (task-dashboard-xxxx.onrender.com) are fine.
+_WILDCARD_TRUST = re.compile(r"DASHBOARD_HOST_SUFFIXES|['\"`]\.(?:onrender\.com|workers\.dev|vercel\.app|netlify\.app)['\"`]")
+
+
+def _wildcard_trust_problems(ext: Path) -> list:
+    problems = []
+    for rel, path in _release_files(ext):
+        if not rel.endswith(".js"):
+            continue
+        for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            code = line.split("//", 1)[0]  # comments may mention the old rule
+            if _WILDCARD_TRUST.search(code):
+                problems.append(f"{rel}:{number}: {line.strip()[:120]}")
+    return problems
+
+
 def build(args) -> None:
     ext, out = Path(args.ext), Path(args.out)
     manifest = json.loads((ext / "manifest.json").read_text(encoding="utf-8"))
@@ -112,6 +191,11 @@ def build(args) -> None:
         old = json.loads(previous.read_text(encoding="utf-8")).get("version", "0")
         if _version_tuple(version) <= _version_tuple(old):
             sys.exit(f"manifest.json version {version} is not newer than the last release {old}. Raise it first.")
+
+    problems = _wildcard_trust_problems(ext)
+    if problems:
+        sys.exit("Refusing to build: these files still trust a whole hosting domain "
+                 "(SEC-001 - anyone can create a page there):\n  " + "\n  ".join(problems))
 
     buffer = io.BytesIO()
     count = 0
@@ -235,6 +319,9 @@ def main() -> None:
     p.add_argument("--key", default=str(DEFAULT_KEY))
     p.add_argument("--force", action="store_true", help="replace an existing key (old releases stop verifying)")
     p.set_defaults(run=init_key)
+    p = sub.add_parser("encrypt-key", help="encrypt an existing plain signing key with a passphrase (same public key)")
+    p.add_argument("--key", default=str(DEFAULT_KEY))
+    p.set_defaults(run=encrypt_key)
     p = sub.add_parser("build", help="zip + sign the extension and write version.json")
     p.add_argument("--ext", required=True)
     p.add_argument("--out", default=str(DEFAULT_OUT), help="where to write the two files (default: release-output/)")

@@ -280,6 +280,11 @@ def parse_tab(ws, config: Optional[dict] = None) -> RankingTab:
 def parse_ranking_workbook(data: bytes, config: Optional[dict] = None) -> dict:
     """{tab name: RankingTab} for every tab (non-ranking tabs come back with
     is_ranking False and a reason in problems)."""
+    # Round 9 (SEC-B6-26, verifier 2026-11-30): the same zip-bomb / dense-sheet check
+    # parse_workbook runs - Add Sheet and the ranking poll reached openpyxl unchecked.
+    from services.sheets.public_export import check_workbook_size
+
+    check_workbook_size(data)
     wb = load_workbook(io.BytesIO(data), data_only=True)
     return {ws.title: parse_tab(ws, config) for ws in wb.worksheets}
 

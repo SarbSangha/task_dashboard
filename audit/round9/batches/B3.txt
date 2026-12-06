@@ -1,0 +1,26 @@
+## IT Tools Vault & Extension Sessions | layer=backend | criticality=high | loc=7424
+backend/routers/epidemicsound_balance_router.py
+backend/routers/it_tools_router.py
+backend/routers/suno_balance_router.py
+backend/routers/tool_subscription_router.py
+backend/services/tool_access_cleanup.py
+backend/services/workplace_access_service.py
+backend/utils/tool_subscription.py
+
+## Extension Release | layer=backend | criticality=high | loc=612
+backend/routers/extension_release_router.py
+
+## Generation Records, AI Library & Data Export | layer=backend | criticality=high | loc=8365
+backend/routers/ai_library_router.py
+backend/routers/clients_router.py
+backend/routers/generation_collections_router.py
+backend/routers/generation_projects_router.py
+backend/routers/generation_records_router.py
+backend/routers/generation_recovery_router.py
+backend/routers/rmw_data_export_router.py
+backend/utils/generation_backfill.py
+backend/utils/generation_events.py
+backend/utils/generation_gate.py
+backend/utils/generation_recovery.py
+backend/utils/generation_recovery_observability.py
+

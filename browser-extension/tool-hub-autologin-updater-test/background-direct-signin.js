@@ -132,6 +132,18 @@ async function runDirectSigninLaunch(tabId, toolSlug, hostname, pageUrl) {
     isRootLaunch: true,
     launchSource: 'direct_signin',
   };
+  // The tool is already signed in in this browser with this same login (no
+  // wipe since our last sign-in) - e.g. a tab whose launch lapsed, or one
+  // the tool opened itself with no opener link (Figma Make): keep that live
+  // session. Marking the launch prepared skips the content script's
+  // "fresh session" wipe, which signed out every open tab of the tool.
+  // A different login, or a session we didn't sign in, still starts fresh.
+  if (await ownedToolSessionMatches(slug, data.credentialId)) {
+    launch.freshSessionPreparedAt = Date.now();
+    await setActiveLaunch(tabId, launch);
+    await markRootSessionTab(tabId, launch.toolSlug);
+    return (await getActiveLaunch(tabId, slug)) || launch;
+  }
   // Same steps, same order, as activatePendingLaunchForTab (a dashboard launch).
   await clearGoogleSessionForFreshLaunch(launch.toolSlug);
   await setActiveLaunch(tabId, launch);

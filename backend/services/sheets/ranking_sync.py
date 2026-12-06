@@ -88,16 +88,44 @@ def _target_url(row) -> str:
     return text
 
 
-def _find_keyword_edit(db, sheet: TrackedSheet, tab: str, text: str, now: datetime, *, removed=False) -> Optional[SheetActivity]:
+class _ActivityCache:
+    """Round 11 (PERF-R11-B6-07): the Sheet Activity rows a sync / job report matches against,
+    loaded ONCE per sync instead of once per changed keyword / cell (a 400-keyword paste re-ran
+    the same 2,000-row load 400 times)."""
+
+    def __init__(self, db, sheet: TrackedSheet, now: datetime):
+        self.db, self.sheet, self.now = db, sheet, now
+        self._keyword_rows = None
+        self._cell_rows: dict = {}
+
+    def keyword_rows(self) -> list:
+        if self._keyword_rows is None:
+            ids = [i for i in (self.sheet.source_spreadsheet_id, self.sheet.spreadsheet_id) if i]
+            self._keyword_rows = (
+                self.db.query(SheetActivity)
+                .filter(SheetActivity.spreadsheet_id.in_(ids), SheetActivity.change_type == "EDIT",
+                        SheetActivity.timestamp >= self.now - KEYWORD_MATCH_WINDOW,
+                        SheetActivity.timestamp <= self.now)
+                .order_by(SheetActivity.timestamp.desc()).limit(2000).all())
+        return self._keyword_rows
+
+    def cell_rows(self, tab: str, since: datetime) -> list:
+        key = (tab, since)
+        if key not in self._cell_rows:
+            self._cell_rows[key] = (
+                self.db.query(SheetActivity)
+                .filter(SheetActivity.spreadsheet_id == self.sheet.spreadsheet_id, SheetActivity.sheet_name == tab,
+                        SheetActivity.change_type == "EDIT", SheetActivity.timestamp >= since)
+                .order_by(SheetActivity.timestamp.desc()).limit(500).all())
+        return self._cell_rows[key]
+
+
+def _find_keyword_edit(db, sheet: TrackedSheet, tab: str, text: str, now: datetime, *, removed=False,
+                       cache: Optional[_ActivityCache] = None) -> Optional[SheetActivity]:
     """The person behind a keyword change: an onEdit capture on the source
     sheet (or this sheet) whose new (or, for removals, old) value is the keyword."""
     norm = normalize_keyword(text)
-    ids = [i for i in (sheet.source_spreadsheet_id, sheet.spreadsheet_id) if i]
-    rows = (db.query(SheetActivity)
-            .filter(SheetActivity.spreadsheet_id.in_(ids), SheetActivity.change_type == "EDIT",
-                    SheetActivity.timestamp >= now - KEYWORD_MATCH_WINDOW,
-                    SheetActivity.timestamp <= now)
-            .order_by(SheetActivity.timestamp.desc()).limit(2000).all())
+    rows = (cache or _ActivityCache(db, sheet, now)).keyword_rows()
     for ev in rows:
         value = ev.old_value if removed else ev.new_value
         if value and normalize_keyword(value) == norm:
@@ -107,11 +135,9 @@ def _find_keyword_edit(db, sheet: TrackedSheet, tab: str, text: str, now: dateti
     return None
 
 
-def _find_cell_edit(db, sheet, tab, row_number, columns, since: datetime) -> Optional[SheetActivity]:
-    rows = (db.query(SheetActivity)
-            .filter(SheetActivity.spreadsheet_id == sheet.spreadsheet_id, SheetActivity.sheet_name == tab,
-                    SheetActivity.change_type == "EDIT", SheetActivity.timestamp >= since)
-            .order_by(SheetActivity.timestamp.desc()).limit(500).all())
+def _find_cell_edit(db, sheet, tab, row_number, columns, since: datetime,
+                    cache: Optional[_ActivityCache] = None) -> Optional[SheetActivity]:
+    rows = (cache or _ActivityCache(db, sheet, since)).cell_rows(tab, since)
     for ev in rows:
         r0, c0 = ev.row or 0, ev.column or 0
         r1, c1 = r0 + max(1, ev.num_rows or 1) - 1, c0 + max(1, ev.num_columns or 1) - 1
@@ -145,6 +171,7 @@ def sync_ranking_sheet(db: Session, sheet: TrackedSheet, tabs: dict, now: Option
     first_sync = sheet.last_polled_at is None
     stats = {"tabs": 0, "keywords": 0, "added": 0, "edited": 0, "removed": 0, "runs": 0, "newRuns": 0,
              "checks": 0, "overrides": 0, "missingTabs": [], "problems": []}
+    activity = _ActivityCache(db, sheet, now)   # round 11 (PERF-R11-B6-07)
 
     for tab_name in tracked:
         tab = tabs.get(tab_name)
@@ -173,7 +200,7 @@ def sync_ranking_sheet(db: Session, sheet: TrackedSheet, tabs: dict, now: Option
             if kw is None and not first_sync and row.row_number in missing_by_row:
                 kw = missing_by_row.pop(row.row_number)          # same row, new text: an edit
                 missing.remove(kw)
-                ev = _find_keyword_edit(db, sheet, tab_name, row.keyword, now)
+                ev = _find_keyword_edit(db, sheet, tab_name, row.keyword, now, cache=activity)
                 email, when, meta = _attribute(ev, now)
                 _event(db, sheet, tab_name, "KEYWORD_EDITED", USER, keyword=kw, email=email, column="Keyword",
                        old=kw.keyword, new=row.keyword, meta=meta, when=when)
@@ -189,7 +216,7 @@ def sync_ranking_sheet(db: Session, sheet: TrackedSheet, tabs: dict, now: Option
                     _event(db, sheet, tab_name, "IMPORTED", SYSTEM, keyword=kw, new=row.keyword, when=now, source="import",
                            meta={"note": "Already in the sheet when it was registered; who added it is unknown."})
                 else:
-                    ev = _find_keyword_edit(db, sheet, tab_name, row.keyword, now)
+                    ev = _find_keyword_edit(db, sheet, tab_name, row.keyword, now, cache=activity)
                     email, when, meta = _attribute(ev, now)
                     kw.added_by_email, kw.added_at = email, when
                     _event(db, sheet, tab_name, "KEYWORD_ADDED", USER, keyword=kw, email=email, column="Keyword",
@@ -209,7 +236,7 @@ def sync_ranking_sheet(db: Session, sheet: TrackedSheet, tabs: dict, now: Option
 
         for kw in missing:
             kw.is_active, kw.removed_at = False, now
-            ev = _find_keyword_edit(db, sheet, tab_name, kw.keyword, now, removed=True)
+            ev = _find_keyword_edit(db, sheet, tab_name, kw.keyword, now, removed=True, cache=activity)
             email, when, meta = _attribute(ev, now)
             _event(db, sheet, tab_name, "KEYWORD_REMOVED", USER, keyword=kw, email=email, column="Keyword",
                    old=kw.keyword, meta=meta, when=when)
@@ -259,7 +286,8 @@ def sync_ranking_sheet(db: Session, sheet: TrackedSheet, tabs: dict, now: Option
                 old_text = f"{check.raw_position or ''} / {check.raw_ai or ''}"
                 new_text = f"{_raw(raw_pos) or ''} / {_raw(raw_ai) or ''}"
                 run_start = datetime(col.check_date.year, col.check_date.month, col.check_date.day) - IST
-                human = _find_cell_edit(db, sheet, tab_name, row.row_number, (col.position_col, col.ai_col), run_start)
+                human = _find_cell_edit(db, sheet, tab_name, row.row_number, (col.position_col, col.ai_col), run_start,
+                                        cache=activity)
                 if human is not None or (now + IST).date() - col.check_date >= timedelta(days=OVERRIDE_AFTER_DAYS):
                     email, when, meta = _attribute(human, now)
                     if human is None:
@@ -340,35 +368,46 @@ def ingest_job_report(db: Session, sheet: TrackedSheet, report, now: Optional[da
 
     keywords = (db.query(Keyword).filter(Keyword.sheet_id == sheet.id, Keyword.tab_name == report.tab)
                 .order_by(Keyword.is_active.desc(), Keyword.row_number).all())
+    # Round 11 (BUG-R11-B6-02): the n-th result for a keyword maps to the n-th sheet row with that
+    # keyword (the '#n' row keys sync_ranking_sheet gives duplicate rows), and the run's checks are
+    # pre-loaded into a map. The second of two same-keyword results used to look its check up with
+    # autoflush off, miss the pending one and add a second -> uq_ranking_checks_keyword_run 500 for
+    # the whole report (which the Apps Script then re-sent every hour).
     by_norm: dict = {}
     for kw in keywords:
-        by_norm.setdefault(kw.keyword_norm, kw)
+        by_norm.setdefault(kw.keyword_norm, []).append(kw)
+    seen_norm: dict = {}
+    checks = {c.keyword_id: c for c in db.query(RankingCheck).filter(RankingCheck.run_id == run.id)}
+    activity = _ActivityCache(db, sheet, now)   # round 11 (PERF-R11-B6-07)
     stored, unknown = 0, []
     for res in report.results:
         norm = _stored_norm(res.keyword)
-        kw = by_norm.get(norm)
+        seen_norm[norm] = seen_norm.get(norm, 0) + 1
+        same = by_norm.get(norm, [])
+        kw = same[seen_norm[norm] - 1] if len(same) >= seen_norm[norm] else None
         if kw is None:
             n = sum(1 for k in keywords if k.keyword_norm == norm) + 1
             kw = Keyword(sheet_id=sheet.id, tab_name=report.tab, row_key=f"{norm}#{n}", keyword=res.keyword.strip(),
                          keyword_norm=norm, target_url=res.targetUrl, first_seen_at=now, last_seen_at=now)
             db.add(kw)
             db.flush()
-            ev = _find_keyword_edit(db, sheet, report.tab, res.keyword, now)
+            ev = _find_keyword_edit(db, sheet, report.tab, res.keyword, now, cache=activity)
             email, when, meta = _attribute(ev, now)
             kw.added_by_email, kw.added_at = email, when
             _event(db, sheet, report.tab, "KEYWORD_ADDED", USER, keyword=kw, email=email, column="Keyword",
                    new=kw.keyword, meta={**meta, "via": "ranking job report"}, when=when, source="job")
-            by_norm[norm] = kw
+            by_norm.setdefault(norm, []).append(kw)
             keywords.append(kw)
             unknown.append(res.keyword)
         raw_pos = res.positionRaw if res.positionRaw is not None else res.position
         pos, ai = normalize_position(raw_pos), normalize_ai(res.aiOverview)
         if res.error:
             pos, ai = Position(None, BUCKET_FAILED), AI_FAILED
-        check = db.query(RankingCheck).filter(RankingCheck.keyword_id == kw.id, RankingCheck.run_id == run.id).first()
+        check = checks.get(kw.id)
         if check is None:
             check = RankingCheck(keyword_id=kw.id, run_id=run.id, check_date=run.check_date)
             db.add(check)
+            checks[kw.id] = check
         check.position, check.bucket, check.depth, check.ai_state = pos.position, pos.bucket, pos.depth, ai
         check.raw_position, check.raw_ai = _raw(raw_pos), _raw(res.aiOverview)
         check.found_url = res.foundUrl

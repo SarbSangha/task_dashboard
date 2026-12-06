@@ -7,10 +7,12 @@ when SMTP is configured. Schedule firing is triggered by POST /schedules/run-due
 
 import re
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Optional, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, Field
+import os
+from utils.http_headers import content_disposition  # round 11 (SEC-R11-B1-01 / BUG-R11-B6-09)
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy.orm import Session
 
 from database_config import get_operational_db
@@ -22,6 +24,11 @@ from utils.report_email import SETTING_KEY, email_status, load_config, send_repo
 from utils.credential_crypto import encrypt_secret
 
 router = APIRouter(prefix="/api/reports", tags=["Report Distribution"])
+
+# Round 9 (PERF-B5-06 fix-check): the saved/exported HTML snapshot was unbounded
+# (rendered to PDF/PNG in memory). 8 M characters fits a long report with charts
+# and logos; the request body itself is capped at 16 MB in utils/capture_guard.
+REPORT_SNAPSHOT_MAX_CHARS = 8_000_000
 
 
 def _is_admin(user: User) -> bool:
@@ -43,20 +50,45 @@ def _safe_name(name):
 class SaveReportIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     definition: dict
-    htmlSnapshot: Optional[str] = None
+    htmlSnapshot: Optional[str] = Field(None, max_length=REPORT_SNAPSHOT_MAX_CHARS)  # round 9 (PERF-B5-06)
     department: Optional[str] = None
 
 
+SCHEDULE_FORMATS = ("pdf", "xlsx", "pptx", "csv", "html")
+
+
 class ScheduleIn(BaseModel):
+    """Round 9 (SEC-B5-02): validated - any recipient list (thousands of external
+    addresses) and any format list (500 x 'pdf', each a WeasyPrint render per run)
+    were accepted."""
     name: str = Field(..., min_length=1, max_length=255)
     definition: dict
-    cadence: str = "weekly"
-    hourUtc: int = 8
-    weekday: Optional[int] = None
-    dayOfMonth: Optional[int] = None
-    recipients: list[str] = []
+    cadence: Literal["daily", "weekly", "monthly"] = "weekly"
+    hourUtc: int = Field(8, ge=0, le=23)
+    weekday: Optional[int] = Field(None, ge=0, le=6)
+    dayOfMonth: Optional[int] = Field(None, ge=1, le=31)
+    recipients: list[EmailStr] = Field(default_factory=list, max_length=25)
     formats: list[str] = ["pdf"]
     active: bool = True
+
+    @field_validator("formats")
+    @classmethod
+    def _formats_ok(cls, value):
+        cleaned = list(dict.fromkeys(f"{item}".strip().lower() for item in value or []))
+        unknown = [item for item in cleaned if item not in SCHEDULE_FORMATS]
+        if unknown:
+            raise ValueError(f"Unknown format(s): {', '.join(unknown[:3])}")
+        return cleaned or ["pdf"]
+
+    @field_validator("recipients")
+    @classmethod
+    def _recipient_domains(cls, value):
+        allowed = [d.strip().lower().lstrip("@") for d in (os.getenv("REPORT_RECIPIENT_DOMAINS") or "").split(",") if d.strip()]
+        if allowed:
+            outside = [str(addr) for addr in value if str(addr).rsplit("@", 1)[-1].lower() not in allowed]
+            if outside:
+                raise ValueError(f"Recipients must be on: {', '.join(allowed)}")
+        return value
 
 
 def _compute_next_run(cadence, hour, weekday, dom, base=None):
@@ -125,20 +157,25 @@ def list_reports(db: Session = Depends(get_operational_db), current_user: User =
 class AdhocExportIn(BaseModel):
     definition: dict
     format: str = "pdf"
-    htmlSnapshot: Optional[str] = None
+    htmlSnapshot: Optional[str] = Field(None, max_length=REPORT_SNAPSHOT_MAX_CHARS)  # round 9 (PERF-B5-06)
     name: Optional[str] = None
 
 
 @router.post("/library/export")
 def adhoc_export(body: AdhocExportIn, db: Session = Depends(get_operational_db), current_user: User = Depends(require_admin)):
+    # Round 9 (PERF-B5-06): the admin check left a transaction open on this
+    # request's session; end it so no pooled connection is held during the
+    # (possibly long) WeasyPrint / PPTX render.
+    user_id = current_user.id
+    db.rollback()
     try:
         data, mime, ext = export_report(body.definition or {}, body.format, html_snapshot=body.htmlSnapshot)
     except ExportUnavailable as exc:
         raise HTTPException(status_code=501, detail=str(exc))
-    _audit(db, "exported", fmt=ext, user_id=current_user.id, detail="ad-hoc")
+    _audit(db, "exported", fmt=ext, user_id=user_id, detail="ad-hoc")
     db.commit()
     filename = f"{_safe_name(body.name or ((body.definition or {}).get('branding') or {}).get('title'))}.{ext}"
-    return Response(content=data, media_type=mime, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    return Response(content=data, media_type=mime, headers={"Content-Disposition": content_disposition(filename)})
 
 
 def _get_owned_report(db, report_id, current_user):
@@ -169,15 +206,19 @@ def delete_report(report_id: int, db: Session = Depends(get_operational_db), cur
 def export_saved_report(report_id: int, format: str = Query("pdf"),
                         db: Session = Depends(get_operational_db), current_user: User = Depends(require_admin)):
     row = _get_owned_report(db, report_id, current_user)
+    # Round 9 (PERF-B5-06): copy what the render needs, then end the transaction
+    # so no pooled connection is held while WeasyPrint / PPTX runs.
     definition = row.definition_json or {}
+    html_snapshot, row_id, row_name, user_id = row.html_snapshot, row.id, row.name, current_user.id
+    db.rollback()
     try:
-        data, mime, ext = export_report(definition, format, html_snapshot=row.html_snapshot)
+        data, mime, ext = export_report(definition, format, html_snapshot=html_snapshot)
     except ExportUnavailable as exc:
         raise HTTPException(status_code=501, detail=str(exc))
-    _audit(db, "exported", report_id=row.id, fmt=ext, user_id=current_user.id)
+    _audit(db, "exported", report_id=row_id, fmt=ext, user_id=user_id)
     db.commit()
-    filename = f"{_safe_name(row.name)}.{ext}"
-    return Response(content=data, media_type=mime, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    filename = f"{_safe_name(row_name)}.{ext}"
+    return Response(content=data, media_type=mime, headers={"Content-Disposition": content_disposition(filename)})
 
 
 # ---------------------------------------------------------------------------
@@ -235,13 +276,34 @@ def process_due_schedules(db: Session, limit: int = 50) -> dict:
     )
     results = []
     for sch in due:
+        # Claim the run first (ARCH-002): advance next_run_at atomically and
+        # commit BEFORE building/sending. A crash mid-send then skips this run
+        # instead of re-sending it every cycle, and if two processes ever race
+        # for the same schedule only the one whose UPDATE matches sends it.
+        claimed_next = _compute_next_run(sch.cadence, sch.hour_utc, sch.weekday, sch.day_of_month, base=now)
+        claimed = db.query(ReportSchedule).filter(
+            ReportSchedule.id == sch.id, ReportSchedule.next_run_at == sch.next_run_at,
+        ).update({ReportSchedule.next_run_at: claimed_next}, synchronize_session=False)
+        db.commit()
+        if not claimed:
+            continue
+        db.refresh(sch)
         try:
             results.append(_run_one_schedule(db, sch, now))
         except Exception as exc:  # one bad schedule must not stall the rest
-            _audit(db, "failed", schedule_id=sch.id, detail=str(exc)[:400])
-            sch.last_run_at = now
-            sch.last_status = "failed"
-            sch.next_run_at = _compute_next_run(sch.cadence, sch.hour_utc, sch.weekday, sch.day_of_month, base=now)
+            # Round 9 (REL-B5-07): a DB error inside the run left the session in a
+            # failed transaction, so recording the failure - and every later schedule
+            # in this sweep - failed too. Roll back first, then record it and commit.
+            db.rollback()
+            try:
+                db.refresh(sch)
+                _audit(db, "failed", schedule_id=sch.id, detail=str(exc)[:400])
+                sch.last_run_at = now
+                sch.last_status = "failed"
+                sch.next_run_at = _compute_next_run(sch.cadence, sch.hour_utc, sch.weekday, sch.day_of_month, base=now)
+                db.commit()
+            except Exception:  # noqa: BLE001 - keep going with the other schedules
+                db.rollback()
             results.append({"id": sch.id, "name": sch.name, "status": "failed", "detail": str(exc)[:200]})
     db.commit()
     return {"success": True, "processed": len(due), "results": results, "email": email_status(db)}
@@ -249,6 +311,11 @@ def process_due_schedules(db: Session, limit: int = 50) -> dict:
 
 def _run_one_schedule(db: Session, sch, now) -> dict:
     definition = sch.definition_json or {}
+    # Building the export (a PDF can take many seconds) and talking to the mail
+    # server (up to 30 s) need no database: read the mail settings, then give
+    # the connection back - this also saves the previous schedule's result.
+    email_config = load_config(db)
+    db.commit()
     html = build_html(definition)
     attachments = []
     export_errors = []
@@ -260,7 +327,7 @@ def _run_one_schedule(db: Session, sch, now) -> dict:
             export_errors.append(f"{fmt}: {exc}")
 
     subject = f"{sch.name} — {now.strftime('%Y-%m-%d')}"
-    sent, detail = send_report_email(sch.recipients_json or [], subject, html, attachments, db=db)
+    sent, detail = send_report_email(sch.recipients_json or [], subject, html, attachments, config=email_config)
     status = "sent" if sent else "email_skipped"
     _audit(db, status, schedule_id=sch.id, detail="; ".join([detail] + export_errors) or detail)
 
@@ -328,6 +395,18 @@ def update_email_settings(body: SmtpSettingsIn, db: Session = Depends(get_operat
         # address does not silently wipe stored credentials.
         "passwordEnc": encrypt_secret(body.password) if (body.password or "").strip() else existing.get("passwordEnc"),
     }
+    # Round 9 (SEC-B5-01): pointing the stored password at another server (host /
+    # port / user / TLS changed) needs the password typed again - otherwise any admin
+    # could aim it at their own host and read it from the AUTH exchange.
+    destination_changed = any(
+        value[field] != existing.get(field)
+        for field in ("host", "port", "username", "useTls")
+        if existing
+    )
+    if destination_changed and not (body.password or "").strip():
+        value["passwordEnc"] = None
+    if value["passwordEnc"] and not value["useTls"] and value["port"] != 465:
+        raise HTTPException(status_code=400, detail="Turn on TLS (or use port 465) - the password must not be sent unencrypted")
 
     if row:
         row.value_json = value

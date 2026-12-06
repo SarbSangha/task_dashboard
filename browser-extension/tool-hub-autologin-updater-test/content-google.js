@@ -5453,6 +5453,28 @@ function start() {
       scheduleAttempt(0);
     }
   }, KEEP_ALIVE_MS);
+  // LEAK-006 (round 10): once auto-login has settled, stop watching the whole page;
+  // re-attach with the same settings if the script un-settles (behaviour unchanged).
+  {
+    const rmwKeepAliveTick = () => {
+      if (!isGoogleTransitionLocked()) {
+        scheduleAttempt(0);
+      }
+    };
+    let rmwWatchAsleep = false;
+    window.setInterval(() => {
+      if (STATE.settled && !rmwWatchAsleep) {
+        STATE.observer?.disconnect();
+        window.clearInterval(STATE.keepAliveTimer);
+        rmwWatchAsleep = true;
+      } else if (!STATE.settled && rmwWatchAsleep) {
+        STATE.observer?.observe(document.body || document.documentElement, { childList: true, subtree: true });
+        STATE.keepAliveTimer = window.setInterval(rmwKeepAliveTick, KEEP_ALIVE_MS);
+        rmwWatchAsleep = false;
+        rmwKeepAliveTick();
+      }
+    }, 5000);
+  }
   loadLaunchState()
     .catch(() => {
       STATE.launchChecked = true;

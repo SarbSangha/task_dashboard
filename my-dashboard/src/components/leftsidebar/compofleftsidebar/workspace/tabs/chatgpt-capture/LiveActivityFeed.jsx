@@ -3,6 +3,7 @@ import { List } from 'react-window';
 import { chatgptCaptureAPI } from '../../../../../../services/api';
 import { useElementSize } from '../../../../../../hooks/useElementSize';
 import { EVENT_TYPE_META, formatRelativeTime, getEventTypeMeta, normalizeApiError } from './chatgptCaptureUtils';
+import { whenVisible } from '../../../../../../utils/visiblePoll'; // PERF-010 (round 10)
 
 const POLL_INTERVAL_MS = 8000;
 const MAX_FEED_ITEMS = 500;
@@ -64,7 +65,7 @@ export default function LiveActivityFeed() {
 
   useEffect(() => {
     poll();
-    const timer = window.setInterval(poll, POLL_INTERVAL_MS);
+    const timer = window.setInterval(whenVisible(poll), POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [poll]);
 

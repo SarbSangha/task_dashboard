@@ -10,7 +10,9 @@
  * Setup (see apps-script/README.md):
  *   1. Project Settings -> Script Properties:
  *        BACKEND_URL     https://dashboard.ritzmediaworld.in/api/sheet-activity
- *        WEBHOOK_SECRET  the same value as SHEET_ACTIVITY_WEBHOOK_SECRET on the backend
+ *        WEBHOOK_SECRET  THIS spreadsheet's own key - print it with
+ *                        python backend/scripts/sheet_activity_key.py <spreadsheet id>
+ *                        (never the backend's shared SHEET_ACTIVITY_WEBHOOK_SECRET)
  *   2. Run setupTriggers() once, signed in as the spreadsheet owner.
  *   3. Run checkConfiguration() - it must log "OK".
  *
@@ -94,8 +96,12 @@ function handleEdit(e) {
     if (rows < numRows || cols < numColumns) truncated = true;
   }
   event.truncated = truncated;
-  deliver_(event);
-  fillRequestIds_(sheet, event.row, numRows);
+  // Round 11 (BUG-R11-B6-04): Request IDs are filled even when delivering / backing up fails.
+  try {
+    deliver_(event);
+  } finally {
+    fillRequestIds_(sheet, event.row, numRows);
+  }
 }
 
 
@@ -254,7 +260,11 @@ function deliver_(event) {
   }
   if (!result.ok) {
     console.warn('Sheet activity POST failed (%s): %s - kept in %s', result.code, result.text, AUDIT_SHEET_NAME);
-    appendAudit_(event);
+    try {
+      appendAudit_(event);
+    } catch (err) {
+      console.error('Could not back up event %s in %s: %s', event.eventId, AUDIT_SHEET_NAME, err);
+    }
   }
 }
 
@@ -275,6 +285,29 @@ function getAuditSheet_() {
   return sheet;
 }
 
+/**
+ * Round 11 (BUG-R11-B6-04): the pasted grid as JSON that fits ONE cell (50,000 characters).
+ * A large paste (20 x 20 values of up to 2,000 chars) made setValues throw, so the event was
+ * lost while the backend was down. Rows are dropped from the end (event.truncated = true).
+ */
+var AUDIT_CELL_MAX = 49000;
+function fitGridJson_(event) {
+  var grid = event.newValues.slice();
+  var json = JSON.stringify(grid);
+  while (json.length > AUDIT_CELL_MAX && grid.length > 1) {
+    grid.pop();
+    event.truncated = true;
+    json = JSON.stringify(grid);
+  }
+  if (json.length > AUDIT_CELL_MAX) {               // one row alone is too long: shorten its values
+    var per = Math.floor(AUDIT_CELL_MAX / Math.max(1, grid[0].length) / 2);
+    grid = [grid[0].map(function (v) { return String(v).slice(0, per); })];
+    event.truncated = true;
+    json = JSON.stringify(grid);
+  }
+  return json;
+}
+
 function appendAudit_(event) {
   var lock = LockService.getDocumentLock();
   if (!lock.tryLock(10000)) {
@@ -284,7 +317,7 @@ function appendAudit_(event) {
   try {
     var row = AUDIT_HEADERS.map(function (h) {
       if (h === 'sent') return false;
-      if (h === 'newValues') return event.newValues ? JSON.stringify(event.newValues) : '';
+      if (h === 'newValues') return event.newValues ? fitGridJson_(event) : '';
       var v = event[h];
       return v === null || v === undefined ? '' : v;
     });
@@ -341,14 +374,33 @@ function rowToEvent_(row) {
 }
 
 /**
- * Check the backend URL and secret without recording anything: posts an
- * empty body, which the backend rejects as malformed (422) only after the
- * secret has been accepted.
+ * Check the backend URL and THIS spreadsheet's key without recording anything
+ * (POST /api/sheet-activity/key-check). Round 11 (SEC-R11-B6-03): the old check
+ * posted an empty body and read the 422 as "accepted", so a mistyped key or
+ * another sheet's key also looked fine.
  */
 function checkConfiguration() {
-  var r = post_({}, 'webhook');
-  if (r.code === 422) Logger.log('OK - backend reachable and secret accepted');
-  else if (r.code === 401) Logger.log('Secret rejected: WEBHOOK_SECRET does not match SHEET_ACTIVITY_WEBHOOK_SECRET');
+  var r = checkKey_(PropertiesService.getScriptProperties().getProperty('BACKEND_URL'));
+  if (r.code === 200 && r.shared) Logger.log("WORKS, but this script holds the SHARED secret - put this spreadsheet's own key in WEBHOOK_SECRET (backend/scripts/sheet_activity_key.py)");
+  else if (r.code === 200) Logger.log("OK - backend reachable and this spreadsheet's key accepted");
+  else if (r.code === 401) Logger.log("Key rejected: WEBHOOK_SECRET is not this spreadsheet's key (print it with backend/scripts/sheet_activity_key.py)");
+  else if (r.code === 403) Logger.log("This spreadsheet is not in the backend's SHEET_ACTIVITY_SPREADSHEET_IDS");
   else if (r.code === 503) Logger.log('Backend has no SHEET_ACTIVITY_WEBHOOK_SECRET configured');
   else Logger.log('Unexpected response %s: %s', r.code, r.text);
+}
+
+/** POST {spreadsheetId} to <BACKEND_URL without query>/key-check with WEBHOOK_SECRET. */
+function checkKey_(backendUrl) {
+  var secret = PropertiesService.getScriptProperties().getProperty('WEBHOOK_SECRET');
+  if (!backendUrl || !secret) return { code: 0, text: 'BACKEND_URL / WEBHOOK_SECRET not set' };
+  var url = String(backendUrl).split('?')[0].replace(/\/+$/, '') + '/key-check';
+  var res = UrlFetchApp.fetch(url, {
+    method: 'post', contentType: 'application/json',
+    payload: JSON.stringify({ spreadsheetId: SpreadsheetApp.getActiveSpreadsheet().getId() }),
+    headers: { 'X-Sheet-Activity-Secret': secret }, muteHttpExceptions: true, followRedirects: false
+  });
+  var code = res.getResponseCode(), text = res.getContentText();
+  var shared = false;
+  if (code === 200) { try { shared = !!JSON.parse(text).sharedSecret; } catch (err) { shared = false; } }
+  return { code: code, text: text.slice(0, 300), shared: shared };
 }

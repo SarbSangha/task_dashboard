@@ -223,6 +223,30 @@ def test_assigned_unused_tools():
     print("ok  a picked person's assigned-but-unused tools are listed as not used")
 
 
+def test_log_keeps_newest_and_counts_all():
+    """Round 11 (BUG-R11-F5-05): with more generations than the log limit, the log holds the
+    NEWEST ones (also when a filter makes it scan every row) and logTotal / logTruncated say
+    how many the period really has."""
+    with SessionLocal() as db:
+        full = sheet(db, log_limit=10000)["sheets"]
+        all_rows = full["log"]
+        check(len(all_rows) >= 3, "enough generations to cut")
+        newest_two = sorted(((r["date"], r["time"]) for r in all_rows), reverse=True)[:2]
+        for label, extra in (("unfiltered", {}), ("filtered (scans every row)", {"search": "a"})):
+            wanted = sheet(db, log_limit=10000, **extra)["sheets"]
+            cut = sheet(db, log_limit=2, **extra)["sheets"]
+            if len(wanted["log"]) < 3:
+                continue
+            want = sorted(((r["date"], r["time"]) for r in wanted["log"]), reverse=True)[:2]
+            got = [(r["date"], r["time"]) for r in cut["log"]]
+            check(got == want, f"{label}: the log keeps the newest rows {got} vs {want}")
+            check(cut["logTotal"] == len(wanted["log"]) and cut["logTruncated"] is True,
+                  f"{label}: logTotal counts every match ({cut['logTotal']} vs {len(wanted['log'])})")
+        check(full["logTruncated"] is False and full["logTotal"] == len(all_rows), "nothing cut -> not truncated")
+        check(newest_two[0] >= newest_two[1], "sorted newest first")
+    print("ok  the Activity log keeps the newest rows and reports the period's total")
+
+
 def main():
     seed()
     test_all_tools_counted()
@@ -230,6 +254,7 @@ def main():
     test_workbooks_export()
     test_chat_links()
     test_assigned_unused_tools()
+    test_log_keeps_newest_and_counts_all()
     return 0
 
 

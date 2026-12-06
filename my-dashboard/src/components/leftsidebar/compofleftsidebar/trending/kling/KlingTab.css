@@ -890,3 +890,14 @@
   .kff-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .kfb-controls { width: 100%; justify-content: flex-start; flex-wrap: wrap; }
 }
+
+/* Round 11 (BUG-R11-F4-09): a failed "load more" waits for Retry instead of re-firing. */
+.kling-load-more-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 10px;
+}
+
+.kling-state.kling-load-more-error .kfb-clear { display: inline-block; margin: 0; }

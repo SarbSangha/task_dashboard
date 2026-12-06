@@ -1,0 +1,1080 @@
+[
+ {
+  "id": "SEC-001",
+  "title": "Any *.workers.dev / *.onrender.com page is trusted as the dashboard: it can retarget the extension API base and steal the real session token (and receive all captures)",
+  "severity": "critical",
+  "file": "browser-extension/tool-hub-autologin-updater-test/content-dashboard.js",
+  "line": 22,
+  "locations": [
+   "browser-extension/tool-hub-autologin-updater-test/manifest.json:113-114 (content_scripts matches for content-dashboard.js)",
+   "browser-extension/tool-hub-autologin-updater-test/manifest.json:96-97 (host_permissions)",
+   "browser-extension/tool-hub-autologin-updater-test/background-main.js:21-26 (DASHBOARD_HOST_SUFFIXES)",
+   "browser-extension/tool-hub-autologin-updater-test/background-main.js:547-557 (isAllowedDashboardUrl)"
+  ]
+ },
+ {
+  "id": "ARCH-001",
+  "title": "Ten long-running background sweeps share the API process and asyncio's small default thread pool with request-path work",
+  "severity": "medium",
+  "file": "backend/main.py",
+  "line": 675,
+  "locations": [
+   "backend/main.py:228",
+   "backend/main.py:348",
+   "backend/main.py:374",
+   "backend/main.py:391"
+  ]
+ },
+ {
+  "id": "ARCH-002",
+  "title": "Background sweeps have no claim/lease: with 2 uvicorn workers every outbox row, report schedule and asset mirror runs twice",
+  "severity": "high",
+  "file": "backend/routers/report_distribution_router.py",
+  "line": 231,
+  "locations": [
+   "backend/services/notification_outbox_service.py:47",
+   "backend/providers/freepik/asset_mirror.py:195",
+   "backend/providers/heygen/asset_mirror.py:191",
+   "backend/providers/flow/asset_mirror.py:174"
+  ]
+ },
+ {
+  "id": "SEC-002",
+  "title": "Unauthenticated employee directory: /api/auth/department/{name}/users",
+  "severity": "high",
+  "file": "backend/routers/auth_router.py",
+  "line": 1177,
+  "locations": [
+   "backend/routers/auth_router.py:1234"
+  ]
+ },
+ {
+  "id": "LEAK-001",
+  "title": "NullPool connection limiter releases a slot it never acquired on every saturation, so the cap ratchets upward",
+  "severity": "medium",
+  "file": "backend/database_config.py",
+  "line": 284,
+  "locations": [
+   "backend/database_config.py:292-294",
+   "backend/venv/Lib/site-packages/sqlalchemy/pool/base.py:1453-1460 (_checkin_failed after checkout listener raises)",
+   "backend/venv/Lib/site-packages/sqlalchemy/pool/base.py:764-797 (checkin dispatches the checkin event)"
+  ]
+ },
+ {
+  "id": "SEC-003",
+  "title": "Dashboard-only launch gating is client-side only: /extension/credential returns decrypted password and all 2FA backup codes without a launch ticket",
+  "severity": "high",
+  "file": "browser-extension/tool-hub-autologin-updater-test/background-main.js",
+  "line": 1900,
+  "locations": [
+   "backend/routers/it_tools_router.py:3124-3131 (ticket checked only if payload.extension_ticket)",
+   "backend/routers/it_tools_router.py:3175-3182 (password + backupCodes in response)",
+   "browser-extension/tool-hub-autologin-updater-test/content-google.js:2233-2246 (backup codes consumed client-side)",
+   "backend/routers/it_tools_router.py:3124"
+  ]
+ },
+ {
+  "id": "SEC-004",
+  "title": "Plain-HTTP dashboard variants, localhost (any port) and 192.168.x.x are trusted as the dashboard; session token is sent over cleartext HTTP / to any local server",
+  "severity": "medium",
+  "file": "browser-extension/tool-hub-autologin-updater-test/content-dashboard.js",
+  "line": 244,
+  "locations": [
+   "browser-extension/tool-hub-autologin-updater-test/manifest.json:26-38,106-117",
+   "browser-extension/tool-hub-autologin-updater-test/content-dashboard.js:12-30",
+   "browser-extension/tool-hub-autologin-updater-test/background-main.js:14-20,552",
+   "browser-extension/tool-hub-autologin-updater-test/background-main.js:1930-1933 (X-Session-Id on every API call)"
+  ]
+ },
+ {
+  "id": "SEC-005",
+  "title": "Unauthenticated read of any private R2 object via /api/files/open, /download, /download-folder, /thumbnail",
+  "severity": "medium",
+  "file": "backend/routers/upload.py",
+  "line": 591,
+  "locations": [
+   "backend/routers/upload.py:619",
+   "backend/routers/upload.py:680",
+   "backend/routers/upload.py:709",
+   "backend/routers/upload.py:167"
+  ]
+ },
+ {
+  "id": "SEC-006",
+  "title": "Unauthenticated POST /upload lets anyone store unlimited arbitrary files in the company R2 bucket",
+  "severity": "high",
+  "file": "backend/routers/upload.py",
+  "line": 547,
+  "locations": [
+   "backend/routers/upload.py:366",
+   "backend/routers/upload.py:613"
+  ]
+ },
+ {
+  "id": "SEC-007",
+  "title": "Unauthenticated thumbnail and folder-zip endpoints read whole objects into memory and run ffmpeg/Pillow on attacker-uploaded content",
+  "severity": "high",
+  "file": "backend/routers/upload.py",
+  "line": 656,
+  "locations": [
+   "backend/routers/upload.py:284",
+   "backend/routers/upload.py:311",
+   "backend/routers/upload.py:738",
+   "backend/routers/upload.py:748"
+  ]
+ },
+ {
+  "id": "SEC-008",
+  "title": "Session token copied into localStorage/sessionStorage and sent as X-Session-Id, nullifying the HttpOnly cookie",
+  "severity": "medium",
+  "file": "my-dashboard/src/services/api.js",
+  "line": 41,
+  "locations": [
+   "my-dashboard/src/services/api.js:23-30",
+   "my-dashboard/src/services/api.js:396-405",
+   "my-dashboard/src/services/api.js:1393-1396",
+   "my-dashboard/src/services/api.js:457-459"
+  ]
+ },
+ {
+  "id": "BUG-001",
+  "title": "Kling usage-event dedupe is check-then-insert with no unique key: concurrent/retried POSTs create duplicate usage events (root cause of merge_duplicate_kling_usage_events.py)",
+  "severity": "medium",
+  "file": "backend/routers/it_tools_router.py",
+  "line": 3937,
+  "locations": [
+   "backend/routers/it_tools_router.py:3956-3970",
+   "backend/routers/it_tools_router.py:3974-3987",
+   "backend/routers/it_tools_router.py:4242-4276",
+   "backend/db_migrations.py:704-707 (non-unique indexes only)"
+  ]
+ },
+ {
+  "id": "SEC-009",
+  "title": "IDOR: any employee can fetch the decrypted password of any credential via credential_id",
+  "severity": "high",
+  "file": "backend/routers/it_tools_router.py",
+  "line": 1201,
+  "locations": [
+   "backend/routers/it_tools_router.py:3112",
+   "backend/routers/it_tools_router.py:3133",
+   "backend/routers/it_tools_router.py:3170",
+   "backend/routers/it_tools_router.py:3788"
+  ]
+ },
+ {
+  "id": "REL-001",
+  "title": "Unauthenticated gzip decompression bomb in the Claude Code OTLP endpoint (decompressed in full on the event loop before the token check)",
+  "severity": "high",
+  "file": "backend/providers/claude_code/router.py",
+  "line": 142,
+  "locations": [
+   "backend/providers/claude_code/router.py:137-146",
+   "backend/providers/claude_code/router.py:208-209",
+   "backend/providers/claude_code/constants.py:29"
+  ]
+ },
+ {
+  "id": "SEC-010",
+  "title": "Unauthenticated gzip bomb on Claude Code OTLP endpoint: the body is decompressed without a limit before the token is checked",
+  "severity": "high",
+  "file": "backend/providers/claude_code/router.py",
+  "line": 140,
+  "locations": [
+   "backend/providers/claude_code/router.py:208",
+   "backend/providers/claude_code/router.py:137",
+   "backend/providers/claude_code/router.py:142",
+   "backend/providers/claude_code/router.py:137-146"
+  ]
+ },
+ {
+  "id": "LEAK-002",
+  "title": "Asset mirror sweeps load whole provider videos into memory (response.content) with no size cap, inside the web process",
+  "severity": "high",
+  "file": "backend/providers/heygen/asset_mirror.py",
+  "line": 129,
+  "locations": [
+   "backend/providers/heygen/asset_mirror.py:120-129",
+   "backend/providers/freepik/asset_mirror.py:119-128",
+   "backend/providers/elevenlabs/asset_mirror.py:117-126",
+   "backend/providers/flow/asset_mirror.py:101-118"
+  ]
+ },
+ {
+  "id": "SEC-011",
+  "title": "Stored XSS via javascript: output URL in /open-output trampoline (and assistant/preview links)",
+  "severity": "high",
+  "file": "my-dashboard/src/components/reports/OpenOutputPage.jsx",
+  "line": 57,
+  "locations": [
+   "my-dashboard/src/components/aiAssistant/AssistantMessageExtras.jsx:22",
+   "my-dashboard/src/components/reports/usageSpend/OutputPreviewModal.jsx:251",
+   "my-dashboard/src/components/reports/usageSpend/OutputPreviewModal.jsx:165",
+   "backend/utils/credit_report/facts.py:1213"
+  ]
+ },
+ {
+  "id": "BUG-002",
+  "title": "/api/approvals/{id}/approve and /reject let any logged-in user approve or reject any task",
+  "severity": "high",
+  "file": "backend/routers/approvals.py",
+  "line": 58,
+  "locations": [
+   "backend/routers/approvals.py:94-127 reject_task",
+   "backend/routers/approvals.py:32-55 get_pending returns every submitted task to anyone, unpaginated",
+   "backend/main.py:904 router mounted"
+  ]
+ },
+ {
+  "id": "SEC-012",
+  "title": "Legacy /api/approvals router lets any logged-in user approve/reject any task and list every submitted task",
+  "severity": "high",
+  "file": "backend/routers/approvals.py",
+  "line": 75,
+  "locations": [
+   "backend/routers/approvals.py:44",
+   "backend/routers/approvals.py:111",
+   "backend/main.py:904",
+   "backend/routers/approvals.py:58"
+  ]
+ },
+ {
+  "id": "CHK-001",
+  "title": "Auth dependencies in tasks/approvals/drafts/archive/activity swallow every exception into 401, and the SPA logs users out on any 401: DB/Redis overload becomes a mass-logout + login stampede",
+  "severity": "high",
+  "file": "backend/routers/tasks_router.py",
+  "line": 1750,
+  "locations": [
+   "backend/routers/tasks_router.py:1750",
+   "backend/routers/approvals.py:16",
+   "backend/routers/drafts_router.py:138",
+   "backend/routers/archive_router.py:17"
+  ]
+ },
+ {
+  "id": "BUG-003",
+  "title": "23 async def task handlers run synchronous SQLAlchemy work on the event loop",
+  "severity": "high",
+  "file": "backend/routers/tasks_router.py",
+  "line": 3991,
+  "locations": [
+   "backend/routers/tasks_router.py:5788 mark_task_seen",
+   "backend/routers/tasks_router.py:5949 assign_task_members",
+   "backend/routers/tasks_router.py:6071 submit_task",
+   "backend/routers/tasks_router.py:6262 start_task_work"
+  ]
+ },
+ {
+  "id": "BUG-004",
+  "title": "Lost updates on Task.metadata_json: concurrent approvals and worker submissions overwrite each other (no row lock)",
+  "severity": "medium",
+  "file": "backend/routers/tasks_router.py",
+  "line": 2016,
+  "locations": [
+   "backend/routers/tasks_router.py:6388-6391 approve_task vote path",
+   "backend/routers/tasks_router.py:2151-2189 _record_task_worker_submission",
+   "backend/routers/tasks_router.py:6135-6148 submit_task ALL mode",
+   "backend/routers/tasks_router.py:4590-4598 stage all-mode approval"
+  ]
+ },
+ {
+  "id": "SEC-013",
+  "title": "Cross-site WebSocket hijacking / CSRF: cookie-authenticated notification socket and body-less POSTs have no Origin or CSRF check while the session cookie is SameSite=None",
+  "severity": "high",
+  "file": "backend/routers/tasks_router.py",
+  "line": 357,
+  "locations": [
+   "backend/routers/tasks_router.py:5893",
+   "backend/routers/auth_router.py:517",
+   "render.yaml:15",
+   "backend/routers/direct_messages_router.py:1092"
+  ]
+ },
+ {
+  "id": "SEC-014",
+  "title": "Tool launch response ships the shared account decrypted login, 2FA backup codes and API key to every assigned user browser, even for extension-autofill tools",
+  "severity": "high",
+  "file": "my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/Tools.jsx",
+  "line": 3246,
+  "locations": [
+   "backend/routers/it_tools_router.py:5116-5124",
+   "backend/routers/it_tools_router.py:5194",
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/Tools.jsx:4250-4265",
+   "backend/routers/it_tools_router.py:5116"
+  ]
+ },
+ {
+  "id": "SEC-015",
+  "title": "Stored URLs rendered as href / window.location target without scheme check (javascript: links -> stored XSS)",
+  "severity": "high",
+  "file": "my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/tabs/claude-capture/ClaudeConversationDetailDrawer.jsx",
+  "line": 32,
+  "locations": [
+   "backend/providers/claude/normalization.py:270",
+   "backend/providers/conversation_links.py:34",
+   "backend/routers/tasks_router.py:855-856",
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/CompanyMemberPreview.jsx:497-503"
+  ]
+ },
+ {
+  "id": "REL-002",
+  "title": "Lifespan sweeps run in every uvicorn worker; report schedules and notification outbox have no lease, so work is duplicated",
+  "severity": "medium",
+  "file": "backend/main.py",
+  "line": 683,
+  "locations": [
+   "backend/routers/report_distribution_router.py:231-246 (no claim; next_run_at committed only after export+email)",
+   "backend/services/notification_outbox_service.py:47-56 (no FOR UPDATE SKIP LOCKED)",
+   "backend/main.py:687-728 asset mirrors",
+   "backend/main.py:524-547 elevenlabs content interval 120s < timeout 300s"
+  ]
+ },
+ {
+  "id": "PERF-001",
+  "title": "One small default asyncio executor is shared by 9 long background sweeps, web-push fan-out and request-path to_thread calls",
+  "severity": "medium",
+  "file": "backend/main.py",
+  "line": 429,
+  "locations": [
+   "backend/main.py:230,348,374,392,407,455,481,534",
+   "backend/routers/tasks_router.py:613-625 asyncio.to_thread per push subscription",
+   "backend/routers/it_tools_router.py:3375,3380,4348,4427,4549 request handlers"
+  ]
+ },
+ {
+  "id": "REL-003",
+  "title": "/api/health returns 503 for optional Redis, the archive DB or a saturated limiter, so Render restarts the API under load",
+  "severity": "medium",
+  "file": "backend/main.py",
+  "line": 1070,
+  "locations": [
+   "render.yaml:8 healthCheckPath: /api/health",
+   "backend/main.py:1037-1043 health ping takes a limiter slot"
+  ]
+ },
+ {
+  "id": "SEC-016",
+  "title": "Production CORS allowlist with credentials includes the http:// dashboard origin, localhost and a LAN IP",
+  "severity": "medium",
+  "file": "backend/main.py",
+  "line": 117,
+  "locations": [
+   "backend/main.py:148",
+   "backend/main.py:777",
+   "backend/main.py:796"
+  ]
+ },
+ {
+  "id": "CHK-002",
+  "title": "Auth treats Redis as a hard single point of failure in production: one Redis blip fails every authenticated request for 30 s",
+  "severity": "medium",
+  "file": "backend/auth.py",
+  "line": 158,
+  "locations": [
+   "backend/auth.py:71",
+   "backend/auth.py:158",
+   "backend/auth.py:170",
+   "backend/auth.py:355"
+  ]
+ },
+ {
+  "id": "SEC-017",
+  "title": "Sessions of deactivated (rejected) users stay valid: is_active is never checked after login",
+  "severity": "medium",
+  "file": "backend/auth.py",
+  "line": 433,
+  "locations": [
+   "backend/routers/admin_router.py:268",
+   "backend/routers/it_tools_router.py:2801"
+  ]
+ },
+ {
+  "id": "SEC-018",
+  "title": "Login and forgot-password rate limits bypassed by spoofing X-Forwarded-For",
+  "severity": "medium",
+  "file": "backend/routers/auth_router.py",
+  "line": 157,
+  "locations": [
+   "backend/routers/auth_router.py:162",
+   "backend/routers/auth_router.py:169"
+  ]
+ },
+ {
+  "id": "SEC-019",
+  "title": "30-day bearer session token stored in localStorage; device fingerprint is only a User-Agent hash",
+  "severity": "medium",
+  "file": "backend/routers/auth_router.py",
+  "line": 961,
+  "locations": [
+   "backend/auth.py:302",
+   "backend/auth.py:443",
+   "my-dashboard/src/services/api.js:26",
+   "backend/routers/it_tools_router.py:2880"
+  ]
+ },
+ {
+  "id": "ARCH-003",
+  "title": "Schema is managed by four overlapping mechanisms with no version table; one 2.5k-line transaction issues 202 non-concurrent CREATE INDEX",
+  "severity": "medium",
+  "file": "backend/db_migrations.py",
+  "line": 1546,
+  "locations": [
+   "backend/run_db_migrations.py:1",
+   "backend/main.py:562",
+   "backend/utils/lazy_tables.py:36",
+   "backend/routers/extension_release_router.py:354"
+  ]
+ },
+ {
+  "id": "REL-004",
+  "title": "Schema migration runs as one long transaction with no lock_timeout or advisory lock",
+  "severity": "medium",
+  "file": "backend/db_migrations.py",
+  "line": 1546,
+  "locations": [
+   "backend/db_migrations.py:190-193 _pg_add_column_if_missing check-then-ALTER",
+   "backend/db_migrations.py:486-497 backfill UPDATEs inside the same transaction",
+   "backend/main.py:558-569 startup sync (on by default outside production)",
+   "backend/database_config.py:236-240 sweeps may hold transactions up to 5 min"
+  ]
+ },
+ {
+  "id": "ARCH-004",
+  "title": "users.avatar (base64, up to ~400 KB) is a regular column; 123 db.query(User) sites load it and only 12 defer it",
+  "severity": "medium",
+  "file": "backend/models_new.py",
+  "line": 90,
+  "locations": [
+   "backend/models_new.py:90",
+   "backend/routers/activity_router.py:542",
+   "backend/routers/activity_router.py:503",
+   "backend/routers/it_tools_router.py:2978"
+  ]
+ },
+ {
+  "id": "LEAK-003",
+  "title": "Runtime data committed to git: SQLite DBs with user hashes and encrypted credential/TOTP rows, uploads, and uvicorn logs containing session tokens and staff emails",
+  "severity": "medium",
+  "file": "backend/uvicorn-local-8001.out.log",
+  "line": 1,
+  "locations": [
+   "backend/task_db.sqlite",
+   "backend/phase4_totp_verify_runtime.db",
+   "backend/archive_db.sqlite",
+   "task_db.sqlite"
+  ]
+ },
+ {
+  "id": "BUG-005",
+  "title": "ChatGPT capture queue and usage-event retry queue use unlocked read-modify-write on chrome.storage - concurrent events are silently lost",
+  "severity": "medium",
+  "file": "browser-extension/tool-hub-autologin-updater-test/background-chatgpt-capture.js",
+  "line": 257,
+  "locations": [
+   "browser-extension/tool-hub-autologin-updater-test/background-chatgpt-capture.js:499-509 (flush rewrites latestQueue after awaits)",
+   "browser-extension/tool-hub-autologin-updater-test/background-chatgpt-capture.js:548-560 (failure-path rewrite)",
+   "browser-extension/tool-hub-autologin-updater-test/background-main.js:2738-2760 (enqueueUsageEventRetry, credit/usage events)",
+   "browser-extension/tool-hub-autologin-updater-test/background-claude-cic-capture.js (no queue lock - needs verification)"
+  ]
+ },
+ {
+  "id": "ARCH-005",
+  "title": "Duplicated client code: two ~87k-line extension trees and 11 near-identical task-modal content scripts",
+  "severity": "medium",
+  "file": "browser-extension/tool-hub-autologin-updater-test/content-flow-task-modal.js",
+  "line": 1,
+  "locations": [
+   "browser-extension/tool-hub-autologin/manifest.json:1",
+   "browser-extension/tool-hub-autologin-updater-test/manifest.json:1",
+   "browser-extension/tool-hub-autologin-updater-test/content-elevenlabs-task-modal.js:1",
+   "browser-extension/tool-hub-autologin-updater-test/content-suno-task-modal.js:1"
+  ]
+ },
+ {
+  "id": "SEC-022",
+  "title": "Usage, credit-ledger and balance telemetry is accepted from page-forgeable window.postMessage and uploaded with the user's session",
+  "severity": "medium",
+  "file": "browser-extension/tool-hub-autologin-updater-test/content-kling.js",
+  "line": 3940,
+  "locations": [
+   "browser-extension/tool-hub-autologin-updater-test/content-kling.js:3834-3856",
+   "browser-extension/tool-hub-autologin-updater-test/background-main.js:3059-3086 (syncKlingLedger)",
+   "browser-extension/tool-hub-autologin-updater-test/background-main.js:3090-3117 (syncKlingBalance)",
+   "browser-extension/tool-hub-autologin-updater-test/content-freepik.js:2761,2822"
+  ]
+ },
+ {
+  "id": "BUG-006",
+  "title": "Password-reset link is dead: /reset-password route is not registered",
+  "severity": "medium",
+  "file": "my-dashboard/src/App.jsx",
+  "line": 42,
+  "locations": [
+   "my-dashboard/src/components/auth/ResetPassword.jsx:13-14",
+   "backend/routers/auth_router.py:436",
+   "my-dashboard/src/services/api.js:423"
+  ]
+ },
+ {
+  "id": "PERF-002",
+  "title": "Silent realtime events (typing, read receipts, reactions) trigger inbox, outbox and notification refetches on every client",
+  "severity": "medium",
+  "file": "my-dashboard/src/components/leftsidebar/compofleftsidebar/InboxButton.jsx",
+  "line": 62,
+  "locations": [
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/inbox/InboxPanel.jsx:373",
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/OutboxButton.jsx:66",
+   "my-dashboard/src/components/settingss/settingsButtons/NotificationCenter.jsx:162",
+   "my-dashboard/src/hooks/useBackgroundRealtimeAlerts.js:22"
+  ]
+ },
+ {
+  "id": "SEC-023",
+  "title": "Spreadsheet formula injection in RMW data export and AI Library history export",
+  "severity": "medium",
+  "file": "backend/routers/rmw_data_export_router.py",
+  "line": 799,
+  "locations": [
+   "backend/routers/rmw_data_export_router.py:897",
+   "backend/routers/ai_library_router.py:737"
+  ]
+ },
+ {
+  "id": "CHK-004",
+  "title": "Async OTP and ingest endpoints run sync SQLAlchemy queries on the event loop, so a pool wait freezes the whole worker",
+  "severity": "medium",
+  "file": "backend/routers/it_tools_router.py",
+  "line": 4366,
+  "locations": [
+   "backend/routers/it_tools_router.py:4326",
+   "backend/routers/it_tools_router.py:4366",
+   "backend/routers/auth_router.py:980",
+   "backend/providers/claude_code/router.py:199"
+  ]
+ },
+ {
+  "id": "ARCH-006",
+  "title": "Per-process in-memory state breaks with 2 workers / 2 hosts: OTP single-use tickets, presence sockets, avatar cache, rate limits, realtime bus",
+  "severity": "medium",
+  "file": "backend/routers/it_tools_router.py",
+  "line": 1692,
+  "locations": [
+   "backend/routers/it_tools_router.py:1692",
+   "backend/routers/it_tools_router.py:1695",
+   "backend/routers/it_tools_router.py:3298",
+   "backend/routers/it_tools_router.py:3411"
+  ]
+ },
+ {
+  "id": "BUG-007",
+  "title": "Kling history-scan usage events are owned by whoever's browser listed the job, so usage reports credit the viewer",
+  "severity": "medium",
+  "file": "backend/routers/it_tools_router.py",
+  "line": 4245,
+  "locations": [
+   "backend/utils/generation_backfill.py:859-864",
+   "backend/utils/credit_report/dedupe.py:138-140",
+   "backend/routers/it_tools_router.py:5280-5331"
+  ]
+ },
+ {
+  "id": "BUG-008",
+  "title": "Kling event_date is stored as a UTC date for history events and server fallbacks, and the 'earliest wins' rule overwrites the extension's IST date",
+  "severity": "medium",
+  "file": "backend/routers/it_tools_router.py",
+  "line": 4181,
+  "locations": [
+   "backend/routers/it_tools_router.py:3839",
+   "backend/routers/it_tools_router.py:4251-4252",
+   "backend/utils/credit_report/facts.py:569-571",
+   "browser-extension/tool-hub-autologin-updater-test/content-kling.js:2933"
+  ]
+ },
+ {
+  "id": "SEC-024",
+  "title": "Launch-ticket gate and single-seat lock enforced only in the extension; /extension/credential serves passwords without them",
+  "severity": "medium",
+  "file": "backend/routers/it_tools_router.py",
+  "line": 3124,
+  "locations": [
+   "backend/routers/it_tools_router.py:3139",
+   "backend/routers/direct_signin_router.py:5"
+  ]
+ },
+ {
+  "id": "SEC-025",
+  "title": "Balance endpoints let any user overwrite any company account's credit balance via credential_id",
+  "severity": "medium",
+  "file": "backend/routers/it_tools_router.py",
+  "line": 3473,
+  "locations": [
+   "backend/routers/it_tools_router.py:3523",
+   "backend/routers/it_tools_router.py:3627",
+   "backend/routers/it_tools_router.py:3665",
+   "backend/routers/it_tools_router.py:3704"
+  ]
+ },
+ {
+  "id": "LEAK-004",
+  "title": "Launch response sends decrypted 2FA backup codes and API keys to the web SPA",
+  "severity": "medium",
+  "file": "backend/routers/it_tools_router.py",
+  "line": 5116,
+  "locations": [
+   "backend/routers/it_tools_router.py:3185"
+  ]
+ },
+ {
+  "id": "PERF-003",
+  "title": "mark-delivered/mark-read load every message id in the conversation's whole history on every call",
+  "severity": "medium",
+  "file": "backend/routers/groups_router.py",
+  "line": 987,
+  "locations": [
+   "backend/routers/groups_router.py:1028-1036",
+   "backend/routers/direct_messages_router.py:688-696",
+   "backend/routers/direct_messages_router.py:732-740",
+   "backend/routers/direct_messages_router.py:456-512 conversation list ranks the user's full DM history on every poll"
+  ]
+ },
+ {
+  "id": "BUG-012",
+  "title": "Retrying a failed group message sends it to whichever group is open now, not its original group",
+  "severity": "medium",
+  "file": "my-dashboard/src/components/leftsidebar/compofleftsidebar/messagesystem/GroupMessagePanel.jsx",
+  "line": 2769,
+  "locations": [
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/messagesystem/GroupMessagePanel.jsx:1312",
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/messagesystem/GroupMessagePanel.jsx:1337",
+   "my-dashboard/src/hooks/useMessages.js:20"
+  ]
+ },
+ {
+  "id": "REL-005",
+  "title": "asyncio.wait_for around to_thread does not stop timed-out mirror sweeps: they keep running, overlap the next cycle and re-process the same 'pending' rows",
+  "severity": "medium",
+  "file": "backend/main.py",
+  "line": 428,
+  "locations": [
+   "backend/main.py:454-460",
+   "backend/main.py:480-486",
+   "backend/main.py:507-513",
+   "backend/providers/freepik/asset_mirror.py:195-201"
+  ]
+ },
+ {
+  "id": "SEC-026",
+  "title": "No request body size limit: unauthenticated endpoints parse arbitrarily large JSON (e.g. unbounded media_base64) before any check",
+  "severity": "medium",
+  "file": "backend/providers/envato/schemas.py",
+  "line": 178,
+  "locations": [
+   "backend/providers/elevenlabs/schemas.py:90",
+   "backend/providers/envato/router.py:226",
+   "backend/providers/freepik/schemas.py:32",
+   "backend/main.py:773"
+  ]
+ },
+ {
+  "id": "SEC-027",
+  "title": "Flow asset upload lets any ticketed user overwrite any generation mirrored video or image",
+  "severity": "medium",
+  "file": "backend/providers/flow/asset_upload.py",
+  "line": 110,
+  "locations": [
+   "backend/providers/flow/asset_upload.py:117",
+   "backend/providers/flow/asset_upload.py:143"
+  ]
+ },
+ {
+  "id": "SEC-028",
+  "title": "SSRF in background asset mirrors: any URL from a captured payload is fetched server-side with no host allowlist, followed redirects and no size limit",
+  "severity": "high",
+  "file": "backend/providers/freepik/asset_mirror.py",
+  "line": 119,
+  "locations": [
+   "backend/providers/freepik/asset_mirror.py:210",
+   "backend/providers/heygen/asset_mirror.py:120",
+   "backend/providers/flow/asset_mirror.py:101",
+   "backend/providers/elevenlabs/asset_mirror.py:117"
+  ]
+ },
+ {
+  "id": "BUG-014",
+  "title": "Normalization that loses a concurrent-insert race is dropped for good: the newer snapshot (completed status, credits) is never re-normalized",
+  "severity": "medium",
+  "file": "backend/providers/freepik/normalization.py",
+  "line": 672,
+  "locations": [
+   "backend/providers/freepik/router.py:176-186",
+   "backend/providers/heygen/normalization.py:736",
+   "backend/providers/chatgpt/normalization.py:668-700"
+  ]
+ },
+ {
+  "id": "ARCH-007",
+  "title": "Ownership/identity resolution is copy-pasted into ~13 provider pipelines; this is the root cause behind the merge_duplicate_* / reset_misattributed_* repair scripts",
+  "severity": "medium",
+  "file": "backend/providers/heygen/normalization.py",
+  "line": 151,
+  "locations": [
+   "backend/providers/freepik/normalization.py:123",
+   "backend/providers/heygen/normalization.py:151",
+   "backend/providers/elevenlabs/normalization.py:132",
+   "backend/providers/envato/normalization.py:104"
+  ]
+ },
+ {
+  "id": "SEC-029",
+  "title": "Unauthenticated media-push endpoints let anyone replace a generation stored asset and set its canonical URL",
+  "severity": "high",
+  "file": "backend/providers/suno/router.py",
+  "line": 278,
+  "locations": [
+   "backend/providers/suno/router.py:310",
+   "backend/providers/elevenlabs/router.py:227",
+   "backend/providers/elevenlabs/router.py:252",
+   "backend/providers/envato/router.py:181"
+  ]
+ },
+ {
+  "id": "PERF-004",
+  "title": "Activity tracker sets AuthProvider state every second, re-rendering the whole dashboard at 1 Hz",
+  "severity": "medium",
+  "file": "my-dashboard/src/hooks/useActivityTracker.js",
+  "line": 212,
+  "locations": [
+   "my-dashboard/src/hooks/useActivityTracker.js:369",
+   "my-dashboard/src/context/AuthContext.jsx:72",
+   "my-dashboard/src/context/AuthContext.jsx:382-393",
+   "my-dashboard/src/hooks/usePermissions.js:133-136"
+  ]
+ },
+ {
+  "id": "SEC-030",
+  "title": "Generation output URL/download endpoints only need require_user: any employee can enumerate record_id and fetch every other user AI output",
+  "severity": "medium",
+  "file": "backend/routers/credit_report_router.py",
+  "line": 466,
+  "locations": [
+   "backend/routers/credit_report_router.py:506",
+   "backend/routers/credit_report_router.py:491"
+  ]
+ },
+ {
+  "id": "BUG-015",
+  "title": "Reports module buckets by UTC days (naive start_dt, func.date(created_at), date.today()) while the Credit Report uses IST, so the same period gives different totals",
+  "severity": "medium",
+  "file": "backend/routers/reports_router.py",
+  "line": 68,
+  "locations": [
+   "backend/routers/reports_router.py:111-118",
+   "backend/routers/reports_router.py:534-539",
+   "backend/routers/reports_router.py:640-645",
+   "backend/routers/reports_router.py:894-899"
+  ]
+ },
+ {
+  "id": "SEC-031",
+  "title": "Spreadsheet formula injection in XLSX exports (task report, buffer sheet, report library); CSV exporters sanitise, XLSX exporters do not",
+  "severity": "medium",
+  "file": "backend/routers/task_report_router.py",
+  "line": 627,
+  "locations": [
+   "backend/routers/buffer_router.py:752",
+   "backend/utils/report_exports.py:173",
+   "backend/services/sheet_activity_service.py:309",
+   "backend/routers/rmw_data_export_router.py:799"
+  ]
+ },
+ {
+  "id": "SEC-032",
+  "title": "CSV exports built in the browser don't neutralise spreadsheet formulas (prompt text from captures)",
+  "severity": "medium",
+  "file": "my-dashboard/src/components/reports/ZomatoExcelReportStudio.jsx",
+  "line": 496,
+  "locations": [
+   "my-dashboard/src/components/reports/usageSpend/PeopleReportModal.jsx:122"
+  ]
+ },
+ {
+  "id": "SEC-033",
+  "title": "Activity clock trusts client-reported active/idle seconds: an employee can post a full day of active time",
+  "severity": "medium",
+  "file": "backend/routers/activity_router.py",
+  "line": 125,
+  "locations": [
+   "backend/routers/activity_router.py:22",
+   "backend/routers/activity_router.py:133"
+  ]
+ },
+ {
+  "id": "BUG-016",
+  "title": "Plain tasks completed via approve_task never get completed_at, so completion reports undercount",
+  "severity": "medium",
+  "file": "backend/routers/tasks_router.py",
+  "line": 6421,
+  "locations": [
+   "backend/routers/tasks_router.py:6426",
+   "backend/routers/tasks_router.py:6469",
+   "backend/routers/reports_router.py:517-524",
+   "backend/routers/reports_router.py:5143-5148"
+  ]
+ },
+ {
+  "id": "BUG-017",
+  "title": "assign/forward have no source-state guard: completed or revoked (cancelled) tasks can be reopened",
+  "severity": "medium",
+  "file": "backend/routers/tasks_router.py",
+  "line": 6989,
+  "locations": [
+   "backend/routers/tasks_router.py:6917 forward permission: any hod/spoc role, any department, any status",
+   "backend/routers/tasks_router.py:6039-6041 assign sets ASSIGNED from any status",
+   "backend/state_machines/catalog.py:26-52 (cancelled declared terminal; observer only logs)"
+  ]
+ },
+ {
+  "id": "BUG-018",
+  "title": "Realtime notifications are sent before the transaction commits",
+  "severity": "medium",
+  "file": "backend/routers/tasks_router.py",
+  "line": 1849,
+  "locations": [
+   "backend/routers/tasks_router.py:4265-4346 create_task",
+   "backend/routers/tasks_router.py:6486-6496 approve_task",
+   "backend/routers/tasks_router.py:4359-4361 rollback after notifications already sent"
+  ]
+ },
+ {
+  "id": "BUG-019",
+  "title": "Reference-suggestions cache is shared across users and checks auth inside the body, so cache hits serve unauthenticated callers",
+  "severity": "medium",
+  "file": "backend/routers/tasks_router.py",
+  "line": 5561,
+  "locations": [
+   "backend/utils/cache.py:178-184 cache hit returns before the handler body",
+   "backend/routers/tasks_router.py:1764-1777 (same pitfall documented and fixed for the asset endpoints)"
+  ]
+ },
+ {
+  "id": "SEC-034",
+  "title": "Any hod can approve tasks of every department, and hod/faculty roles come from self-declared free-text position",
+  "severity": "medium",
+  "file": "backend/routers/tasks_router.py",
+  "line": 1002,
+  "locations": [
+   "backend/routers/tasks_router.py:1000",
+   "backend/routers/tasks_router.py:1028",
+   "backend/routers/tasks_router.py:1188",
+   "backend/utils/permissions.py:20"
+  ]
+ },
+ {
+  "id": "SEC-035",
+  "title": "/api/tasks/reference-suggestions cached with vary_by_user=False: cache hits skip the in-body auth check and serve company project data to unauthenticated callers",
+  "severity": "medium",
+  "file": "backend/routers/tasks_router.py",
+  "line": 5561,
+  "locations": [
+   "backend/utils/cache.py:173",
+   "backend/routers/tasks/task_core_router.py:10",
+   "backend/utils/cache.py:178-184 cache hit returns before the handler body",
+   "backend/routers/tasks_router.py:1764-1777 (same pitfall documented and fixed for the asset endpoints)"
+  ]
+ },
+ {
+  "id": "SEC-036",
+  "title": "Task links and attachment URLs accept any scheme server-side and are rendered as <a href> (React 18): javascript: links give stored XSS on click",
+  "severity": "medium",
+  "file": "backend/routers/tasks_router.py",
+  "line": 855,
+  "locations": [
+   "backend/routers/tasks_router.py:759",
+   "backend/routers/tasks_router.py:3250",
+   "backend/routers/groups_router.py:151",
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/inbox/InboxCard.jsx:427"
+  ]
+ },
+ {
+  "id": "SEC-037",
+  "title": "Task and result links rendered as raw href; javascript: links accepted by the API",
+  "severity": "medium",
+  "file": "my-dashboard/src/components/leftsidebar/compofleftsidebar/inbox/InboxCard.jsx",
+  "line": 427,
+  "locations": [
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/inbox/InboxCard.jsx:757",
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/inbox/TaskDetailModal.jsx:316",
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/inbox/TaskDetailModal.jsx:382",
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/outbox/OutboxTaskCard.jsx:331"
+  ]
+ },
+ {
+  "id": "SEC-044",
+  "title": "Edge worker reflects any *.workers.dev / *.onrender.com / localhost / 192.168.* origin with credentials, compares the purge secret non-constant-time, and marks per-user responses Cache-Control: public",
+  "severity": "high",
+  "file": "my-dashboard/cloudflare/worker.js",
+  "line": 30,
+  "locations": [
+   "my-dashboard/cloudflare/worker.js:51",
+   "my-dashboard/cloudflare/worker.js:161",
+   "my-dashboard/cloudflare/worker.js:266",
+   "render.yaml:42"
+  ]
+ },
+ {
+  "id": "SEC-058",
+  "title": "HOD/faculty/SPOC roles are derived from a free-text position substring, and the HOD branch of can_approve has no department scope, so a job title containing hod grants company-wide task approval",
+  "severity": "medium",
+  "file": "backend/routers/tasks_router.py",
+  "line": 891,
+  "locations": [
+   "backend/routers/tasks_router.py:885-906 role_set",
+   "backend/routers/tasks_router.py:1002-1003 can_approve HOD branch (no department check)",
+   "backend/routers/tasks_router.py:1030 can_approve_stage HOD requires same department (inconsistent)",
+   "backend/routers/auth_router.py:526-532 UserRegister.position free text"
+  ]
+ },
+ {
+  "id": "SEC-059",
+  "title": "Sheet Activity webhook secret lives in a container-bound Apps Script, so every spreadsheet editor can read it and forge audit history for any spreadsheet",
+  "severity": "medium",
+  "file": "apps-script/Code.gs",
+  "line": 228,
+  "locations": [
+   "apps-script/Code.gs:1-14 (bound script, secret in Script Properties)",
+   "apps-script/Code.gs:236-240",
+   "apps-script/RankingLog.gs:93-103 (same secret)",
+   "backend/routers/sheet_activity_router.py:44-53 (one global secret)"
+  ]
+ },
+ {
+  "id": "SEC-060",
+  "title": "Sheet Activity scope ignores the per-sheet open permission, and an Add Sheets grantee can register any spreadsheet id to read its full edit history",
+  "severity": "medium",
+  "file": "backend/routers/sheet_activity_router.py",
+  "line": 104,
+  "locations": [
+   "backend/routers/sheet_activity_router.py:104-113 (_scope = every membership)",
+   "backend/routers/sheet_activity_router.py:134-202 (list, summary, options, export.csv)",
+   "backend/services/sheets/queries.py:43-47 (visible_sheet_ids ignores can_open)",
+   "backend/routers/sheets_router.py:201-231 (create_sheet commits the row and a full-permission membership before polling)"
+  ]
+ },
+ {
+  "id": "REL-009",
+  "title": "RMW AI chat has no concurrency or spend cap: each request holds a sync threadpool slot for up to 6 LLM rounds, so one user can stall a worker",
+  "severity": "medium",
+  "file": "backend/routers/assistant_router.py",
+  "line": 229,
+  "locations": [
+   "backend/routers/assistant_router.py:44-49 (6 rounds, 20 turns, 40k-char turns)",
+   "backend/routers/assistant_router.py:103-116 (counts request starts per worker, not requests in flight)",
+   "backend/routers/assistant_router.py:132-133 (90 s timeout, 2 retries)",
+   "backend/routers/assistant_router.py:180-191 (max_tokens 16000 per round)"
+  ]
+ },
+ {
+  "id": "PERF-011",
+  "title": "Sheets poller loads the whole exported workbook (up to 50 MB compressed) with openpyxl in full mode inside the web workers",
+  "severity": "medium",
+  "file": "backend/services/sheets/public_export.py",
+  "line": 127,
+  "locations": [
+   "backend/services/sheets/public_export.py:26 (MAX_BYTES 50 MB)",
+   "backend/services/sheets/public_export.py:73 (size checked only after the full body is in memory)",
+   "backend/main.py:339-349 (poll every 90 s in the web workers)",
+   "backend/routers/sheets_router.py:226 (first poll runs inline)"
+  ]
+ },
+ {
+  "id": "SEC-061",
+  "title": "SEC-001 fix is not released: manifest version unchanged (0.1.103) and the signed release-output/extension.zip still contains the *.workers.dev / *.onrender.com trust",
+  "severity": "high",
+  "file": "browser-extension/tool-hub-autologin-updater-test/manifest.json",
+  "line": 5,
+  "locations": [
+   "browser-extension/release-output/version.json:2 (version 0.1.103, released 2026-11-25T12:50)",
+   "browser-extension/release-output/extension.zip!content-dashboard.js:19-30 (DASHBOARD_HOST_SUFFIXES incl. .workers.dev)",
+   "browser-extension/release-output/extension.zip!manifest.json:97,114 (https://*.workers.dev/*)",
+   "browser-extension/tool-hub-autologin-updater-test/background-updater.js (updates only when compareVersions(latest, current) > 0)"
+  ]
+ },
+ {
+  "id": "SEC-062",
+  "title": "Remaining credential_id IDOR: usage-event attaches any credential to the caller events and /usage-report then returns that credential decrypted login identifier",
+  "severity": "medium",
+  "file": "backend/routers/it_tools_router.py",
+  "line": 3798,
+  "locations": [
+   "backend/routers/it_tools_router.py:1192-1213 (_resolve_usage_event_credential returns any credential of the tool by id)",
+   "backend/routers/it_tools_router.py:2896-2897 (_resolve_usage_event_actor accepts the plain session user, no ticket needed)",
+   "backend/routers/it_tools_router.py:5421-5437 (usage-report decrypts loginIdentifier for every credential_id on the caller events)",
+   "backend/routers/it_tools_router.py:5568, :5713 (Kling export/raw export, same decrypt)"
+  ]
+ },
+ {
+  "id": "BUG-029",
+  "title": "Regression: Kling outputs stored as /api/files/open?path= URLs can no longer be downloaded server-side or opened from no-login report links",
+  "severity": "medium",
+  "file": "backend/routers/credit_report_router.py",
+  "line": 523,
+  "locations": [
+   "browser-extension/tool-hub-autologin-updater-test/background-main.js:2457-2475",
+   "browser-extension/tool-hub-autologin-updater-test/content-kling.js:1351-1356",
+   "backend/utils/generation_backfill.py:313-314",
+   "backend/utils/credit_report/facts.py:1192-1198"
+  ]
+ },
+ {
+  "id": "SEC-064",
+  "title": "SEC-015 fix incomplete: ~16 dashboard links still render raw captured provider URLs as href (stored XSS), and provider ingest has no scheme check (Suno media push is anonymous)",
+  "severity": "high",
+  "file": "my-dashboard/src/components/reports/sections/UserDetail.jsx",
+  "line": 703,
+  "locations": [
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/tabs/suno-capture/GenerationDetailPanel.jsx:116,121",
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/tabs/elevenlabs-capture/GenerationDetailPanel.jsx:136,141",
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/tabs/envato-capture/GenerationDetailPanel.jsx:117,122",
+   "my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/tabs/envato-capture/DownloadDetailPanel.jsx:114,170"
+  ]
+ },
+ {
+  "id": "SEC-065",
+  "title": "Server-side javascript: link check skipped on task create, workflow stage submit, drafts and DM attachments",
+  "severity": "medium",
+  "file": "backend/routers/tasks_router.py",
+  "line": 4155,
+  "locations": [
+   "backend/routers/tasks_router.py:4162 (create: attachments url)",
+   "backend/routers/tasks_router.py:1630-1637 (_set_stage_current_submission links_json/attachments; reached from submit_task_stage :4953 and the workflow branch :6098)",
+   "backend/routers/drafts_router.py:69",
+   "backend/routers/direct_messages_router.py:74"
+  ]
+ },
+ {
+  "id": "SEC-066",
+  "title": "Presigned/multipart upload path (the dashboard's default) bypasses the new active-content and size guards",
+  "severity": "medium",
+  "file": "backend/routers/upload.py",
+  "line": 464,
+  "locations": [
+   "backend/routers/upload.py:469 (create_multipart_upload ContentType=attachment mimetype)",
+   "backend/routers/upload.py:502,512 (presigned PUT signs the client ContentType)",
+   "backend/routers/upload.py:346-356 (no ContentLength bound in the presigned PUT)",
+   "my-dashboard/src/services/api.js:110-117,1674 (SPA sends file.type and uses presign first)"
+  ]
+ },
+ {
+  "id": "SEC-067",
+  "title": "POST /upload still spools the entire multipart body to temp disk for anonymous callers: auth and UPLOAD_MAX_BYTES run only after FastAPI parses the form",
+  "severity": "medium",
+  "file": "backend/routers/upload.py",
+  "line": 596,
+  "locations": [
+   "backend/venv/Lib/site-packages/fastapi/routing.py:461-468 (await request.form() before solve_dependencies at :528)",
+   "backend/routers/upload.py:608",
+   "backend/main.py:763-767 (FastAPI() without max_body_size)",
+   "audit/raw/_fixreview2/upload_order.py (5 MB parsed, then 401)"
+  ]
+ }
+]

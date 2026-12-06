@@ -1729,7 +1729,14 @@ def test_api():
     client = TestClient(app)
 
     _assert(client.get("/api/reports/credit/export.xlsx").status_code == 403, "ungranted user is refused")
-    # Output links only need a signed-in account.
+    # Round 10 (SEC-030): output links need Usage & Spend access or the generation's
+    # ownership - a plain signed-in account no longer opens other people's outputs.
+    _assert(client.get(f"/api/reports/credit/output/Kling/{IDS['kling_event']}").status_code == 404,
+            "an ungranted non-owner can't open someone else's output")
+
+    with SessionLocal() as db:
+        db.add(UserFeatureAccess(user_id=IDS["Plain"], feature="credit_report"))
+        db.commit()
     r = client.get(f"/api/reports/credit/output/Kling/{IDS['kling_event']}")
     _assert(r.status_code == 200 and r.json()["url"] == "https://cdn.kling.example/k1.mp4", "output lookup")
     _assert(client.get("/api/reports/credit/output/Kling/999999").status_code == 404, "missing output 404")
@@ -1737,10 +1744,6 @@ def test_api():
         suno_id = db.query(SunoGeneration.id).filter(SunoGeneration.provider_creation_id == "s1").scalar()
     r = client.get(f"/api/reports/credit/output/Suno/{suno_id}")
     _assert(r.status_code == 200 and r.json()["url"].startswith("https://"), "Suno falls back without R2")
-
-    with SessionLocal() as db:
-        db.add(UserFeatureAccess(user_id=IDS["Plain"], feature="credit_report"))
-        db.commit()
     r = client.get("/api/reports/credit/export.xlsx", params={"start": OCT1, "end": OCT7})
     _assert(r.status_code == 200, f"granted user downloads: {r.status_code} {r.text[:200]}")
     _assert('filename="credit-report_2026-10-01_to_2026-10-07.xlsx"' in r.headers["content-disposition"],

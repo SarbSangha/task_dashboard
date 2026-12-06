@@ -20,34 +20,58 @@ const AUTH_LOGIN_RETRY_BASE_DELAY_MS = 900;
 
 const canUseBrowserStorage = () => typeof window !== 'undefined';
 
+// Round 9 (BUG-F1-10): a browser that blocks site data throws on localStorage
+// access - inside the request interceptor that failed EVERY request (login too).
 const getStoredSessionToken = () => {
   if (!canUseBrowserStorage()) return '';
-  return (
-    window.localStorage.getItem(SESSION_TOKEN_STORAGE_KEY)
-    || window.sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY)
-    || ''
-  );
+  try {
+    return (
+      window.localStorage.getItem(SESSION_TOKEN_STORAGE_KEY)
+      || window.sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY)
+      || ''
+    );
+  } catch {
+    return '';
+  }
 };
 
 const storeSessionToken = (token, rememberMe = false) => {
   if (!canUseBrowserStorage()) return;
   const normalized = `${token || ''}`.trim();
-  window.localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
-  window.sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
-  window.localStorage.removeItem(SESSION_TOKEN_REMEMBER_KEY);
+  try {
+    window.localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    window.sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    window.localStorage.removeItem(SESSION_TOKEN_REMEMBER_KEY);
 
-  if (!normalized) return;
+    if (!normalized) return;
 
-  const targetStorage = rememberMe ? window.localStorage : window.sessionStorage;
-  targetStorage.setItem(SESSION_TOKEN_STORAGE_KEY, normalized);
-  window.localStorage.setItem(SESSION_TOKEN_REMEMBER_KEY, rememberMe ? '1' : '0');
+    const targetStorage = rememberMe ? window.localStorage : window.sessionStorage;
+    targetStorage.setItem(SESSION_TOKEN_STORAGE_KEY, normalized);
+    window.localStorage.setItem(SESSION_TOKEN_REMEMBER_KEY, rememberMe ? '1' : '0');
+  } catch {
+    // storage blocked: the HttpOnly session cookie still carries the session
+  }
+};
+
+// LEAK-011: the unsent task draft sits in localStorage; it must not survive a
+// logout (or a lost session) and show up for the next person on this browser.
+export const clearLocalTaskDraft = () => {
+  try {
+    localStorage.removeItem('taskDraft');
+  } catch {
+    // storage unavailable
+  }
 };
 
 const clearStoredSessionToken = () => {
   if (!canUseBrowserStorage()) return;
-  window.localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
-  window.sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
-  window.localStorage.removeItem(SESSION_TOKEN_REMEMBER_KEY);
+  try {
+    window.localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    window.sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    window.localStorage.removeItem(SESSION_TOKEN_REMEMBER_KEY);
+  } catch {
+    // storage blocked - nothing stored to clear
+  }
 };
 
 // ==================== SINGLE AXIOS INSTANCE ====================
@@ -216,7 +240,11 @@ const withAuthLoginRetry = async (fn) => {
     } catch (error) {
       lastError = error;
       const status = error?.response?.status;
-      const isRetryableStatus = !status || status === 408 || status === 429 || status >= 500;
+      // BUG-021: never retry a login on 429 (it only burns more of the rate
+      // limit) or on a timeout (the first attempt may still succeed). Retry
+      // only when the request never reached the server, or on 503 "busy".
+      const neverSent = !status && error?.code === 'ERR_NETWORK';
+      const isRetryableStatus = neverSent || status === 503;
       if (attempt >= AUTH_LOGIN_RETRY_COUNT || !isRetryableStatus || isRequestCanceled(error)) {
         break;
       }
@@ -253,7 +281,9 @@ const uploadFilesLegacy = async (files, options = {}) => {
 };
 
 const uploadFileDirectToR2 = async (file, target, tracker, fileIndex) => {
-  const contentType = file.type || target?.headers?.['Content-Type'] || 'application/octet-stream';
+  // Use the type the server signed: it stores HTML/SVG as a plain download
+  // (FIX2-04), and the presigned URL only accepts the signed Content-Type.
+  const contentType = target?.headers?.['Content-Type'] || file.type || 'application/octet-stream';
 
   await withUploadRetry(async () => {
     await axios.put(target.uploadUrl, file, {
@@ -405,9 +435,31 @@ api.interceptors.request.use((config) => {
 });
 
 // ==================== RESPONSE INTERCEPTOR ====================
+// Round 9 (BUG-F1-04): a FastAPI validation error (422) sends `detail` as a LIST of
+// {loc, msg} objects; ~176 places render `data.detail` straight into JSX, and a list
+// of objects throws during render. Turn it into one readable string here (the
+// original stays in `detailRaw`). Object details (login codes) are left as they are.
+export function formatValidationDetail(detail) {
+  return detail
+    .map((item) => {
+      if (typeof item === 'string') return item;
+      const msg = `${item?.msg || item?.message || ''}`.trim();
+      const loc = Array.isArray(item?.loc) ? item.loc.filter((part) => part !== 'body') : [];
+      const field = loc.length ? loc[loc.length - 1] : '';
+      return field && msg ? `${field}: ${msg}` : msg;
+    })
+    .filter(Boolean)
+    .join('; ') || 'The request was not valid.';
+}
+
 api.interceptors.response.use(
   response => response,
   error => {
+    const data = error.response?.data;
+    if (data && typeof data === 'object' && Array.isArray(data.detail)) {
+      data.detailRaw = data.detail;
+      data.detail = formatValidationDetail(data.detail);
+    }
     if (error.response?.status === 401) {
       const requestUrl = `${error.config?.url || ''}`;
       const isActivityCall = requestUrl.includes('/api/activity/');
@@ -420,16 +472,67 @@ api.interceptors.response.use(
         ? window.location.hash.slice(1).split('?')[0]
         : '';
       const routePath = legacyHashPath || (window.location.pathname || '').split('?')[0];
-      const publicPaths = ['/login', '/register', '/forgot-password', '/reset-password'];
+      // Round 11 (BUG-R11-F1-04): /open-output handles signed-out visitors itself (it saves the
+      // output link, then goes to login). Treating its bootstrap 401 as a "lost session" fired a
+      // hard redirect that raced the page saving the link - when it won, the link was dropped.
+      const publicPaths = ['/login', '/register', '/forgot-password', '/reset-password', '/open-output'];
       if (!publicPaths.includes(routePath)) {
-        clearStoredSessionToken();
-        console.log(`❌ 401 Unauthorized (${requestUrl}) - redirecting to login`);
-        window.location.href = '/login';
+        // CHK-001: confirm the session is really gone before logging out. One
+        // shared /api/auth/me check per burst of 401s; a 5xx / network error
+        // (server busy) never logs anyone out.
+        return confirmSessionLost().then(async (lost) => {
+          if (lost) await endLostSession(`401 Unauthorized (${requestUrl})`);
+          return Promise.reject(error);
+        });
       }
     }
     return Promise.reject(error);
   }
 );
+
+// The session is really gone: drop the token, remove this browser's push
+// subscription (LEAK-010 - on a shared PC the previous user kept getting
+// notifications), then go to the login page.
+const endLostSession = async (reason) => {
+  clearStoredSessionToken();
+  clearLocalTaskDraft();
+  try {
+    const { cleanupWebPushSubscription } = await import('../utils/webPush');
+    await Promise.race([
+      cleanupWebPushSubscription({ removeServerSubscription: false, removeBrowserSubscription: true }),
+      new Promise((resolve) => setTimeout(resolve, 1500)),
+    ]);
+  } catch {
+    // best effort
+  }
+  console.log(`❌ ${reason} - session confirmed gone, redirecting to login`);
+  window.location.href = '/login';
+};
+
+let sessionCheckInFlight = null;
+const confirmSessionLost = () => {
+  if (!sessionCheckInFlight) {
+    sessionCheckInFlight = axios.get(`${API_URL}/api/auth/me`, {
+      withCredentials: true,
+      headers: getStoredSessionToken() ? { 'X-Session-Id': getStoredSessionToken() } : {},
+      timeout: 15000,
+    })
+      .then(() => false)
+      .catch((err) => err?.response?.status === 401)
+      .finally(() => { setTimeout(() => { sessionCheckInFlight = null; }, 2000); });
+  }
+  return sessionCheckInFlight;
+};
+
+// Round 11 (BUG-R11-F1-01): for callers outside the axios interceptor (the activity
+// heartbeat skips the global 401 handling): confirm the session is really gone, then end it
+// the full way - token, task draft and this browser's push subscription removed (LEAK-010 /
+// LEAK-011), then the login page. Resolves true when the session was gone.
+export const endSessionIfLost = async (reason) => {
+  const lost = await confirmSessionLost();
+  if (lost) await endLostSession(reason);
+  return lost;
+};
 
 // ==================== AUTH API ====================
 export const authAPI = {
@@ -454,6 +557,9 @@ export const authAPI = {
         timeout: AUTH_REQUEST_TIMEOUT_MS,
       })
     );
+    // Any socket still open belongs to the previous session - drop it so the
+    // new user gets a fresh one instead of inheriting the old user's events.
+    closeRealtimeSocket();
     if (response.data?.sessionToken) {
       storeSessionToken(response.data.sessionToken, rememberMe);
     }
@@ -466,6 +572,7 @@ export const authAPI = {
       return response.data;
     } finally {
       clearStoredSessionToken();
+      closeRealtimeSocket();
     }
   },
 
@@ -790,6 +897,8 @@ export const taskAPI = {
             mimetype: item.mimetype || item.type || null,
             size: item.size || null,
             storage: item.storage || null,
+            // Round 9 (SEC-B1-04): proves this user uploaded a just-uploaded file.
+            uploaderSig: item.uploaderSig || undefined,
           }))
           .filter((item) => item.url || item.filename || item.originalName)
       : [];
@@ -1030,6 +1139,13 @@ export const taskAPI = {
     return response.data;
   },
 
+  // Undo your own Need Improvement / Request Revision while the employee
+  // hasn't started on it. Works for plain and workflow tasks alike.
+  withdrawImprovement: async (taskId, comments = '') => {
+    const response = await api.post(`/api/tasks/${taskId}/actions/withdraw-improvement`, { comments });
+    return response.data;
+  },
+
   requestStageImprovement: async (taskId, stageId, comments = '') => {
     const response = await api.post(`/api/tasks/${taskId}/stages/${stageId}/request-improvement`, { comments });
     return response.data;
@@ -1148,6 +1264,11 @@ export const taskAPI = {
     return response.data;
   },
 
+  // Round 9 (PERF-F4-01): one request for "Mark all read".
+  markNotificationsRead: async (ids) => {
+    const response = await api.post('/api/tasks/notifications/read-all', { ids });
+    return response.data;
+  },
   markNotificationRead: async (notificationId) => {
     const response = await api.post(`/api/tasks/notifications/${notificationId}/read`);
     return response.data;
@@ -1204,8 +1325,9 @@ export const groupAPI = {
     return response.data;
   },
 
-  listMessages: async (groupId) => {
-    const response = await api.get(`/api/groups/${groupId}/messages`);
+  // Round 9 (BUG-F3-04): params.before_message_id pages back through older history.
+  listMessages: async (groupId, params = {}) => {
+    const response = await api.get(`/api/groups/${groupId}/messages`, { params });
     return response.data;
   },
 
@@ -1288,8 +1410,8 @@ export const directMessageAPI = {
     return response.data;
   },
 
-  listMessages: async (userId) => {
-    const response = await api.get(`/api/direct-messages/conversations/${userId}/messages`);
+  listMessages: async (userId, params = {}) => {
+    const response = await api.get(`/api/direct-messages/conversations/${userId}/messages`, { params });
     return response.data;
   },
 
@@ -1357,20 +1479,33 @@ export const directMessageAPI = {
 const realtimeSubscribers = new Map();
 let realtimeSubscriberSeq = 0;
 let realtimeSocket = null;
+// BUG-024: closes in a row that never reached onopen (see socket.onclose).
+let realtimeVisibleWaiter = null;          // round 11 (BUG-R11-F1-02)
+let realtimeLastReplacedReconnectAt = 0;
+let realtimeFailedOpens = 0;
+const REALTIME_MAX_FAILED_OPENS = 3;
 let realtimeReconnectTimer = null;
 let realtimeIdleCloseTimer = null;
 let realtimeHeartbeatTimer = null;
 let realtimeBackoffMs = 1000;
 let realtimeLastActivityAt = 0;
+let realtimeLastPingAt = 0;
 let realtimeHasConnectedBefore = false;
 let realtimeLifecycleListenersAttached = false;
 const REALTIME_MIN_BACKOFF_MS = 1000;
 const REALTIME_MAX_BACKOFF_MS = 10000;
+// A socket counts as "connected" (resets the backoff) only after staying up this long.
+const REALTIME_STABLE_MS = 10000;
 const REALTIME_HEARTBEAT_MS = 20000;
-// No pong/message for this long means the connection died silently (laptop
-// sleep, Wi-Fi switch, proxy idle timeout) - the browser may not fire
-// onclose for minutes, and every notification in between would be lost.
-const REALTIME_STALE_AFTER_MS = 50000;
+// A ping left unanswered this long means the connection died silently (laptop
+// sleep, Wi-Fi switch, proxy idle timeout) - the browser may not fire onclose
+// for minutes, and every notification in between would be lost.
+// Measured from the PING, not from the last message: Chrome runs a background
+// tab's timers only about once a minute, so "nothing heard for 50 s" used to be
+// true on every tick of a hidden dashboard tab and reconnected it every minute
+// (seen in the live logs: ~9 reconnects a minute from one office). The server
+// also sends a keepalive every 25 s (tasks_router.notifications_ws).
+const REALTIME_PONG_TIMEOUT_MS = 15000;
 const REALTIME_RESUME_CHECK_MS = 5000;
 
 const buildRealtimeWsUrl = () => {
@@ -1450,10 +1585,41 @@ const restartRealtimeSocket = () => {
   ensureRealtimeSocket();
 };
 
+// Logout must not leave the previous user's authenticated socket behind: the
+// last-unsubscriber path above only closes it after a 3 s idle timer, so a new
+// login inside that window would inherit the old user's socket (and their
+// events). Called from authAPI.logout and before a new login stores its token;
+// the next subscriber then opens a fresh socket with the new credentials.
+export const closeRealtimeSocket = () => {
+  clearRealtimeTimers();
+  realtimeSocketEpoch += 1;
+  realtimeTicketPending = false;
+  const socket = realtimeSocket;
+  realtimeSocket = null;
+  if (socket) {
+    // Detach first (as restartRealtimeSocket does) so a late onclose cannot
+    // touch the next socket's state.
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
+    try {
+      socket.close();
+    } catch {
+      // no-op
+    }
+    broadcastRealtime('close', { code: 4000, reason: 'logout' });
+  }
+  realtimeHasConnectedBefore = false;
+  realtimeFailedOpens = 0;
+  realtimeBackoffMs = REALTIME_MIN_BACKOFF_MS;
+};
+
 const sendRealtimePing = () => {
   if (!realtimeSocket || realtimeSocket.readyState !== WebSocket.OPEN) return;
   try {
     realtimeSocket.send('ping');
+    realtimeLastPingAt = Date.now();
   } catch {
     // no-op
   }
@@ -1463,8 +1629,10 @@ const ensureRealtimeHeartbeat = () => {
   if (realtimeHeartbeatTimer) return;
   realtimeHeartbeatTimer = window.setInterval(() => {
     if (!realtimeSocket || realtimeSocket.readyState !== WebSocket.OPEN) return;
-    if (Date.now() - realtimeLastActivityAt > REALTIME_STALE_AFTER_MS) {
-      restartRealtimeSocket();
+    const waitingForPong = realtimeLastPingAt > realtimeLastActivityAt;
+    if (waitingForPong) {
+      // Only a ping that really went unanswered means the socket is dead.
+      if (Date.now() - realtimeLastPingAt > REALTIME_PONG_TIMEOUT_MS) restartRealtimeSocket();
       return;
     }
     sendRealtimePing();
@@ -1505,22 +1673,62 @@ const attachRealtimeLifecycleListeners = () => {
   });
 };
 
+// Round 10: a tab signed in WITHOUT "remember me" has its token only in the tab that
+// logged in (sessionStorage); every other tab is signed in by the HttpOnly cookie, which
+// the socket ignores on purpose (SEC-013). Those tabs were refused (4401) on every
+// reconnect - "Syncing…" loops and no live messages. They now fetch a 60 s socket ticket
+// with the cookie and connect with it.
+let realtimeTicketPending = false;
+// Bumped by closeRealtimeSocket (logout): a ticket fetch still in flight from
+// the previous session must neither keep `pending` stuck nor open a socket
+// with the old user's ticket for the next sign-in.
+let realtimeSocketEpoch = 0;
+
 const ensureRealtimeSocket = () => {
   if (typeof window === 'undefined') return;
   if (realtimeSubscribers.size === 0) return;
-  if (isRealtimeSocketLive()) return;
+  if (isRealtimeSocketLive() || realtimeTicketPending) return;
 
   attachRealtimeLifecycleListeners();
   clearRealtimeTimers();
   const protocols = buildRealtimeWsProtocols();
-  const socket = protocols
-    ? new WebSocket(buildRealtimeWsUrl(), protocols)
-    : new WebSocket(buildRealtimeWsUrl());
+  if (protocols) {
+    openRealtimeSocket(protocols);
+    return;
+  }
+  realtimeTicketPending = true;
+  const epoch = realtimeSocketEpoch;
+  api.get('/api/tasks/ws/ticket', { timeout: BACKGROUND_REQUEST_TIMEOUT_MS })
+    .then((response) => {
+      if (epoch !== realtimeSocketEpoch) return; // logged out meanwhile - stale ticket
+      realtimeTicketPending = false;
+      const ticket = `${response?.data?.ticket || ''}`.trim();
+      if (!ticket || realtimeSubscribers.size === 0 || isRealtimeSocketLive()) {
+        if (!ticket) scheduleRealtimeReconnect();
+        return;
+      }
+      openRealtimeSocket(['rmw-session', `rmw-ticket.${ticket}`]);
+    })
+    .catch(() => {
+      if (epoch !== realtimeSocketEpoch) return;
+      realtimeTicketPending = false;
+      scheduleRealtimeReconnect();
+    });
+};
+
+const openRealtimeSocket = (protocols) => {
+  const socket = new WebSocket(buildRealtimeWsUrl(), protocols);
   realtimeSocket = socket;
 
   socket.onopen = () => {
-    realtimeBackoffMs = REALTIME_MIN_BACKOFF_MS;
+    socket.rmwOpened = true;
+    socket.rmwOpenedAt = Date.now();
+    // Backoff and the failed-open count are reset in onclose, only once a socket has
+    // really stayed up (REALTIME_STABLE_MS). Resetting them here let a socket the
+    // server accepts and closes at once (1013 "try again later", a refused session)
+    // reconnect every second - and every open made the panels refetch ("Syncing…").
     realtimeLastActivityAt = Date.now();
+    realtimeLastPingAt = 0;
     ensureRealtimeHeartbeat();
     // Subscribers use `reconnected` to catch up on events sent while offline.
     broadcastRealtime('open', { reconnected: realtimeHasConnectedBefore });
@@ -1543,14 +1751,65 @@ const ensureRealtimeSocket = () => {
   };
 
   socket.onclose = (event) => {
-    if (realtimeSocket === socket) {
-      realtimeSocket = null;
-    }
+    if (realtimeSocket !== socket) return; // round 9 (LEAK-F1-08): an old socket's late close must not touch the current one
+    realtimeSocket = null;
     if (realtimeHeartbeatTimer) {
       window.clearInterval(realtimeHeartbeatTimer);
       realtimeHeartbeatTimer = null;
     }
     broadcastRealtime('close', event);
+    const livedMs = socket.rmwOpened ? Date.now() - (socket.rmwOpenedAt || 0) : 0;
+    if (livedMs >= REALTIME_STABLE_MS) {
+      realtimeFailedOpens = 0;
+      realtimeBackoffMs = REALTIME_MIN_BACKOFF_MS;
+    }
+    // BUG-024: 4401 (1008 from older servers) = the server refused this
+    // session. Reconnecting forever just hammered the server; confirm the
+    // session and log out if it's gone. Safety net: several attempts in a row
+    // that never opened - or opened and were closed straight away - (a proxy may
+    // hide the close code) trigger the same check.
+    if (livedMs < REALTIME_STABLE_MS) realtimeFailedOpens += 1;
+    const refused = event?.code === 4401 || event?.code === 1008;
+    if (refused || realtimeFailedOpens >= REALTIME_MAX_FAILED_OPENS) {
+      realtimeFailedOpens = 0;
+      confirmSessionLost().then((lost) => {
+        if (lost) endLostSession('Realtime socket rejected the session');
+        else scheduleRealtimeReconnect();
+      });
+      return;
+    }
+    // Round 9 (SEC-B2-08): 4409 = this socket was replaced because the user has
+    // too many tabs open. Reconnecting at once would knock out another tab, and
+    // so on forever - reconnect only when the user comes back to THIS tab.
+    if (event?.code === 4409) {
+      // Round 11 (BUG-R11-F1-02): the replaced socket is very often the tab the user is LOOKING
+      // at (the oldest one). That tab only waited for a visibilitychange it never got - it
+      // silently stopped receiving live events. A visible tab now reconnects after a short
+      // pause (at most once a minute, so two visible windows can't knock each other out in a
+      // loop); a background tab still waits until it is shown. One listener only - each 4409
+      // used to add another.
+      if (realtimeVisibleWaiter) {
+        document.removeEventListener('visibilitychange', realtimeVisibleWaiter);
+        realtimeVisibleWaiter = null;
+      }
+      const now = Date.now();
+      if (document.visibilityState === 'visible' && now - realtimeLastReplacedReconnectAt > 60000) {
+        realtimeLastReplacedReconnectAt = now;
+        window.setTimeout(() => {
+          if (realtimeSubscribers.size > 0) scheduleRealtimeReconnect();
+        }, 2000);
+        return;
+      }
+      realtimeVisibleWaiter = () => {
+        if (document.visibilityState !== 'visible') return;
+        document.removeEventListener('visibilitychange', realtimeVisibleWaiter);
+        realtimeVisibleWaiter = null;
+        realtimeLastReplacedReconnectAt = Date.now();
+        scheduleRealtimeReconnect();
+      };
+      document.addEventListener('visibilitychange', realtimeVisibleWaiter);
+      return;
+    }
     scheduleRealtimeReconnect();
   };
 };
@@ -1571,8 +1830,19 @@ export const subscribeRealtimeNotifications = ({ onMessage, onOpen, onClose, onE
     clearRealtimeTimers();
     realtimeIdleCloseTimer = window.setTimeout(() => {
       if (realtimeSubscribers.size > 0) return;
-      if (realtimeSocket && realtimeSocket.readyState <= WebSocket.OPEN) {
-        realtimeSocket.close();
+      const idleSocket = realtimeSocket;
+      if (idleSocket) {
+        // Round 9 (LEAK-F1-08): detach first (as restartRealtimeSocket does) - its
+        // late onclose used to clear the NEXT socket's heartbeat and reconnect state.
+        idleSocket.onopen = null;
+        idleSocket.onmessage = null;
+        idleSocket.onerror = null;
+        idleSocket.onclose = null;
+        if (idleSocket.readyState <= WebSocket.OPEN) idleSocket.close();
+      }
+      if (realtimeHeartbeatTimer) {
+        window.clearInterval(realtimeHeartbeatTimer);
+        realtimeHeartbeatTimer = null;
       }
       realtimeSocket = null;
     }, 3000);
@@ -1927,7 +2197,8 @@ export const generationRecordsAPI = {
     if (!attachment?.path) throw new Error('The video upload did not finish. Try again.');
     const response = await api.put(
       `/api/generations/${generationId}/video/uploaded`,
-      { key: attachment.path, fileName: file.name },
+      // uploaderSig: proof this admin uploaded the file (round 11, SEC-R11-B1-07).
+      { key: attachment.path, fileName: file.name, uploaderSig: attachment.uploaderSig },
       { ...requestConfig, timeout: 0 },
     );
     onProgress?.(100);
@@ -1972,7 +2243,7 @@ export const providerCardAdminAPI = {
     if (!attachment?.path) throw new Error('The upload did not finish. Try again.');
     const response = await api.put(
       `/api/providers/${provider}/generations/${generationId}/media/uploaded`,
-      { key: attachment.path, fileName: file.name },
+      { key: attachment.path, fileName: file.name, uploaderSig: attachment.uploaderSig },
       { ...requestConfig, timeout: 0 },
     );
     onProgress?.(100);
@@ -2961,6 +3232,16 @@ export const itToolsAPI = {
 
   getSingleSeatStatus: async (requestConfig = {}) => {
     const response = await api.get('/api/it-tools/tools-single-seat-status', requestConfig);
+    return response.data;
+  },
+
+  // Tool Renewals -> History: billing periods + timeline, for one account,
+  // a whole tool, or everything (backend utils/tool_subscription_history.py).
+  getSubscriptionHistory: async ({ toolId = null, credentialId = null } = {}, requestConfig = {}) => {
+    const params = {};
+    if (toolId) params.tool_id = toolId;
+    if (credentialId) params.credential_id = credentialId;
+    const response = await api.get('/api/it-tools/admin/subscription-history', { params, ...requestConfig });
     return response.data;
   },
 

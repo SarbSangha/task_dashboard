@@ -1,3 +1,4 @@
+import { safeHref } from '../../utils/safeUrl';
 import { useEffect, useMemo, useState } from 'react';
 import { CartesianGrid, ComposedChart, Legend, Line, ReferenceArea, ResponsiveContainer, Scatter, Tooltip, XAxis, YAxis } from 'recharts';
 import { sheetsAPI } from '../../services/sheets';
@@ -62,7 +63,7 @@ export default function KeywordDetail({ sheetId, keywordId, onBack }) {
           <h3>{kw.keyword}</h3>
           <p className="shs-muted">
             {kw.tab} · row {kw.rowNumber}
-            {kw.targetUrl && <> · ranking page <a href={kw.targetUrl} target="_blank" rel="noopener noreferrer">{kw.targetUrl.replace(/^https?:\/\//, '')}</a></>}
+            {kw.targetUrl && <> · ranking page <a href={safeHref(kw.targetUrl)} target="_blank" rel="noopener noreferrer">{kw.targetUrl.replace(/^https?:\/\//, '')}</a></>}
             {!kw.isActive && <span className="shs-warn"> · removed from the sheet</span>}
           </p>
           <p className="shs-muted">
@@ -106,7 +107,7 @@ export default function KeywordDetail({ sheetId, keywordId, onBack }) {
                   <td><Movement change={h.change} /></td>
                   <td><span className={`shr-ai shr-ai--${h.aiState}`}>{AI_LABELS[h.aiState] || h.aiState}</span></td>
                   <td>
-                    {h.foundUrl ? <a href={h.foundUrl} target="_blank" rel="noopener noreferrer">{h.foundUrl.replace(/^https?:\/\//, '').slice(0, 50)}</a> : <span className="shs-muted">—</span>}
+                    {h.foundUrl ? <a href={safeHref(h.foundUrl)} target="_blank" rel="noopener noreferrer">{h.foundUrl.replace(/^https?:\/\//, '').slice(0, 50)}</a> : <span className="shs-muted">—</span>}
                     {h.pageChanged && <div className="shs-warn">different page from the previous run</div>}
                   </td>
                   <td className="shs-muted">{[h.rawPosition, h.rawAi].filter(Boolean).join(' / ')}</td>

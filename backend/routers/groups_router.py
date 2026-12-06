@@ -1,19 +1,25 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from collections import defaultdict
 import logging
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from utils.chat_forward import build_forward_metadata  # round 9 (SEC-B2-07)
+from utils.file_access import verify_attachments  # round 9 (SEC-B1-04)
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
-from sqlalchemy import and_, func, select
+from utils.url_safety import SafeLinksModel
+from sqlalchemy.orm import defer, Session
+from sqlalchemy import and_, func, or_, select
+from utils.receipts import insert_receipts_safely
 
 from database_config import get_operational_db
+from utils.chat_unread import unread_window_start  # round 9 (PERF-ALL-01)
 from models_new import ActivityStatus, ChatMessageReaction, ChatMessageReadReceipt, GroupChat, GroupChatMember, GroupChatMessage, User, UserActivity
 from routers.auth_router import get_current_user
 from routers.tasks_router import notification_dispatcher
 from utils.cache import cache_response
+from utils.url_safety import strip_script_url
 from utils.chat_threads import (
     PINNED_MESSAGES_LIMIT,
     build_pinner_lookup,
@@ -44,7 +50,7 @@ class GroupMembersPayload(BaseModel):
     member_ids: list[int] = Field(default_factory=list)
 
 
-class GroupMessagePayload(BaseModel):
+class GroupMessagePayload(SafeLinksModel):  # rejects javascript:/data: links (SEC-015)
     message: str = Field(default="", max_length=5000)
     attachments: list[dict] = Field(default_factory=list)
     reply_to_message_id: Optional[int] = Field(default=None, ge=1)
@@ -158,7 +164,7 @@ def _normalize_group_message_attachments(items: list[dict]) -> list[dict]:
             "originalName": item.get("originalName") or item.get("filename") or item.get("name") or None,
             "relativePath": item.get("relativePath") or None,
             "path": item.get("path") or None,
-            "url": item.get("url") or None,
+            "url": strip_script_url(item.get("url")) or None,  # SEC-015
             "mimetype": item.get("mimetype") or item.get("type") or None,
             "size": item.get("size") or None,
             "storage": item.get("storage") or None,
@@ -302,7 +308,7 @@ def _build_group_reply_lookup(
         return {}
 
     rows = (
-        db.query(GroupChatMessage, User)
+        db.query(GroupChatMessage, User).options(defer(User.avatar))
         .join(User, User.id == GroupChatMessage.sender_id)
         .filter(GroupChatMessage.id.in_(reply_ids))
         .all()
@@ -323,13 +329,22 @@ def _notify_receipt_update(user_id: int, payload: dict) -> None:
 
 
 def _notify_group_members(member_ids: list[int] | set[int], sender_id: int, payload_factory) -> int:
-    queued_count = 0
-    for member_id in sorted({int(member_id) for member_id in member_ids if member_id}):
-        if member_id == sender_id:
-            continue
-        _notify_receipt_update(member_id, payload_factory(member_id))
-        queued_count += 1
-    return queued_count
+    """Round 10 (REL-B2-09): all members' events in ONE hand-off (enqueue_many): the
+    other workers get them as a few batched datagrams instead of one per member (a big
+    group overflowed the peer's receive buffer and events were dropped), and a request
+    thread no longer waits on the event loop once per member."""
+    items = [
+        (member_id, payload_factory(member_id))
+        for member_id in sorted({int(member_id) for member_id in member_ids if member_id})
+        if member_id != sender_id
+    ]
+    if not items:
+        return 0
+    try:
+        notification_dispatcher.enqueue_many(items)
+    except Exception:
+        logger.exception("Failed to enqueue group notifications for %s members", len(items))
+    return len(items)
 
 
 def _should_send_typing_event(sender_id: int, group_id: int, active: bool) -> bool:
@@ -346,6 +361,51 @@ def _should_send_typing_event(sender_id: int, group_id: int, active: bool) -> bo
             if sent_at < cutoff:
                 _TYPING_THROTTLE.pop(stale_key, None)
     return True
+
+
+def _group_messages_needing_receipt(db: Session, group_id: int, user_id: int, *, mark_seen: bool) -> list:
+    """(id, sender_id) of other people's live messages in the group that this
+    user has no receipt for yet, or not yet delivered / seen (PERF-003)."""
+    receipt = ChatMessageReadReceipt
+    pending = receipt.delivered_at.is_(None)
+    if mark_seen:
+        pending = pending | receipt.seen_at.is_(None)
+    # Round 11 (PERF-R11-B2-06): a member's first open receipted EVERY past message of the group
+    # (20,000 inserts for a long history, then the parallel delivered / read call re-did them
+    # row by row). Only messages since this member joined and inside the unread window count -
+    # the same bounds the unread badge uses (get_group_unread_counts).
+    joined_at = (
+        db.query(GroupChatMember.joined_at)
+        .filter(GroupChatMember.group_id == group_id, GroupChatMember.user_id == user_id)
+        .scalar()
+    )
+    since = unread_window_start()
+    # The column is timestamptz in production DBs (aware) but naive in the model / SQLite -
+    # compare both as naive UTC (comparing aware with naive raised TypeError -> 500 on
+    # mark-delivered / mark-read).
+    if joined_at is not None and joined_at.tzinfo is not None:
+        joined_at = joined_at.astimezone(timezone.utc).replace(tzinfo=None)
+    if joined_at is not None and joined_at > since:
+        since = joined_at
+    return (
+        db.query(GroupChatMessage.id, GroupChatMessage.sender_id)
+        .outerjoin(
+            receipt,
+            and_(
+                receipt.message_scope == "group",
+                receipt.user_id == user_id,
+                receipt.message_id == GroupChatMessage.id,
+            ),
+        )
+        .filter(
+            GroupChatMessage.group_id == group_id,
+            GroupChatMessage.sender_id != user_id,
+            GroupChatMessage.deleted_at.is_(None),
+            GroupChatMessage.created_at >= since,
+            receipt.id.is_(None) | pending,
+        )
+        .all()
+    )
 
 
 def _mark_group_receipts(
@@ -408,21 +468,20 @@ def _mark_group_receipts(
             )
 
     if missing_rows:
-        db.bulk_insert_mappings(
-            ChatMessageReadReceipt,
-            [
-                {
-                    "message_scope": "group",
-                    "message_id": row.id,
-                    "user_id": user_id,
-                    "delivered_at": now,
-                    "seen_at": now if mark_seen else None,
-                }
-                for row in missing_rows
-            ],
-        )
+        mappings = [
+            {
+                "message_scope": "group",
+                "message_id": row.id,
+                "user_id": user_id,
+                "delivered_at": now,
+                "seen_at": now if mark_seen else None,
+            }
+            for row in missing_rows
+        ]
+        insert_receipts_safely(db, mappings, scope="group", user_id=user_id, now=now, mark_seen=mark_seen)  # BUG-011
 
     return changed_rows
+
 
 
 def _build_group_receipt_lookup(
@@ -520,7 +579,7 @@ def _serialize_group(
     current_user_id: int,
 ) -> dict:
     members = (
-        db.query(GroupChatMember, User)
+        db.query(GroupChatMember, User).options(defer(User.avatar))
         .join(User, User.id == GroupChatMember.user_id)
         .filter(
             GroupChatMember.group_id == group.id,
@@ -594,7 +653,7 @@ def _serialize_groups(
 
     group_ids = [group.id for group in groups]
     member_rows = (
-        db.query(GroupChatMember, User)
+        db.query(GroupChatMember, User).options(defer(User.avatar))
         .join(User, User.id == GroupChatMember.user_id)
         .filter(
             GroupChatMember.group_id.in_(group_ids),
@@ -649,7 +708,7 @@ def list_group_users(
     current_user: User = Depends(get_current_user),
 ):
     users = (
-        db.query(User)
+        db.query(User).options(defer(User.avatar))
         .filter(User.is_active == True, User.is_deleted == False)
         .order_by(User.name.asc())
         .all()
@@ -671,7 +730,10 @@ def list_group_users(
 
 
 @router.get("")
-@cache_response(ttl=30, vary_by_user=True, namespace="groups_mine")
+# Round 11 (BUG-R11-B2-02): this was cached 30 s per user and nothing invalidated it on create /
+# add / remove member / send - a new group vanished from the list (and the open chat jumped to
+# another group) right after its first message. The list is per user and is refetched on every
+# realtime event anyway; it is served fresh now.
 def list_my_groups(
     request: Request,
     db: Session = Depends(get_operational_db),
@@ -733,6 +795,9 @@ def get_group_unread_counts(
             GroupChatMessage.sender_id != current_user.id,
             GroupChatMessage.deleted_at.is_(None),
             ChatMessageReadReceipt.seen_at.is_(None),
+            GroupChatMessage.created_at >= unread_window_start(),  # round 9 (PERF-ALL-01)
+            # Round 11 (PERF-R11-B2-06): history from before this member joined is not "unread".
+            or_(GroupChatMember.joined_at.is_(None), GroupChatMessage.created_at >= GroupChatMember.joined_at),
         )
         .group_by(GroupChatMessage.group_id)
         .all()
@@ -822,7 +887,7 @@ def add_group_members(
         raise HTTPException(status_code=400, detail="No members provided")
 
     users = (
-        db.query(User)
+        db.query(User).options(defer(User.avatar))
         .filter(User.id.in_(member_ids), User.is_active == True, User.is_deleted == False)
         .all()
     )
@@ -834,6 +899,11 @@ def add_group_members(
             .first()
         )
         if existing:
+            if not existing.is_active:
+                # Round 11 (SEC-R11-B2-07): a removed admin re-added later came back with admin
+                # rights; a re-added member starts as a member, from now.
+                existing.role = "member"
+                existing.joined_at = now
             existing.is_active = True
             if not existing.joined_at:
                 existing.joined_at = now
@@ -871,6 +941,7 @@ def remove_group_member(
     if not target:
         raise HTTPException(status_code=404, detail="Member not found")
     target.is_active = False
+    target.role = "member"   # round 11 (SEC-R11-B2-07): leaving the group ends any admin role
     group.updated_at = _utcnow()
     db.commit()
     db.refresh(group)
@@ -910,12 +981,21 @@ def list_group_messages(
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(get_current_user),
 ):
-    group, _ = _ensure_group_access(db, group_id, current_user.id)
+    group, me = _ensure_group_access(db, group_id, current_user.id)
+    # History from before this member joined is hidden, the same way the unread-count
+    # query bounds unread messages by joined_at (a re-added member "starts as a member,
+    # from now"). Column is timestamptz in production (aware) but naive in the model /
+    # SQLite - compare as naive UTC, like _group_messages_needing_receipt.
+    joined_at = me.joined_at
+    if joined_at is not None and joined_at.tzinfo is not None:
+        joined_at = joined_at.astimezone(timezone.utc).replace(tzinfo=None)
     query = (
-        db.query(GroupChatMessage, User)
+        db.query(GroupChatMessage, User).options(defer(User.avatar))
         .join(User, User.id == GroupChatMessage.sender_id)
         .filter(GroupChatMessage.group_id == group.id)
     )
+    if joined_at is not None:
+        query = query.filter(GroupChatMessage.created_at >= joined_at)
     if before_message_id:
         query = query.filter(GroupChatMessage.id < before_message_id)
 
@@ -933,14 +1013,19 @@ def list_group_messages(
     receipt_lookup = _build_group_receipt_lookup(db, group.id, messages, current_user.id)
     reaction_lookup = _build_reaction_lookup(db, "group", [msg.id for msg in messages], current_user.id)
     reply_lookup = _build_group_reply_lookup(db, messages)
-    pinned_rows = (
-        db.query(GroupChatMessage, User)
+    pinned_query = (
+        db.query(GroupChatMessage, User).options(defer(User.avatar))
         .join(User, User.id == GroupChatMessage.sender_id)
         .filter(
             GroupChatMessage.group_id == group.id,
             GroupChatMessage.pinned_at.isnot(None),
             GroupChatMessage.deleted_at.is_(None),
         )
+    )
+    if joined_at is not None:
+        pinned_query = pinned_query.filter(GroupChatMessage.created_at >= joined_at)
+    pinned_rows = (
+        pinned_query
         .order_by(GroupChatMessage.pinned_at.desc())
         .limit(PINNED_MESSAGES_LIMIT)
         .all()
@@ -984,15 +1069,9 @@ def mark_group_messages_delivered(
     current_user: User = Depends(get_current_user),
 ):
     group, _ = _ensure_group_access(db, group_id, current_user.id)
-    rows = (
-        db.query(GroupChatMessage.id, GroupChatMessage.sender_id)
-        .filter(
-            GroupChatMessage.group_id == group.id,
-            GroupChatMessage.sender_id != current_user.id,
-            GroupChatMessage.deleted_at.is_(None),
-        )
-        .all()
-    )
+    # PERF-003: only messages that still need a receipt change - not the
+    # group's whole history on every call (this runs each time a chat opens).
+    rows = _group_messages_needing_receipt(db, group.id, current_user.id, mark_seen=False)
     message_ids = [row.id for row in rows]
     if not message_ids:
         return {"success": True, "markedCount": 0}
@@ -1025,15 +1104,9 @@ def mark_group_messages_read(
     current_user: User = Depends(get_current_user),
 ):
     group, _ = _ensure_group_access(db, group_id, current_user.id)
-    rows = (
-        db.query(GroupChatMessage.id, GroupChatMessage.sender_id)
-        .filter(
-            GroupChatMessage.group_id == group.id,
-            GroupChatMessage.sender_id != current_user.id,
-            GroupChatMessage.deleted_at.is_(None),
-        )
-        .all()
-    )
+    # PERF-003: only messages that still need a receipt change - not the
+    # group's whole history on every call (this runs each time a chat opens).
+    rows = _group_messages_needing_receipt(db, group.id, current_user.id, mark_seen=True)
     message_ids = [row.id for row in rows]
     if not message_ids:
         return {"success": True, "markedCount": 0}
@@ -1120,27 +1193,9 @@ def set_group_message_reaction(
         raise HTTPException(status_code=400, detail="Reaction is required")
 
     now = _utcnow()
-    reaction = (
-        db.query(ChatMessageReaction)
-        .filter(
-            ChatMessageReaction.message_scope == "group",
-            ChatMessageReaction.message_id == message.id,
-            ChatMessageReaction.user_id == current_user.id,
-        )
-        .first()
-    )
-    if reaction:
-        reaction.emoji = emoji
-        reaction.updated_at = now
-    else:
-        db.add(ChatMessageReaction(
-            message_scope="group",
-            message_id=message.id,
-            user_id=current_user.id,
-            emoji=emoji,
-            created_at=now,
-            updated_at=now,
-        ))
+    from utils.chat_reactions import upsert_reaction  # round 9 (BUG-B2-02): race-safe
+
+    upsert_reaction(db, scope="group", message_id=message.id, user_id=current_user.id, emoji=emoji, now=now)
     db.commit()
 
     reaction_data = _build_reaction_lookup(db, "group", [message.id], current_user.id).get(
@@ -1154,10 +1209,8 @@ def set_group_message_reaction(
             GroupChatMember.is_active == True,
         ).all()
     ]
-    for member_id in member_ids:
-        if member_id == current_user.id:
-            continue
-        _notify_receipt_update(member_id, {
+    # Round 10 (REL-B2-09): one batched hand-off for every member.
+    _notify_group_members(member_ids, current_user.id, lambda _member_id: {
             "eventType": "message_reaction",
             "title": f"{current_user.name} reacted in {group.name}",
             "message": f"{current_user.name} reacted to a message",
@@ -1219,10 +1272,8 @@ def remove_group_message_reaction(
             GroupChatMember.is_active == True,
         ).all()
     ]
-    for member_id in member_ids:
-        if member_id == current_user.id:
-            continue
-        _notify_receipt_update(member_id, {
+    # Round 10 (REL-B2-09): one batched hand-off for every member.
+    _notify_group_members(member_ids, current_user.id, lambda _member_id: {
             "eventType": "message_reaction",
             "title": f"{current_user.name} updated a reaction in {group.name}",
             "message": f"{current_user.name} updated a reaction",
@@ -1266,7 +1317,7 @@ def edit_group_message(
         raise HTTPException(status_code=400, detail="Message is required")
 
     member_rows = (
-        db.query(GroupChatMember, User)
+        db.query(GroupChatMember, User).options(defer(User.avatar))
         .join(User, User.id == GroupChatMember.user_id)
         .filter(
             GroupChatMember.group_id == group.id,
@@ -1293,10 +1344,8 @@ def edit_group_message(
     db.refresh(message)
 
     member_ids = [member.user_id for member, _user in member_rows]
-    for member_id in member_ids:
-        if member_id == current_user.id:
-            continue
-        _notify_receipt_update(member_id, {
+    # Round 10 (REL-B2-09): one batched hand-off for every member.
+    _notify_group_members(member_ids, current_user.id, lambda _member_id: {
             "eventType": "message_updated",
             "title": f"{current_user.name} edited a message in {group.name}",
             "message": f"{current_user.name} edited a message",
@@ -1366,10 +1415,8 @@ def delete_group_message(
             GroupChatMember.is_active == True,
         ).all()
     ]
-    for member_id in member_ids:
-        if member_id == current_user.id:
-            continue
-        _notify_receipt_update(member_id, {
+    # Round 10 (REL-B2-09): one batched hand-off for every member.
+    _notify_group_members(member_ids, current_user.id, lambda _member_id: {
             "eventType": "message_deleted",
             "title": f"{current_user.name} deleted a message in {group.name}",
             "message": f"{current_user.name} deleted a message",
@@ -1405,13 +1452,14 @@ def send_group_message(
 ):
     group, _ = _ensure_group_access(db, group_id, current_user.id)
     text = payload.message.strip()
+    verify_attachments(db, current_user, payload.attachments)  # round 9 (SEC-B1-04): only files you uploaded or can already open
     attachments = _normalize_group_message_attachments(payload.attachments)
     if not text and not attachments:
         raise HTTPException(status_code=400, detail="Message or attachment is required")
     reply_row = None
     if payload.reply_to_message_id:
         reply_row = (
-            db.query(GroupChatMessage, User)
+            db.query(GroupChatMessage, User).options(defer(User.avatar))
             .join(User, User.id == GroupChatMessage.sender_id)
             .filter(
                 GroupChatMessage.id == payload.reply_to_message_id,
@@ -1423,7 +1471,7 @@ def send_group_message(
             raise HTTPException(status_code=404, detail="Reply target message not found")
 
     member_rows = (
-        db.query(GroupChatMember, User)
+        db.query(GroupChatMember, User).options(defer(User.avatar))
         .join(User, User.id == GroupChatMember.user_id)
         .filter(
             GroupChatMember.group_id == group.id,
@@ -1454,7 +1502,7 @@ def send_group_message(
         message=text,
         attachments_json=attachments,
         mentions_json=mentions,
-        forward_metadata_json=payload.forward_metadata or None,
+        forward_metadata_json=build_forward_metadata(db, current_user, payload.forward_metadata),  # round 9 (SEC-B2-07): server-built
         created_at=now,
     )
     group.last_message_at = now

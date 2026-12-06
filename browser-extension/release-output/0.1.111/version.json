@@ -1,0 +1,10 @@
+{
+  "version": "0.1.111",
+  "name": "RMW Tool Hub Auto Login (Updater test)",
+  "size": 977318,
+  "sha256": "f0deff3b37299d2c6bac1deaa04502a161e92a0c5544cec438b60d7e82ce335f",
+  "signature": "wWrRSE1834v6If8uxkobEdT/nqBVHlZ70VRawpM6lyv8TBIyBPYW4Efa4u+JTxVPsjda/xF/abvZdIZ0YH8RpA==",
+  "releasedAt": "2026-12-02T06:44:12+00:00",
+  "notes": "Capture fixes: Flow/HeyGen retries, queue backstop, no data loss on expired session, Suno finish, Flow asset back-off, Google URL check, closed task picker",
+  "files": 134
+}

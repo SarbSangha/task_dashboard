@@ -835,6 +835,101 @@
     return currentGenerateGateDecisionPromise;
   }
 
+  // ---- the prompt, from the generate request itself (user report, 2026-12-01) ----
+  //
+  // A 100-word prompt reached the dashboard only as Flow's cut title ("Luxury
+  // apartment living room int…"): content-flow.js swaps the title for the text
+  // its page-level 'input' listener saw in the composer, and that listener now
+  // sees nothing (Flow's prompt box moved into a custom element / shadow DOM).
+  // The held generate request carries the prompt in its body (batchexecute:
+  // f.req = URL-encoded JSON with the real call's arguments JSON-encoded again
+  // inside), so it is read from there - the longest natural-language string in
+  // the decoded body - and handed to content-flow.js as FLOW_NETWORK_PROMPT, the
+  // ground truth for this arm cycle. reCAPTCHA tokens, ids and URLs have no
+  // words / few letters and never qualify.
+  const PROMPT_MIN_WORDS = 3;
+  const PROMPT_MAX_CHARS = 20000;
+
+  function collectStrings(value, out, depth) {
+    if (depth > 40 || out.length > 5000) return;
+    if (typeof value === 'string') {
+      out.push(value);
+      const t = value.trim();
+      if ((t.startsWith('[') || t.startsWith('{')) && t.length < 2000000) {
+        try { collectStrings(JSON.parse(t), out, depth + 1); } catch {}
+      }
+      return;
+    }
+    if (Array.isArray(value)) { for (const v of value) collectStrings(v, out, depth + 1); return; }
+    if (value && typeof value === 'object') { for (const k of Object.keys(value)) collectStrings(value[k], out, depth + 1); }
+  }
+
+  function looksLikePromptText(s) {
+    const text = s.trim();
+    if (text.length > PROMPT_MAX_CHARS || text.split(/\s+/).length < PROMPT_MIN_WORDS) return false;
+    if (/^https?:\/\//i.test(text) || (text.startsWith('[') || text.startsWith('{'))) return false;
+    const letters = (text.match(/[a-z\u00C0-\u024F\u0900-\u097F]/gi) || []).length;
+    return letters / text.length > 0.5;
+  }
+
+  function requestBodyText(body) {
+    try {
+      if (!body) return '';
+      if (typeof body === 'string') return body;
+      if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return body.toString();
+      if (typeof FormData !== 'undefined' && body instanceof FormData) {
+        const parts = [];
+        body.forEach((v, k) => { if (typeof v === 'string') parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`); });
+        return parts.join('&');
+      }
+    } catch {}
+    return '';
+  }
+
+  function extractPromptFromRequestBody(body) {
+    const text = requestBodyText(body);
+    if (!text) return '';
+    const strings = [];
+    let freq = null;
+    if (/(^|&)f\.req=/.test(text)) {
+      try { freq = new URLSearchParams(text).get('f.req'); } catch {}
+    }
+    collectStrings(freq != null ? freq : text, strings, 0);
+    let best = '';
+    for (const s of strings) {
+      if (s.length > best.length && looksLikePromptText(s)) best = s;
+    }
+    return best.trim().slice(0, 2000);
+  }
+
+  // Fourth user report (2026-12-01): Flow's summary titles paraphrase the prompt
+  // ("Red racing car speeding"), so no word rule can tie a title to its prompt safely.
+  // The batch id Flow puts on every row ("flowgen_<ms>_<rand>") is minted by the page
+  // and sent in the generate request - when it is there, the prompt is bound to it.
+  const FLOW_BATCH_ID_RE = /flowgen_\d{10,}_[a-z0-9]+/gi;
+
+  function batchIdsInRequestBody(body) {
+    let text = requestBodyText(body);
+    if (!text) return [];
+    try { text = decodeURIComponent(text.replace(/\+/g, ' ')); } catch {}
+    return Array.from(new Set(text.match(FLOW_BATCH_ID_RE) || [])).slice(0, 20);
+  }
+
+  function postGeneratePrompt(body, url) {
+    let prompt = '';
+    let batchIds = [];
+    try { prompt = extractPromptFromRequestBody(body); } catch {}
+    if (!prompt) return;
+    try { batchIds = batchIdsInRequestBody(body); } catch {}
+    try {
+      window.postMessage({
+        source: SOURCE,
+        type: 'FLOW_NETWORK_PROMPT',
+        payload: { prompt, batchIds, url: `${url || ''}`.slice(0, 2000) },
+      }, location.origin);
+    } catch {}
+  }
+
   // Capturing-phase, deliberately never calls preventDefault/stopPropagation
   // - see this section's own comment above for why touching the gesture
   // itself is what broke generation before. pointerdown (not click) so the
@@ -988,6 +1083,14 @@
       };
       const gateDecision = getFlowGenerateGateDecision(url);
       if (gateDecision) {
+        // The prompt rides in the held generate call's body. Seen live (2026-12-01): Flow calls
+        // fetch(new Request(url, { body })) with no init, so the body is read from a clone of
+        // the Request (the original stays unread for the real dispatch).
+        if (init && init.body != null) {
+          postGeneratePrompt(init.body, url);
+        } else if (typeof Request !== 'undefined' && input instanceof Request) {
+          try { input.clone().text().then((text) => postGeneratePrompt(text, url)).catch(() => {}); } catch {}
+        }
         return gateDecision.then(dispatchReal);
         // A rejected gate decision (Cancel) propagates as a rejected fetch()
         // promise, exactly like a network failure - Flow's own .catch()
@@ -1038,6 +1141,7 @@
       };
       const gateDecision = getFlowGenerateGateDecision(url);
       if (gateDecision) {
+        postGeneratePrompt(args[0], url); // the prompt rides in the held generate call's body
         // real send() is deferred until the decision resolves - on Cancel
         // it is never called at all, same guarantee as the fetch path.
         gateDecision.then(

@@ -62,7 +62,9 @@ export function normalizeRoles(user) {
   );
 
   const position = String(user?.position || '').trim().toLowerCase();
-  if (user?.isAdmin || position === 'admin' || position.includes('admin')) {
+  // MNT-002: admin only from the server's is_admin flag (utils/permissions.py),
+  // never from the job-title text - the server ignores a title of 'admin'.
+  if (user?.isAdmin) {
     roles.add('admin');
   }
   if (position.includes('faculty')) {

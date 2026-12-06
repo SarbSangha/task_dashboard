@@ -1,13 +1,18 @@
 # database_config.py - Dual Database Configuration (Env-driven, SQLite/PostgreSQL)
+import contextvars
+import logging
 import os
 import re
 import threading
+from typing import Optional
 from urllib.parse import urlparse, urlunparse
 from sqlalchemy import create_engine, event
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 from sqlalchemy.pool import NullPool
 from contextlib import contextmanager
+
+logger = logging.getLogger(__name__)
 
 
 class ConnectionPoolSaturatedError(RuntimeError):
@@ -212,7 +217,12 @@ def _create_engine(url: str):
         # gives NullPool the same app-side ceiling QueuePool would have
         # provided, without reintroducing the idle-connection buildup the
         # comment above chose NullPool to avoid.
-        max_concurrent = max(1, pool_settings["pool_size"] + pool_settings["max_overflow"])
+        # Round 9 (BUG-B6-04): the pooler default (pool_size 1, overflow 0) gave a
+        # cap of ONE connection per process, and code that opens a second connection
+        # while a request holds the first (lazy table creation, nested sessions)
+        # waited on itself until the limiter timed out. Floor of 4 (DB_LIMITER_MIN).
+        limiter_floor = max(2, _int_env("DB_LIMITER_MIN", 4))
+        max_concurrent = max(limiter_floor, pool_settings["pool_size"] + pool_settings["max_overflow"])
         _install_connection_limiter(engine, max_concurrent, pool_settings["pool_timeout"])
     return engine
 
@@ -253,13 +263,29 @@ def _install_session_timeouts(engine) -> None:
     @event.listens_for(engine, "connect")
     def _set_session_timeouts(dbapi_connection, _connection_record):  # noqa: ANN001
         try:
-            with dbapi_connection.cursor() as cursor:
-                for name, milliseconds in settings:
-                    # Identifiers are module constants, values are ints from
-                    # _int_env - no user input reaches this string.
-                    cursor.execute(f"SET {name} = {int(milliseconds)}")
+            # A non-LOCAL SET made inside a transaction is reverted when that
+            # transaction rolls back - and psycopg 3 opens one implicitly for a
+            # plain cursor, so the first rollback (pool reset-on-return, a
+            # Session.close() without a commit, any error) silently discarded
+            # these timeouts for the rest of a pooled connection's life. Run
+            # the SETs in autocommit so they stick for the session - the same
+            # recipe SQLAlchemy's docs require for setting search_path in a
+            # connect event - restoring the previous mode afterwards.
+            previous_autocommit = dbapi_connection.autocommit
+            dbapi_connection.autocommit = True
+            try:
+                with dbapi_connection.cursor() as cursor:
+                    for name, milliseconds in settings:
+                        # Identifiers are module constants, values are ints from
+                        # _int_env - no user input reaches this string.
+                        cursor.execute(f"SET {name} = {int(milliseconds)}")
+            finally:
+                dbapi_connection.autocommit = previous_autocommit
         except Exception:  # noqa: BLE001 - a pooler that refuses SET must not break connecting
             pass
+
+
+_SLOT_KEY = "rmw_limiter_slot"
 
 
 def _install_connection_limiter(engine, max_concurrent: int, timeout_seconds: int) -> None:
@@ -281,17 +307,54 @@ def _install_connection_limiter(engine, max_concurrent: int, timeout_seconds: in
     """
     semaphore = threading.Semaphore(max_concurrent)
 
-    @event.listens_for(engine, "checkout")
-    def _acquire_slot(dbapi_connection, connection_record, connection_proxy):  # noqa: ANN001
+    # LEAK-001: a checkout that timed out (or failed for any reason after the
+    # handler ran) still gets a "checkin" when SQLAlchemy discards the
+    # connection, so releasing unconditionally freed a slot that was never
+    # taken - the cap crept up by one on every saturation until it no longer
+    # limited anything. Each connection record now remembers whether it holds
+    # a slot, and only those release one.
+    # Round 9 (CHK-ALL-03): the slot used to be taken in "checkout", which fires
+    # AFTER NullPool has already opened the real (TCP+TLS+auth) pooler connection -
+    # so 40 waiting threads still held 40 pooler connections. Now the slot is taken
+    # in "do_connect", BEFORE the DBAPI connect (and given back if the connect
+    # fails), and released when the connection is closed (NullPool closes on every
+    # check-in), so the cap bounds real connections.
+    @event.listens_for(engine, "do_connect")
+    def _limited_connect(dialect, connection_record, cargs, cparams):  # noqa: ANN001
         if not semaphore.acquire(timeout=timeout_seconds):
             raise ConnectionPoolSaturatedError(
                 f"database connection limiter saturated ({max_concurrent} concurrent connections in use) - "
                 "retry shortly"
             )
+        try:
+            dbapi_connection = dialect.connect(*cargs, **cparams)
+        except BaseException:
+            semaphore.release()
+            raise
+        connection_record.info[_SLOT_KEY] = True
+        return dbapi_connection
 
-    @event.listens_for(engine, "checkin")
     def _release_slot(dbapi_connection, connection_record):  # noqa: ANN001
-        semaphore.release()
+        if connection_record is not None and connection_record.info.pop(_SLOT_KEY, False):
+            semaphore.release()
+
+    event.listen(engine, "close", _release_slot)
+
+    detached_with_slot: set = set()
+
+    @event.listens_for(engine, "detach")
+    def _on_detach(dbapi_connection, connection_record):  # noqa: ANN001
+        # a detached connection is closed via close_detached, with no record left
+        if connection_record.info.pop(_SLOT_KEY, False):
+            detached_with_slot.add(id(dbapi_connection))
+
+    @event.listens_for(engine, "close_detached")
+    def _release_detached(dbapi_connection):  # noqa: ANN001
+        if id(dbapi_connection) in detached_with_slot:
+            detached_with_slot.discard(id(dbapi_connection))
+            semaphore.release()
+
+    engine._rmw_connection_limiter = semaphore  # for tests / diagnostics
 
 
 # ==================== OPERATIONAL DATABASE ====================
@@ -323,11 +386,73 @@ ArchiveSessionLocal = sessionmaker(
 Base = declarative_base()
 ArchiveBase = declarative_base()
 
+# MNT-003 (round 10): money / credit columns are stored as exact NUMERIC (sums and
+# rupee maths in the database are exact - Float drifted, e.g. 0.1 + 0.2), while Python
+# keeps receiving floats (asdecimal=False), so no code doing float maths changes.
+# Unconstrained (no precision): a captured value of any size still fits, as with Float.
+from sqlalchemy import Numeric as _Numeric  # noqa: E402
+
+Money = _Numeric(asdecimal=False)
+
 
 # ==================== DATABASE DEPENDENCIES ====================
+# Round 11 (ARCH-R11-04): a deadline for queries run while answering a REQUEST. Nothing
+# limited them, and the dashboard gives up after 8-30 s - every slow report the user re-clicked
+# (or a poll re-fired) started another full copy while the abandoned one kept its thread and
+# connection. Each transaction of a request session now gets SET LOCAL statement_timeout
+# (transaction-scoped, so it is safe through a transaction-mode pooler). Background jobs,
+# sweeps and migrations use their own sessions and are not limited. Long request work (the
+# exports) raises its own limit with allow_long_statements(). 0 disables.
+REQUEST_STATEMENT_TIMEOUT_MS = _int_env("REQUEST_STATEMENT_TIMEOUT_MS", 30_000)
+LONG_REQUEST_STATEMENT_TIMEOUT_MS = _int_env("LONG_REQUEST_STATEMENT_TIMEOUT_MS", 120_000)
+_REQUEST_TIMEOUT_KEY = "rmw_request_statement_timeout_ms"
+# Set per request by main.py's middleware: export / workbook / CSV / PDF / live-sheet requests
+# get LONG_REQUEST_STATEMENT_TIMEOUT_MS (they legitimately read a lot).
+request_statement_timeout_override: "contextvars.ContextVar[Optional[int]]" = contextvars.ContextVar(
+    "request_statement_timeout_override", default=None)
+
+
+def _set_local_statement_timeout(connection, milliseconds: int) -> None:
+    try:
+        if connection.dialect.name == "postgresql" and milliseconds and milliseconds > 0:
+            connection.exec_driver_sql(f"SET LOCAL statement_timeout = {int(milliseconds)}")
+    except Exception as exc:  # noqa: BLE001 - a safety net, never a precondition
+        logger.debug("could not set the request statement_timeout: %s", exc)
+
+
+@event.listens_for(OperationalSessionLocal, "after_begin")
+def _request_statement_timeout(session, _transaction, connection):  # noqa: ANN001
+    milliseconds = session.info.get(_REQUEST_TIMEOUT_KEY)
+    if milliseconds:
+        _set_local_statement_timeout(connection, milliseconds)
+
+
+def allow_long_statements(db, milliseconds: Optional[int] = None) -> None:
+    """Raise this request session's query deadline (exports and other known long work)."""
+    if db is None:
+        return
+    value = int(milliseconds or LONG_REQUEST_STATEMENT_TIMEOUT_MS)
+    db.info[_REQUEST_TIMEOUT_KEY] = value
+    try:
+        if db.in_transaction():
+            _set_local_statement_timeout(db.connection(), value)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("could not raise the statement_timeout: %s", exc)
+
+
+def is_statement_timeout(exc: BaseException) -> bool:
+    """True for Postgres' 'canceling statement due to statement timeout' (QueryCanceled)."""
+    orig = getattr(exc, "orig", exc)
+    if type(orig).__name__ == "QueryCanceled":
+        return True
+    return "canceling statement due to statement timeout" in str(orig)
+
+
 def get_operational_db():
     """Get operational database session"""
     db = OperationalSessionLocal()
+    if REQUEST_STATEMENT_TIMEOUT_MS > 0:                                # round 11 (ARCH-R11-04)
+        db.info[_REQUEST_TIMEOUT_KEY] = request_statement_timeout_override.get() or REQUEST_STATEMENT_TIMEOUT_MS
     try:
         yield db
     finally:
@@ -359,3 +484,26 @@ def get_dual_db():
 def get_db():
     """Default to operational DB (for backward compatibility)"""
     return get_operational_db()
+
+
+# Every session, every model: a javascript:/data:/vbscript: value is never
+# written to a *_url column (captured provider URLs). See utils/url_safety.py.
+from utils.url_safety import install_url_column_guard  # noqa: E402
+
+install_url_column_guard()
+
+
+def mask_db_url(url: str) -> str:
+    """A database URL safe to print or log: the password is replaced by *** (round 11,
+    LEAK-R11-B6-06 - create_fresh_db.py printed the full URL, password included)."""
+    if not url:
+        return ""
+    try:
+        from sqlalchemy.engine import make_url
+
+        return make_url(url).render_as_string(hide_password=True)
+    except Exception:  # noqa: BLE001 - not a parseable URL: keep only what precedes the credentials
+        if "://" not in url:
+            return "***"
+        scheme, rest = url.split("://", 1)
+        return f"{scheme}://***@{rest.rsplit('@', 1)[-1]}" if "@" in rest else f"{scheme}://{rest}"

@@ -26,8 +26,11 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
+
+from utils.safe_fetch import fetch_to_spool  # SEC-028 / LEAK-002: public hosts only, size-capped, streamed
 from sqlalchemy.orm import Session
 
+from utils.mirror_errors import changed_since_loaded, is_transient_mirror_error, snapshot_row, still_retryable  # round 9
 from providers.heygen.constants import PROVIDER
 from providers.heygen.models import HeygenGeneration
 from utils import r2_storage
@@ -115,23 +118,43 @@ def _mirror_one_asset(http_client: httpx.Client, r2_client, *, source_urls: list
     should ever store a "permanent" link to it; a fresh presigned URL is
     minted from this key at serialization time instead."""
     last_message: Optional[str] = None
+    last_exc: Optional[Exception] = None
     for source_url in source_urls:
         try:
-            response = http_client.get(source_url, timeout=FETCH_TIMEOUT_SECONDS)
-            response.raise_for_status()
+            body, content_type, _size = fetch_to_spool(http_client, source_url, timeout=FETCH_TIMEOUT_SECONDS)
         except Exception as exc:  # noqa: BLE001 - try the next candidate, only the last failure is ever raised
             last_message = _describe_fetch_error(source_url, exc)
+            last_exc = exc
             continue
         finally:
             time.sleep(REQUEST_PACING_SECONDS)
-        content_type = response.headers.get("content-type", "application/octet-stream")
-        key = f"{key_prefix}{_guess_extension(source_url, content_type)}"
-        r2_storage.put_object(key, response.content, content_type=content_type, client=r2_client)
+        try:
+            key = f"{key_prefix}{_guess_extension(source_url, content_type)}"
+            r2_storage.put_fileobj(key, body, content_type=content_type, client=r2_client)
+        finally:
+            body.close()
         return key
-    raise RuntimeError(last_message or "no candidate URL succeeded")
+    # Round 9 (REL-B4-06 fix-check): chained, so the sweep can still tell a
+    # timeout / 5xx (retry later) from a permanent failure.
+    raise RuntimeError(last_message or "no candidate URL succeeded") from last_exc
 
 
-def _mirror_generation(db: Session, generation: HeygenGeneration, *, http_client: httpx.Client, r2_client) -> str:
+def _asset_slot_filled(generation: HeygenGeneration) -> bool:
+    """Round 11 (PERF-R11-B4-06): the main file is already stored (for a Freepik video: the clip,
+    not a start-frame still) - a retry only fetches what is still missing."""
+    return bool(generation.mirrored_asset_key)
+
+
+def _discard_objects(keys: list, r2_client) -> None:
+    for key in keys:
+        try:
+            r2_storage.delete_object(key, client=r2_client)
+        except Exception:  # noqa: BLE001 - an orphan is only logged
+            logger.warning("asset mirror: could not delete the superseded object %s", key, exc_info=True)
+
+
+def _mirror_generation(db: Session, generation: HeygenGeneration, *, http_client: httpx.Client, r2_client,
+                       uploaded: Optional[list] = None) -> str:
     """Mirrors one row's assets and updates it in place. Returns "mirrored",
     "skipped" (nothing to mirror), or "failed" (every candidate URL for at
     least one asset slot failed - never raises, so one bad row can't take
@@ -145,16 +168,37 @@ def _mirror_generation(db: Session, generation: HeygenGeneration, *, http_client
         return "skipped"
 
     key_root = f"{MIRROR_KEY_PREFIX}/{generation.id}/{uuid4().hex[:8]}"
+    # Round 11 (PERF-R11-B4-06): a slot stored by an earlier attempt is not fetched again - a
+    # thumbnail that failed after the video was stored used to re-download and re-upload the
+    # whole video every sweep for up to 6 h (a new orphaned R2 copy each time).
+    uploaded = uploaded if uploaded is not None else []
     try:
-        if asset_candidates:
-            generation.mirrored_asset_key = _mirror_one_asset(
+        if asset_candidates and not _asset_slot_filled(generation):
+            key = _mirror_one_asset(
                 http_client, r2_client, source_urls=asset_candidates, key_prefix=f"{key_root}-asset",
             )
-        if thumbnail_candidates:
-            generation.mirrored_thumbnail_key = _mirror_one_asset(
+            uploaded.append(key)
+            generation.mirrored_asset_key = key
+        if thumbnail_candidates and not generation.mirrored_thumbnail_key:
+            key = _mirror_one_asset(
                 http_client, r2_client, source_urls=thumbnail_candidates, key_prefix=f"{key_root}-thumb",
             )
+            uploaded.append(key)
+            generation.mirrored_thumbnail_key = key
     except Exception as exc:  # noqa: BLE001 - deliberately broad: any fetch/upload failure is just "failed", not a crash
+        # Round 9 (REL-B4-06): a temporary problem (timeout, DNS, 429/5xx, R2 5xx)
+        # leaves the row pending - the next sweep retries it - until the retry
+        # window after capture ends; only then, or for a permanent error, "failed".
+        if is_transient_mirror_error(exc) and still_retryable(generation):
+            generation.asset_mirror_attempted_at = datetime.utcnow()
+            generation.asset_mirror_error = f"retrying after a temporary error: {exc}"[:500]
+            return "retry"
+        if _asset_slot_filled(generation):
+            # Round 11 (PERF-R11-B4-06): the main file is stored; only the thumbnail is missing.
+            generation.asset_mirror_status = "mirrored"
+            generation.asset_mirror_attempted_at = datetime.utcnow()
+            generation.asset_mirror_error = f"thumbnail not stored: {exc}"[:500]
+            return "mirrored"
         generation.asset_mirror_status = "failed"
         generation.asset_mirror_attempted_at = datetime.utcnow()
         generation.asset_mirror_error = str(exc)[:500]
@@ -195,19 +239,32 @@ def mirror_pending_generations(db: Session, *, limit: int = 25) -> dict:
     )
     if not rows:
         return stats
+    # Give the connection back before the downloads and R2 uploads below (they
+    # can take minutes on a slow CDN). The rows stay loaded (expire_on_commit
+    # is off) and each row's own commit takes a connection just for its write.
+    db.commit()
 
+    snapshots = {g.id: snapshot_row(HeygenGeneration, g) for g in rows}  # round 9 (BUG-B4-01)
     r2_client = r2_storage.build_client()
     with httpx.Client(follow_redirects=True) as http_client:
         for generation in rows:
             stats["scanned"] += 1
+            uploaded: list = []
             try:
-                outcome = _mirror_generation(db, generation, http_client=http_client, r2_client=r2_client)
+                outcome = _mirror_generation(db, generation, http_client=http_client, r2_client=r2_client,
+                                             uploaded=uploaded)
+                if changed_since_loaded(db, HeygenGeneration, generation, snapshots.get(generation.id)):
+                    # Round 9 (BUG-B4-01): someone else updated the row while we
+                    # downloaded (media push / admin upload / fresh link) - keep theirs.
+                    db.expire(generation)
+                    outcome = "superseded"
+                    _discard_objects(uploaded, r2_client)  # round 11: not referenced by the row - don't orphan them
                 db.commit()
             except Exception as exc:  # noqa: BLE001 - a DB-layer failure on one row must not kill the whole sweep
                 db.rollback()
                 logger.warning("HeyGen asset mirror commit failed for generation id=%s: %s", generation.id, exc)
                 continue
-            stats[outcome] += 1
+            stats[outcome] = stats.get(outcome, 0) + 1
 
     return stats
 
@@ -245,18 +302,28 @@ def requeue_failed_mirrors(db: Session, *, limit: int = 200, force: bool = False
     this stays cheap enough to call from a request handler."""
     stats = {"scanned": 0, "requeued": 0, "unchanged_since_failure": 0, "no_candidate_url": 0}
 
-    rows = (
-        db.query(HeygenGeneration)
-        .filter(
-            HeygenGeneration.provider == PROVIDER,
-            HeygenGeneration.asset_mirror_status.in_(("failed", "skipped")),
-        )
-        .order_by(HeygenGeneration.created_at.desc())
-        .limit(limit)
-        .all()
-    )
+    # Round 9 (BUG-B4-09): LIMIT was applied BEFORE the "re-captured" test, so once
+    # the newest `limit` failed rows were dead links (the normal case) an older row
+    # that WAS re-captured was never even looked at. Page through the failed rows
+    # (newest first) until `limit` rows have been re-queued.
+    def _failed_rows():
+        last_id = None
+        while True:
+            query = db.query(HeygenGeneration).filter(
+                HeygenGeneration.provider == PROVIDER,
+                HeygenGeneration.asset_mirror_status.in_(("failed", "skipped")),
+            )
+            if last_id is not None:
+                query = query.filter(HeygenGeneration.id < last_id)
+            batch = query.order_by(HeygenGeneration.id.desc()).limit(500).all()
+            if not batch:
+                return
+            yield from batch
+            last_id = batch[-1].id
 
-    for generation in rows:
+    for generation in _failed_rows():
+        if stats["requeued"] >= limit or stats["scanned"] >= 20_000:
+            break
         stats["scanned"] += 1
         # Nothing to fetch means "skipped" was the honest answer and still is;
         # re-queueing would only make the sweep re-derive that same verdict.

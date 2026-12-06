@@ -1,0 +1,10 @@
+{
+  "version": "0.1.104",
+  "name": "RMW Tool Hub Auto Login (Updater test)",
+  "size": 967563,
+  "sha256": "92d43dc2da3da9760b17f45a615d1a03eb35ce0d2492297ac1aa6339a97bf9d3",
+  "signature": "k+kLiuRYuv5fS5VikuCIok08fjvvxIYcXIbV+ES+o98ckk4hEu96G6RvH3zRr0X8UNf8J57Dchl5fT1QsUzX7w==",
+  "releasedAt": "2026-11-30T08:31:38+00:00",
+  "notes": "Security: the extension trusts only the exact dashboard addresses (no *.onrender.com / *.workers.dev); launch tickets stay out of URLs; safer capture queues; auto-login stops watching the page once signed in.",
+  "files": 134
+}

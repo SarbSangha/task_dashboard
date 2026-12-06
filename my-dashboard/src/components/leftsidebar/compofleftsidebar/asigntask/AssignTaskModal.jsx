@@ -497,8 +497,14 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
   };
 
   // NEW: Load users when department changes
+  // Round 9 (BUG-F4-01): the department picked last. A slower answer for an earlier
+  // pick still fills the cache but no longer replaces the list shown.
+  const latestDepartmentRequestRef = useRef('');
+  const latestApproverDepartmentRequestRef = useRef('');
+
   const loadDepartmentUsers = async (departmentName) => {
     const normalizedDepartment = normalizeDepartmentName(departmentName);
+    latestDepartmentRequestRef.current = normalizedDepartment || '';
     if (!normalizedDepartment) {
       setDepartmentUsers([]);
       return;
@@ -519,7 +525,7 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
     try {
       const response = await authAPI.getUsersByDepartment(normalizedDepartment);
       if (response.users) {
-        setDepartmentUsers(response.users);
+        if (latestDepartmentRequestRef.current === normalizedDepartment) setDepartmentUsers(response.users);
         rememberUsers(response.users);
         if (cacheKey) {
           setTaskPanelCache(cacheKey, {
@@ -529,11 +535,11 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
       }
     } catch (error) {
       console.error('Error loading department users:', error);
-      if (!cachedUsers?.users) {
+      if (!cachedUsers?.users && latestDepartmentRequestRef.current === normalizedDepartment) {
         showMessage('Failed to load users', 'error');
       }
     } finally {
-      setLoadingUsers(false);
+      if (latestDepartmentRequestRef.current === normalizedDepartment) setLoadingUsers(false);
     }
   };
 
@@ -547,6 +553,7 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
   // double-fetches.
   const loadApproverDepartmentUsers = async (departmentName) => {
     const normalizedDepartment = normalizeDepartmentName(departmentName);
+    latestApproverDepartmentRequestRef.current = normalizedDepartment || '';
     if (!normalizedDepartment) {
       setApproverDepartmentUsers([]);
       return;
@@ -567,7 +574,7 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
     try {
       const response = await authAPI.getUsersByDepartment(normalizedDepartment);
       if (response.users) {
-        setApproverDepartmentUsers(response.users);
+        if (latestApproverDepartmentRequestRef.current === normalizedDepartment) setApproverDepartmentUsers(response.users);
         rememberUsers(response.users);
         if (cacheKey) {
           setTaskPanelCache(cacheKey, {
@@ -577,11 +584,11 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
       }
     } catch (error) {
       console.error('Error loading approver department users:', error);
-      if (!cachedUsers?.users) {
+      if (!cachedUsers?.users && latestApproverDepartmentRequestRef.current === normalizedDepartment) {
         showMessage('Failed to load users', 'error');
       }
     } finally {
-      setLoadingApproverUsers(false);
+      if (latestApproverDepartmentRequestRef.current === normalizedDepartment) setLoadingApproverUsers(false);
     }
   };
 
@@ -748,7 +755,11 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
   const hasFormData = () => {
     return buildDirtySnapshot(latestFormDataRef.current) !== initialFormSnapshotRef.current;
   };
-  const isDirty = isOpen && hasFormData();
+  // Round 9 (BUG-F4-06): computed from the CURRENT form state - the ref is only
+  // updated after render, so a single paste left isDirty false (no beforeunload
+  // guard, Save Draft disabled) until something else re-rendered.
+  const isDirtyNow = useMemo(() => buildDirtySnapshot(formData) !== initialFormSnapshotRef.current, [formData, isOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+  const isDirty = isOpen && isDirtyNow;
 
   useEffect(() => {
     if (!isDirty) return undefined;
@@ -1088,12 +1099,20 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
     setIsSaving(true);
     setSubmitUploadState(createInitialSubmitUploadState());
 
+    // Round 9 (BUG-F4-10): files that are not uploaded yet are browser File
+    // objects - JSON turns them into empty {} and the task was later created
+    // without them, silently. A draft keeps only uploaded files and says so.
+    const allAttachments = Array.isArray(draftFormData.attachments) ? draftFormData.attachments : [];
+    const savableAttachments = allAttachments.filter((item) => item && !(item instanceof File) && item.url);
+    const unsavedFileCount = allAttachments.length - savableAttachments.length;
+    const draftDataForStorage = { ...draftFormData, attachments: savableAttachments };
+
     try {
       const activeDraftId = currentDraftIdRef.current || currentDraftId || null;
 
       // Save to localStorage with original field names
       localStorage.setItem('taskDraft', JSON.stringify({
-        ...draftFormData,
+        ...draftDataForStorage,
         __draftId: activeDraftId,
       }));
 
@@ -1116,7 +1135,7 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
         selectedUserIds: normalizeUserIds(draftFormData.selectedUserIds),
         deadline: draftFormData.deadline || null,
         links: Array.isArray(draftFormData.links) ? draftFormData.links : [],
-        attachments: Array.isArray(draftFormData.attachments) ? draftFormData.attachments : [],
+        attachments: savableAttachments,
         workflowEnabled: Boolean(draftFormData.workflowEnabled),
         finalApprovalRequired: Boolean(draftFormData.finalApprovalRequired),
         // Task-level approvers must round trip too. They were missing here
@@ -1155,7 +1174,7 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
           if (savedDraftId) {
             updateCurrentDraftId(savedDraftId);
             localStorage.setItem('taskDraft', JSON.stringify({
-              ...draftFormData,
+              ...draftDataForStorage,
               __draftId: savedDraftId,
             }));
           }
@@ -1166,7 +1185,7 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
         if (savedDraftId) {
           updateCurrentDraftId(savedDraftId);
           localStorage.setItem('taskDraft', JSON.stringify({
-            ...draftFormData,
+            ...draftDataForStorage,
             __draftId: savedDraftId,
           }));
         }
@@ -1175,7 +1194,11 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
       lastAutoSaveSnapshotRef.current = draftSnapshot;
 
       if (!silent) {
-        showMessage('Draft saved successfully', 'success');
+        if (unsavedFileCount > 0) {
+          showMessage(`Draft saved. ${unsavedFileCount} file${unsavedFileCount === 1 ? '' : 's'} not uploaded yet can't be kept in a draft - attach ${unsavedFileCount === 1 ? 'it' : 'them'} again before sending.`, 'warning');
+        } else {
+          showMessage('Draft saved successfully', 'success');
+        }
       }
     } catch (error) {
       console.error('Error saving draft:', error);
@@ -2584,7 +2607,7 @@ const AssignTaskModal = forwardRef(({ isOpen, onClose, editingTask = null, onMin
             <button 
               className="assign-draft-btn" 
               onClick={() => saveDraft(false)}
-              disabled={isSaving || !hasFormData()}
+              disabled={isSaving || !isDirtyNow}
             >
               {isSaving ? 'SAVING...' : 'SAVE AS DRAFT'}
             </button>

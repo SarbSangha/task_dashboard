@@ -18,7 +18,7 @@ from datetime import date, datetime, timedelta
 from typing import Iterator, Optional
 from urllib.parse import urlparse
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from models_new import Keyword, RankingCheck, RankingRun, RequestEvent, TrackedSheet
 
@@ -92,15 +92,18 @@ def bucket_label(check: Optional[RankingCheck]) -> str:
     return {"failed": "Check failed", "unparsed": f"Unreadable: {check.raw_position}"}.get(check.bucket, check.bucket)
 
 
-def _check_dict(c: RankingCheck, run: RankingRun, previous_page: Optional[str]) -> dict:
-    """previous_page: the ranking page of the run before, to flag a page change."""
-    return {
+def _check_dict(c: RankingCheck, run: RankingRun, previous_page: Optional[str], *, include_raw: bool = False) -> dict:
+    """previous_page: the ranking page of the run before, to flag a page change. The raw API
+    response (up to 8,000 chars) only on the one-keyword detail (round 11, PERF-R11-B6-08)."""
+    row = {
         "runId": run.id, "checkDate": c.check_date.isoformat(), "label": run.label, "trigger": run.trigger,
         "position": c.position, "bucket": c.bucket, "depth": c.depth, "display": bucket_label(c),
         "aiState": c.ai_state, "rawPosition": c.raw_position, "rawAi": c.raw_ai, "foundUrl": c.found_url,
         "pageChanged": url_mismatch(previous_page, c.found_url), "isOverride": bool(c.is_override), "source": c.source,
-        "rawResponse": c.raw_response,
     }
+    if include_raw:
+        row["rawResponse"] = c.raw_response
+    return row
 
 
 # --------------------------------------------------------------------------- #
@@ -133,7 +136,10 @@ def load(db: Session, sheet: TrackedSheet, tab: Optional[str] = None, *, include
     checks: dict = defaultdict(list)
     ids = [k.id for k in keywords]
     if ids:
-        for c in db.query(RankingCheck).filter(RankingCheck.keyword_id.in_(ids)).yield_per(5000):
+        # Round 11 (PERF-R11-B6-08): every view built on load() (overview, keywords, alerts, CSVs)
+        # skips the raw API response - it was materialised for every check of the sheet.
+        for c in (db.query(RankingCheck).options(defer(RankingCheck.raw_response))
+                  .filter(RankingCheck.keyword_id.in_(ids)).yield_per(5000)):
             if c.run_id in runs:
                 checks[c.keyword_id].append(c)
     for lst in checks.values():
@@ -283,7 +289,7 @@ def keyword_detail(db: Session, sheet: TrackedSheet, kw: Keyword) -> dict:
                                        Keyword.keyword_norm == kw.keyword_norm, Keyword.id != kw.id).all())
     history, last_page = [], None
     for i, c in enumerate(checks):
-        h = _check_dict(c, runs[c.run_id], last_page)
+        h = _check_dict(c, runs[c.run_id], last_page, include_raw=True)
         h["change"] = movement(checks[i - 1] if i else None, c)
         history.append(h)
         last_page = c.found_url or last_page

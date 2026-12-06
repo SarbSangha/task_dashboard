@@ -1,0 +1,10 @@
+{
+  "version": "0.1.107",
+  "name": "RMW Tool Hub Auto Login (Updater test)",
+  "size": 969763,
+  "sha256": "fa7e7d4d056c7ef38b84e9649b69828c5a920297711ebd84651163a5e8e2e1ab",
+  "signature": "k09Qqlx9otUjAxx23Xbmd9l5Apc2NnUKxqhtyQY56a1al6SxgKr+jAEO5XRR3eS9IW+BQ/bdAvX+amY52Ue1dg==",
+  "releasedAt": "2026-12-01T11:19:36+00:00",
+  "notes": "Flow: the full prompt is captured again - it is now read from the generate request itself (Flow's prompt box moved into a shadow DOM, and newer Flow titles generations with a summary, not the prompt's start). Plus the round-10 security changes (exact dashboard addresses only, tickets out of URLs, safer capture queues) and 5-minute spread-out update checks.",
+  "files": 134
+}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useCustomDialogs } from "../../../common/CustomDialogs";
 import { fileAPI } from "../../../../services/api";
 import {
@@ -10,6 +10,10 @@ import {
 export default function AttachmentBox({ attachments = [], onChange, disabled = false }) {
   const { showAlert } = useCustomDialogs();
   const [files, setFiles] = useState(attachments);
+  // Round 11 (BUG-R11-F4-01): the list as it is NOW - an upload that finishes must apply its
+  // results to the current list, not to the one captured when "Upload Files" was clicked.
+  const filesRef = useRef(attachments);
+  filesRef.current = files;
   const [progress, setProgress] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [uploadedBytes, setUploadedBytes] = useState(0);
@@ -47,7 +51,7 @@ export default function AttachmentBox({ attachments = [], onChange, disabled = f
   const handleFiles = (selectedFiles) => {
     if (disabled) return;
     const fileArray = Array.from(selectedFiles);
-    const updatedFiles = mergeUniqueAttachments(files, fileArray);
+    const updatedFiles = mergeUniqueAttachments(filesRef.current, fileArray);
     setFiles(updatedFiles);
     notifyParent(updatedFiles);
   };
@@ -76,7 +80,7 @@ export default function AttachmentBox({ attachments = [], onChange, disabled = f
 
   const removeFile = (index) => {
     if (disabled) return;
-    const updated = [...files];
+    const updated = [...filesRef.current];
     updated.splice(index, 1);
     setFiles(updated);
     notifyParent(updated);
@@ -99,12 +103,34 @@ export default function AttachmentBox({ attachments = [], onChange, disabled = f
         },
       });
       const uploadedAttachments = Array.isArray(response?.data) ? response.data : [];
-      const remainingFiles = files.filter((file) => !(file instanceof File));
-      const updatedFiles = mergeUniqueAttachments(remainingFiles, uploadedAttachments);
+      // Each uploaded File is replaced by its stored attachment IN PLACE; files added while the
+      // upload ran stay (still to upload), files removed meanwhile stay removed.
+      const uploadedByFile = new Map(
+        uploadedAttachments.length === filesToUpload.length
+          ? filesToUpload.map((file, i) => [file, uploadedAttachments[i]])
+          : []
+      );
+      const current = filesRef.current;
+      let updatedFiles;
+      if (uploadedByFile.size) {
+        updatedFiles = current
+          .map((file) => (file instanceof File && uploadedByFile.has(file) ? uploadedByFile.get(file) : file))
+          .filter(Boolean);
+      } else {
+        // results could not be matched one-to-one: keep everything not part of this upload
+        const sent = new Set(filesToUpload);
+        updatedFiles = mergeUniqueAttachments(current.filter((file) => !sent.has(file)), uploadedAttachments);
+      }
       setFiles(updatedFiles);
       notifyParent(updatedFiles);
 
-      await showAlert("All files uploaded.", { title: "Upload Complete" });
+      const stillToUpload = updatedFiles.filter((file) => file instanceof File).length;
+      await showAlert(
+        stillToUpload
+          ? `${filesToUpload.length} file(s) uploaded. ${stillToUpload} file(s) added during the upload still need "Upload Files".`
+          : "All files uploaded.",
+        { title: "Upload Complete" },
+      );
     } catch (err) {
       console.error("Upload error:", err);
       await showAlert(err?.response?.data?.detail || err?.message || "Upload failed.", { title: "Upload Failed" });

@@ -57,12 +57,18 @@ def _normalize_task_id(value) -> Optional[str]:
     return text if text.isdigit() and 6 <= len(text) <= 32 else None
 
 
-def apply_kling_trade_rows(db: Session, rows: Iterable[dict], *, actor_id: int, tool_id: Optional[int] = None) -> dict:
+def apply_kling_trade_rows(db: Session, rows: Iterable[dict], *, actor_id: int, tool_id: Optional[int] = None,
+                           may_update=None) -> dict:
     """Record the ledger's charged credits on matching Kling generations.
-    Does not commit. Returns counts per outcome and the corrections made."""
+    Does not commit. Returns counts per outcome and the corrections made.
+
+    may_update(record, event) -> bool (round 9, SEC-B3-08): when given, only the
+    generations it allows are touched - the reporter must be using that Kling
+    account; anything else is counted as notAllowed and left as it is."""
     charged: dict = defaultdict(float)
     details: dict = {}
     ignored = 0
+    seen_rows: set = set()
     for row in rows or []:
         if not isinstance(row, dict):
             ignored += 1
@@ -73,11 +79,24 @@ def apply_kling_trade_rows(db: Session, rows: Iterable[dict], *, actor_id: int, 
         if kind != "consume" or task_id is None or credits is None:
             ignored += 1
             continue
+        # SEC-022 (round 10): the rows come from the Kling page and are claims, not facts.
+        # The same row repeated in one report was added up again (one forged batch could
+        # multiply a generation's cost); a real split charge differs in time or amount.
+        row_key = (task_id, row.get("amount"), row.get("createTime"))
+        if row_key in seen_rows:
+            ignored += 1
+            continue
+        seen_rows.add(row_key)
         charged[task_id] += credits          # a task is normally charged once; sum if Kling split it
         details.setdefault(task_id, {"createTime": row.get("createTime"), "taskType": row.get("taskType")})
+    # SEC-022 (round 10): one generation's total stays within the same sanity ceiling as a row.
+    for task_id in [t for t, c in charged.items() if c > MAX_LEDGER_CREDITS]:
+        charged.pop(task_id)
+        details.pop(task_id, None)
+        ignored += 1
 
     summary = {"rows": 0, "matched": 0, "corrected": 0, "unchanged": 0, "notCaptured": 0,
-               "adminSet": 0, "ignoredRows": ignored, "corrections": []}
+               "adminSet": 0, "notAllowed": 0, "ignoredRows": ignored, "corrections": []}
     if not charged:
         return summary
     summary["rows"] = len(charged)
@@ -101,6 +120,9 @@ def apply_kling_trade_rows(db: Session, rows: Iterable[dict], *, actor_id: int, 
             summary["adminSet"] += 1          # an admin's figure stands
             continue
         event = db.get(ITPortalToolUsageEvent, record.source_usage_event_id) if record.source_usage_event_id else None
+        if may_update is not None and not may_update(record, event):
+            summary["notAllowed"] += 1        # not an account this reporter is using
+            continue
         before = record.credits_burned
         event_before = event.credits_burned if event is not None else None
         confirmed = is_ledger_confirmed(event)

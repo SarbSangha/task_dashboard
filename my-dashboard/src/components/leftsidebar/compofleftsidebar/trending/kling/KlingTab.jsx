@@ -48,6 +48,7 @@ export default function KlingTab({ isActive, searchInput = '', onFiltersChange }
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState(false); // round 11 (BUG-R11-F4-09)
   const [nextOffset, setNextOffset] = useState(0);
   const [loadError, setLoadError] = useState('');
 
@@ -123,6 +124,7 @@ export default function KlingTab({ isActive, searchInput = '', onFiltersChange }
 
   const filtersInvalid = Boolean(isFilterInvalid(appliedFilters));
 
+  const searchGenerationRef = useRef(0);
   const buildSearchParams = useCallback(
     (offset) => toKlingQueryParams(appliedFilters, {
       q: search || undefined,
@@ -140,8 +142,10 @@ export default function KlingTab({ isActive, searchInput = '', onFiltersChange }
     // A filter change drops the previous search's download instead of
     // letting it finish in the background.
     const controller = new AbortController();
+    searchGenerationRef.current += 1; // round 9 (BUG-F4-04): a pending load-more belongs to the old search
     setLoading(true);
     setLoadError('');
+    setLoadMoreError(false);
     (async () => {
       try {
         const response = await generationRecordsAPI.search(buildSearchParams(0), {
@@ -170,22 +174,28 @@ export default function KlingTab({ isActive, searchInput = '', onFiltersChange }
   }, [isActive, subView, buildSearchParams, filtersInvalid]);
 
   const loadMoreGenerations = useCallback(async () => {
-    if (loadMoreInFlightRef.current || loadingMore || loading || !hasMore) return;
+    if (loadMoreInFlightRef.current || loadingMore || loading || !hasMore || loadMoreError) return;
     loadMoreInFlightRef.current = true;
+    const searchGeneration = searchGenerationRef.current;
     setLoadingMore(true);
     try {
       const response = await generationRecordsAPI.search(buildSearchParams(nextOffset), { timeout: REQUEST_TIMEOUT_MS });
+      // Round 9 (BUG-F4-04): page 2 of the PREVIOUS filter must not join the new list.
+      if (searchGeneration !== searchGenerationRef.current) return;
       const rows = Array.isArray(response?.data) ? response.data : [];
       setGenerations((prev) => Array.from(new Map([...prev, ...rows].map((item) => [item.id, item])).values()));
       setHasMore(Boolean(response?.pagination?.hasMore));
       setNextOffset(Number.isFinite(response?.pagination?.nextOffset) ? response.pagination.nextOffset : nextOffset);
     } catch (error) {
       console.error('Failed to load more Kling generations:', error);
+      if (searchGeneration === searchGenerationRef.current) setLoadMoreError(true); // round 11: no automatic retry
     } finally {
       loadMoreInFlightRef.current = false;
       setLoadingMore(false);
     }
-  }, [loadingMore, loading, hasMore, nextOffset, buildSearchParams]);
+  }, [loadingMore, loading, hasMore, loadMoreError, nextOffset, buildSearchParams]);
+
+  const retryLoadMore = useCallback(() => setLoadMoreError(false), []);
 
   const handleToggleFavorite = useCallback(
     async (generation) => {
@@ -382,7 +392,9 @@ export default function KlingTab({ isActive, searchInput = '', onFiltersChange }
                 generations={generations}
                 hasMore={hasMore}
                 loadingMore={loadingMore}
+                loadMoreError={loadMoreError}
                 onLoadMore={loadMoreGenerations}
+                onRetryLoadMore={retryLoadMore}
                 onOpenDrawer={setSelectedGeneration}
                 onToggleFavorite={handleToggleFavorite}
                 favoritePendingIds={favoritePendingIds}

@@ -169,6 +169,7 @@ function runFreepikCaptureFlush() {
 }
 
 async function enqueueFreepikCaptureEvent(event) {
+  if (typeof armCaptureFlushBackstop === 'function') armCaptureFlushBackstop();  // round 11 (BUG-R11-E-03)
   let shouldFlushNow = false;
   let shouldScheduleFlush = false;
 
@@ -265,7 +266,7 @@ async function flushFreepikCaptureQueue() {
     return { attempted: 0, remaining: queue.length };
   }
 
-  const batch = readyItems.slice(0, FREEPIK_CAPTURE_BATCH_MAX);
+  const batch = captureBatchOf(readyItems, FREEPIK_CAPTURE_BATCH_MAX);  // round 11 (BUG-R11-E-04)
   const batchKeys = new Set(batch.map((item) => item.key));
   const startedAt = Date.now();
 
@@ -330,7 +331,13 @@ async function flushFreepikCaptureQueue() {
           updated.push(item);
           continue;
         }
-        const attempts = Number(item.attempts || 0) + 1;
+        // Round 11 (BUG-R11-E-04): see classifyCaptureUploadFailure (background-main.js).
+        const failure = classifyCaptureUploadFailure(uploadError, batch.length);
+        if (failure.refused) {
+          freepikCaptureTelemetry.totalRejected = (freepikCaptureTelemetry.totalRejected || 0) + 1;
+          continue;
+        }
+        const attempts = Number(item.attempts || 0) + (failure.countsAsAttempt ? 1 : 0);
         if (attempts > FREEPIK_CAPTURE_RETRY_MAX_ATTEMPTS) {
           // BEST_EFFORT ceiling reached - drop, don't retry forever (see this
           // file's top comment for why that's an acceptable degrade, not data
@@ -341,8 +348,9 @@ async function flushFreepikCaptureQueue() {
         updated.push({
           ...item,
           attempts,
+          isolate: Boolean(item.isolate || failure.isolate),
           lastError: errorMessage,
-          nextAttemptAt: now + getFreepikCaptureRetryDelayMs(attempts),
+          nextAttemptAt: now + (failure.delayMs ?? getFreepikCaptureRetryDelayMs(Math.max(1, attempts))),
         });
       }
       await writeFreepikCaptureQueue(updated);
@@ -417,7 +425,7 @@ async function handleFreepikBalanceMessage(message, senderTabId = 0, openerTabId
     return { ok: false, error: 'Invalid wallet payload' };
   }
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'freepik');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'freepik');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -455,7 +463,7 @@ async function handleFreepikCaptureEventMessage(message, senderTabId = 0, opener
   // retries), the originating tab may be closed and its launch record gone.
   // Mirrors reportUsageEvent()'s exact resolution order (direct tab launch,
   // falling back to the opener tab for popup/inherited launches).
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'freepik');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'freepik');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -510,7 +518,7 @@ async function handleFreepikSyncProgressMessage(message, senderTabId = 0, opener
 // generation is actively blocked waiting on this, so a failure must surface
 // to the modal immediately as a "Retry" state, not silently retry later.
 async function handleFreepikFetchMyActiveTasksMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'freepik');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'freepik');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -522,8 +530,11 @@ async function handleFreepikFetchMyActiveTasksMessage(message, senderTabId = 0, 
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
 
     const headers = {};
     if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
@@ -531,7 +542,7 @@ async function handleFreepikFetchMyActiveTasksMessage(message, senderTabId = 0, 
     const response = await fetch(`${settings.apiBase}/api/tasks/my-active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {
@@ -550,7 +561,7 @@ async function handleFreepikFetchMyActiveTasksMessage(message, senderTabId = 0, 
 // unrelated to task ownership and just needs the extension to prove which
 // employee is asking.
 async function handleFreepikFetchActiveClientsMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'freepik');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'freepik');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -562,8 +573,11 @@ async function handleFreepikFetchActiveClientsMessage(message, senderTabId = 0, 
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
 
     const headers = {};
     if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
@@ -571,7 +585,7 @@ async function handleFreepikFetchActiveClientsMessage(message, senderTabId = 0, 
     const response = await fetch(`${settings.apiBase}/api/clients/active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {

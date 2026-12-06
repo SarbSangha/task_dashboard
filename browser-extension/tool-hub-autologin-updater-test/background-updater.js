@@ -17,7 +17,13 @@ const RMW_UPDATE_DEFAULT_API_BASE = 'https://dashboard.ritzmediaworld.in';
 async function rmwReleaseBase() {
   const stored = await chrome.storage.local.get(['apiBase']);
   const releasePath = globalThis.RMW_UPDATE_CONFIG?.releasePath || '/api/extension-release';
-  return `${(stored.apiBase || RMW_UPDATE_DEFAULT_API_BASE).replace(/\/+$/, '')}${releasePath}`;
+  // Never ask a server outside the dashboard allow-list for updates or
+  // commands (background-main.js isAllowedApiBase).
+  const storedBase = `${stored.apiBase || ''}`;
+  const base = typeof isAllowedApiBase === 'function' && !isAllowedApiBase(storedBase)
+    ? RMW_UPDATE_DEFAULT_API_BASE
+    : (storedBase || RMW_UPDATE_DEFAULT_API_BASE);
+  return `${base.replace(/\/+$/, '')}${releasePath}`;
 }
 
 async function rmwCheckForUpdate() {
@@ -269,10 +275,20 @@ async function rmwHandleForcedUpdate(target, requestKey = '') {
   await rmwOpenUpdatePage('force', target, requestKey);
 }
 
-// Every minute (Chrome's minimum for alarms is 30 s), so a forced update
-// reaches a running, signed-in browser within about a minute.
-function rmwEnsureForceAlarm() {
-  chrome.alarms.create(RMW_FORCE_ALARM, { periodInMinutes: 1 });
+// CHK-003 (round 10): every 5 minutes (was every minute - the whole fleet polled the
+// server each minute), and the first check after install / wake-up is spread over the next
+// few minutes so browsers don't ask in step. A forced update reaches a running, signed-in
+// browser within about 5 minutes. The alarm is only created when missing: re-creating it
+// on every service-worker wake-up restarted its countdown.
+const RMW_FORCE_POLL_MINUTES = 5;
+async function rmwEnsureForceAlarm() {
+  try {
+    if (await chrome.alarms.get(RMW_FORCE_ALARM)) return;
+  } catch {}
+  chrome.alarms.create(RMW_FORCE_ALARM, {
+    delayInMinutes: 1 + Math.random() * (RMW_FORCE_POLL_MINUTES - 1),
+    periodInMinutes: RMW_FORCE_POLL_MINUTES,
+  });
 }
 
 // Restore the "update required" state when the service worker wakes up -

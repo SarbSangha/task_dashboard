@@ -32,6 +32,7 @@ import LiveBalancesModal from './usageSpend/LiveBalancesModal';
 import FeeModeToggle from './usageSpend/FeeModeToggle';
 import { feeModeInfo, useFeeMode } from './usageSpend/feeMode';
 import { timeAgo } from './usageSpend/liveBalanceFormat';
+import { csvSafeCell } from './utils/csvSafe';
 import {
   Avatar,
   CHART_PALETTE,
@@ -192,6 +193,16 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
     return () => clearTimeout(id);
   }, [search]);
 
+  // Round 11 (PERF-R11-F5-02): ticking several accounts used to start a full live-sheet build
+  // (and a purchases query) per tick. The selection now applies once the ticking pauses, and a
+  // superseded request is cancelled (the query's abort signal is passed to axios).
+  const [debouncedAccounts, setDebouncedAccounts] = useState(accounts);
+  useEffect(() => {
+    const id = setTimeout(() => setDebouncedAccounts(accounts), 600);
+    return () => clearTimeout(id);
+  }, [accounts]);
+  const accountsPending = accounts.join(',') !== debouncedAccounts.join(',');
+
   const notify = (msg) => {
     setToast(msg);
     setTimeout(() => setToast(''), 3200);
@@ -208,10 +219,10 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
     if (userId !== 'all') p.user = userId;
     if (tool !== 'all') p.tool = tool;
     if (client !== 'all') p.client = client;
-    if (accounts.length) p.account = accounts.join(',');
+    if (debouncedAccounts.length) p.account = debouncedAccounts.join(',');
     if (debouncedSearch) p.search = debouncedSearch;
     return p;
-  }, [dateRange, department, userId, tool, client, accounts, debouncedSearch]);
+  }, [dateRange, department, userId, tool, client, debouncedAccounts, debouncedSearch]);
 
   // Back: undo filter changes one step at a time (Reset clears them all).
   const filterSnapshot = useMemo(
@@ -228,6 +239,7 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
       setUserId(s.userId);
       setClient(s.client);
       setAccounts(s.accounts);
+      setDebouncedAccounts(s.accounts);
       setSearch(s.search);
       setDebouncedSearch(s.search);
     });
@@ -252,10 +264,10 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
   const freshRef = useRef(false);
   const query = useQuery({
     queryKey: ['credit-report', 'live-sheet', params, feeMode],
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       const fresh = freshRef.current;
       freshRef.current = false;
-      return creditReportAPI.liveSheet({ ...params, feeMode, ...(fresh ? { fresh: true } : {}) });
+      return creditReportAPI.liveSheet({ ...params, feeMode, ...(fresh ? { fresh: true } : {}) }, { signal });
     },
     staleTime: 30_000,
     placeholderData: (prev) => prev,
@@ -267,7 +279,7 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
   });
   const updatedAgo = useUpdatedAgo(query.dataUpdatedAt);
 
-  const typing = search.trim() !== debouncedSearch;
+  const typing = search.trim() !== debouncedSearch || accountsPending;
   // Skeletons whenever what's on screen doesn't match the selection yet:
   // first load, a filter change (old data shown as placeholder), typing in
   // search, or a manual refresh. The silent 2-minute auto refresh keeps the
@@ -295,7 +307,7 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
   );
   const purchasesQuery = useQuery({
     queryKey: ['credit-report', 'purchases', purchaseParams],
-    queryFn: () => creditReportAPI.purchases(purchaseParams),
+    queryFn: ({ signal }) => creditReportAPI.purchases(purchaseParams, { signal }),
     staleTime: 60_000,
     placeholderData: (prev) => prev,
   });
@@ -314,7 +326,17 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
   });
   const balances = balancesQuery.data;
 
-  const data = query.data;
+  // Round 11 (BUG-R11-F5-01): a failed load (timeout on a wide range, 500, 403) left no data
+  // for the selection and every number fell back to 0 - "₹0 spent, no generations" read as a
+  // real result. That case now shows an error with the server's reason instead. (A failed
+  // background refresh of numbers already shown keeps them; the pill says "Update failed".)
+  const loadFailed = query.isError && (query.data === undefined || query.isPlaceholderData);
+  const loadErrorText = loadFailed
+    ? (query.error?.response?.data?.detail
+      || (query.error?.code === 'ECONNABORTED' ? 'The report took too long to build - try a shorter period, or Refresh.' : '')
+      || query.error?.message || 'The report could not be loaded.')
+    : '';
+  const data = loadFailed ? undefined : query.data;
   const kpis = data?.kpis || {};
   const avgs = kpis.averages || {};
   const period = data?.period || {};
@@ -493,13 +515,19 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
     const headers = Object.keys(rows[0]).filter((k) => rows[0][k] === null || typeof rows[0][k] !== 'object');
     const lines = [
       headers.join(','),
-      ...sortedRows.map((r) => headers.map((h) => `"${r[h] == null ? '' : String(r[h]).replace(/"/g, '""')}"`).join(',')),
+      ...sortedRows.map((r) => headers.map((h) => `"${csvSafeCell(r[h]).replace(/"/g, '""')}"`).join(',')),
     ];
     const blob = new Blob(['﻿' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `RMW_${sheet}_${params.start}_to_${params.end}.csv`;
+    // A partial Activity log is named as such - it is not the whole period.
+    a.download = sheet === 'log' && logTruncated
+      ? `RMW_log_newest-${rows.length}-of-${logTotal}_${params.start}_to_${params.end}.csv`
+      : `RMW_${sheet}_${params.start}_to_${params.end}.csv`;
+    if (sheet === 'log' && logTruncated) {
+      notify(`This CSV has the newest ${rows.length.toLocaleString('en-IN')} of ${logTotal.toLocaleString('en-IN')} generations. Use "Full Excel workbook" for all of them.`);
+    }
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -584,8 +612,12 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
     [sheet, sortedRows, sheets.log]
   );
 
+  // Round 11 (BUG-R11-F5-05): the Activity tab holds the newest rows only (the server keeps
+  // 800); when the period has more, every place that shows or exports it says so.
+  const logTotal = Number(sheets.logTotal || 0);
+  const logTruncated = Boolean(sheets.logTruncated) && logTotal > (sheets.log?.length || 0);
   const counts = {
-    log: sheets.log?.length,
+    log: logTruncated ? `${(sheets.log?.length || 0).toLocaleString('en-IN')} of ${logTotal.toLocaleString('en-IN')}` : sheets.log?.length,
     users: sheets.users?.length,
     tools: sheets.tools && toolRows.length,
     clients: sheets.clients?.length,
@@ -674,6 +706,16 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
         </div>
       </header>
 
+      {loadFailed ? (
+        <section className="zrs-load-error" role="alert">
+          <strong>This report could not be loaded</strong>
+          <span>{typeof loadErrorText === 'string' ? loadErrorText : 'The report could not be loaded.'}</span>
+          <span className="zrs-load-error-note">No figures are shown, so nothing on screen is mistaken for a real total.</span>
+          <button type="button" onClick={refreshNow} disabled={query.isFetching}>
+            {query.isFetching ? 'Retrying…' : 'Retry'}
+          </button>
+        </section>
+      ) : (<>
       {/* ── KPIs ── */}
       <section className="zrs-kpis">
         <Kpi
@@ -1146,6 +1188,13 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
           )}
         </div>
 
+        {sheet === 'log' && logTruncated && !loading && (
+          <div className="zrs-log-partial" role="note">
+            Showing the newest {(sheets.log?.length || 0).toLocaleString('en-IN')} of {logTotal.toLocaleString('en-IN')} generations
+            in this period - sorting and "Current tab as CSV" cover these rows only. For every generation use
+            {' '}<button type="button" className="zrs-link-btn" onClick={() => downloadWorkbook('full')}>Full Excel workbook</button>.
+          </div>
+        )}
         {sheet === 'compare' ? (
           <ComparePanel sheets={sheets} loading={loading} state={compare} setState={setCompare} onDrill={drill} />
         ) : (
@@ -1257,6 +1306,8 @@ export default function ZomatoExcelReportStudio({ onSwitchToAdvanced }) {
         onOpenOutput={openLink}
         onCompare={(ids) => openCompare('people', { people: ids })}
       />
+
+      </>)}
 
       <OutputPreviewModal
         row={preview}

@@ -9,24 +9,16 @@ from models_new import User, Task, ArchivedTask, ActivityLog
 from auth import get_request_session_token, resolve_session_user
 from archive_service import ArchiveService
 from task_helpers import TaskHelpers
+from utils.session_user import get_optional_session_user
 
 router = APIRouter(prefix="/api/archive", tags=["Archive"])
 
 
 # ==================== HELPER FUNCTIONS ====================
-def get_current_user_from_session(
-    session_id: Optional[str] = Cookie(None, alias="session_id"),
-    x_session_id: Optional[str] = Header(None, alias="X-Session-Id"),
-    db: Session = Depends(get_operational_db)
-):
-    resolved_session_id = get_request_session_token(session_id, x_session_id)
-    if not resolved_session_id:
-        return None
-    try:
-        return resolve_session_user(resolved_session_id, db, raise_on_missing=False)
-    except:
-        return None
-
+# Shared dependency (utils/session_user.py): only a real auth failure means
+# "no user"; pool/Redis errors now reach the 503 handlers instead of
+# turning into 401s that log everyone out (CHK-001).
+get_current_user_from_session = get_optional_session_user
 
 # ==================== GET ARCHIVED TASKS ====================
 @router.get("/tasks")
@@ -43,8 +35,12 @@ def get_archived_tasks(
         raise HTTPException(status_code=401, detail="Not authenticated")
     
     try:
-        # Query archived tasks
-        query = archive_db.query(ArchivedTask)
+        # Query archived tasks - only the caller's own, filtered BEFORE paging.
+        # Round 9 (BUG-B2-11): the page was taken over everyone's archive and then
+        # filtered, so a user's own archived task fell off page 1 (count 0, total 300).
+        query = archive_db.query(ArchivedTask).filter(
+            ArchivedTask.task_data["creatorId"].as_integer() == current_user.id
+        )
         
         # Filter by reason if provided
         if reason:
@@ -83,9 +79,11 @@ def get_archived_tasks(
             "data": result
         }
         
+    except HTTPException:  # round 9 (LEAK-B2-01): deliberate errors pass through
+        raise
     except Exception as e:
         print(f"❌ Error fetching archived tasks: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="The archive is not available right now - please try again")  # round 9 (LEAK-B2-01): no raw exception text
 
 
 # ==================== GET ARCHIVED TASK DETAILS ====================
@@ -133,7 +131,7 @@ def get_archived_task_details(
         raise
     except Exception as e:
         print(f"❌ Error fetching archived task details: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="The archive is not available right now - please try again")  # round 9 (LEAK-B2-01): no raw exception text
 
 
 # ==================== RESTORE ARCHIVED TASK ====================
@@ -215,7 +213,7 @@ def restore_archived_task(
     except Exception as e:
         operational_db.rollback()
         print(f"❌ Error restoring task: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="The archive is not available right now - please try again")  # round 9 (LEAK-B2-01): no raw exception text
 
 
 # ==================== GET ACTIVITY LOG ====================
@@ -268,9 +266,11 @@ def get_activity_log(
             "data": result
         }
         
+    except HTTPException:  # round 9 (LEAK-B2-01): deliberate errors pass through
+        raise
     except Exception as e:
         print(f"❌ Error fetching activity log: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="The archive is not available right now - please try again")  # round 9 (LEAK-B2-01): no raw exception text
 
 
 # ==================== GET TASK COMPLETE HISTORY ====================
@@ -304,7 +304,7 @@ def get_task_complete_history(
         raise
     except Exception as e:
         print(f"❌ Error fetching task history: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="The archive is not available right now - please try again")  # round 9 (LEAK-B2-01): no raw exception text
 
 
 # ==================== GET MY ACTIVITY SUMMARY ====================
@@ -348,9 +348,11 @@ def get_activity_summary(
             "byDay": daily_activity
         }
         
+    except HTTPException:  # round 9 (LEAK-B2-01): deliberate errors pass through
+        raise
     except Exception as e:
         print(f"❌ Error generating activity summary: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="The archive is not available right now - please try again")  # round 9 (LEAK-B2-01): no raw exception text
 
 
 # ==================== PERMANENTLY DELETE ARCHIVED TASK ====================
@@ -365,9 +367,12 @@ def permanently_delete_archived_task(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     
-    # Only allow for admins (you can add admin check here)
-    # if current_user.position != "Admin":
-    #     raise HTTPException(status_code=403, detail="Admin access required")
+    # Round 9 (SEC-B2-03): admins only. The creator could erase the archived audit
+    # copy (participants, comments, results) of a task they had deleted.
+    from utils.permissions import has_any_role
+
+    if not (getattr(current_user, "is_admin", False) or has_any_role(current_user, {"admin", "super_admin"})):
+        raise HTTPException(status_code=403, detail="Admin access required")
     
     try:
         archived = archive_db.query(ArchivedTask).filter(
@@ -378,10 +383,6 @@ def permanently_delete_archived_task(
             raise HTTPException(status_code=404, detail="Archived task not found")
         
         task_data = archived.task_data
-        
-        # Only creator can permanently delete
-        if task_data.get("creatorId") != current_user.id:
-            raise HTTPException(status_code=403, detail="Only creator can permanently delete")
         
         # Delete from archive
         archive_db.delete(archived)
@@ -409,4 +410,4 @@ def permanently_delete_archived_task(
     except Exception as e:
         archive_db.rollback()
         print(f"❌ Error permanently deleting: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="The archive is not available right now - please try again")  # round 9 (LEAK-B2-01): no raw exception text

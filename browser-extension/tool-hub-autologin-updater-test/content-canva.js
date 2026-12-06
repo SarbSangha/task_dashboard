@@ -302,15 +302,7 @@ function captureLaunchTicket() {
 
   storeLaunchTicket(ticket);
   try {
-    const searchParams = new URLSearchParams(window.location.search || '');
-    searchParams.delete('rmw_extension_ticket');
-    searchParams.delete('rmw_tool_slug');
-    const nextSearch = searchParams.toString();
-    window.history.replaceState(
-      null,
-      '',
-      `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
-    );
+    window.history.replaceState(null, '', rmwUrlWithoutLaunchTickets());   // round 11 (SEC-R11-F2-01)
   } catch {}
   return ticket;
 }
@@ -1573,3 +1565,22 @@ function start() {
 }
 
 start();
+
+// Round 11 (SEC-R11-F2-01): the launch tickets travel in the #fragment (SEC-057). Cleaning only
+// the query and putting location.hash back left the extension ticket and the 24 h usage ticket
+// in the address bar, the history and any copied URL. Our keys are removed from both; a hash
+// that isn't ours (e.g. #section) is kept as it was.
+function rmwUrlWithoutLaunchTickets() {
+  const keys = ['rmw_extension_ticket', 'rmw_usage_ticket', 'rmw_tool_slug'];
+  const search = new URLSearchParams(window.location.search || '');
+  keys.forEach((key) => search.delete(key));
+  const rawHash = `${window.location.hash || ''}`.replace(/^#/, '');
+  let hash = rawHash;
+  if (keys.some((key) => rawHash.includes(`${key}=`))) {
+    const hashParams = new URLSearchParams(rawHash);
+    keys.forEach((key) => hashParams.delete(key));
+    hash = hashParams.toString();
+  }
+  const query = search.toString();
+  return `${window.location.pathname}${query ? `?${query}` : ''}${hash ? `#${hash}` : ''}`;
+}

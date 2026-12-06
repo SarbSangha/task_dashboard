@@ -7,7 +7,7 @@ import { useElementSize } from '../../../../hooks/useElementSize';
 import { isMobileViewport } from '../../../../utils/isMobileViewport';
 import WindowControls from '../../../common/WindowControls';
 import { usePermissions } from '../../../../hooks/usePermissions';
-import { buildFileDownloadUrl, buildFileOpenUrl, buildFileThumbnailUrl } from '../../../../utils/fileLinks';
+import { buildFileDownloadUrl, buildFileOpenUrl, buildFileThumbnailUrl, retryThumbnailOnError } from '../../../../utils/fileLinks';
 import ToolLogo from '../../../common/ToolLogo';
 import RmwExportButton from './RmwExportButton';
 import ToolRecordsTab from './ToolRecordsTab';
@@ -17,6 +17,7 @@ import './TrendingsPanel.css';
 import { formatDateTimeIndia, toIndiaISODate } from '../../../../utils/dateTime';
 import { formatShortDateTime, getAvatarHue, getInitials, humanize } from '../../../../utils/taskPresentation';
 
+import { safeHref } from '../../../../utils/safeUrl';
 const MEDIA_FILTERS = ['all', 'text', 'image', 'video', 'music', 'link', 'pdf'];
 const ALL_DEPARTMENTS = 'all_departments';
 const PAGE_SIZE = 60;
@@ -272,6 +273,7 @@ const TrendingsCardPreview = React.memo(function TrendingsCardPreview({ asset, o
             decoding="async"
             {...{ fetchpriority: 'low' }}
             onError={(event) => {
+              if (retryThumbnailOnError(event)) return;
               event.currentTarget.style.display = 'none';
               setThumbnailFailed(true);
             }}
@@ -433,7 +435,9 @@ const TrendingsVirtualGrid = React.memo(function TrendingsVirtualGrid({
   canDownload,
   canLoadMore,
   loadMoreAssets,
+  loadMoreError = false,
   loadingMore,
+  onRetryLoadMore,
   openMenuAssetId,
   onDownload,
   onInfo,
@@ -453,14 +457,16 @@ const TrendingsVirtualGrid = React.memo(function TrendingsVirtualGrid({
   );
   const rowCount = Math.max(1, Math.ceil(assets.length / columnCount));
 
+  // Round 11 (BUG-R11-F4-09): after a failed "next page" nothing loads until Retry (react-window
+  // re-fires onCellsRendered on every callback identity change, which made the failure loop).
   const handleCellsRendered = useCallback(
     ({ rowStopIndex }) => {
-      if (!canLoadMore || loadingMore) return;
+      if (!canLoadMore || loadingMore || loadMoreError) return;
       if (rowStopIndex >= rowCount - 2) {
         loadMoreAssets();
       }
     },
-    [canLoadMore, loadMoreAssets, loadingMore, rowCount]
+    [canLoadMore, loadMoreAssets, loadMoreError, loadingMore, rowCount]
   );
 
   return (
@@ -493,6 +499,12 @@ const TrendingsVirtualGrid = React.memo(function TrendingsVirtualGrid({
         />
       )}
       {loadingMore && <div className="trendings-virtual-loading">Loading more references...</div>}
+      {loadMoreError && !loadingMore && (
+        <div className="trendings-virtual-loading trendings-load-more-error">
+          Could not load more references.
+          <button type="button" className="trendings-retry-button" onClick={onRetryLoadMore}>Retry</button>
+        </div>
+      )}
     </div>
   );
 });
@@ -543,7 +555,7 @@ const TrendingsDirectoryFileCard = React.memo(function TrendingsDirectoryFileCar
         {openUrl && (
           <a
             className="trendings-open-link-btn"
-            href={openUrl}
+            href={safeHref(openUrl)}
             target="_blank"
             rel="noreferrer"
           >
@@ -605,11 +617,13 @@ const TrendingsDirectoryFileList = React.memo(function TrendingsDirectoryFileLis
   buildOpenUrl,
   canDownload,
   canLoadMore,
+  loadMoreError = false,
   loadingMore,
   onDownload,
   onInfo,
   onLoadMore,
   onPreview,
+  onRetryLoadMore,
 }) {
   const [fileListRef, fileListSize] = useElementSize();
   const listWidth = fileListSize.width;
@@ -618,12 +632,12 @@ const TrendingsDirectoryFileList = React.memo(function TrendingsDirectoryFileLis
 
   const handleCellsRendered = useCallback(
     ({ rowStopIndex }) => {
-      if (!canLoadMore || loadingMore) return;
+      if (!canLoadMore || loadingMore || loadMoreError) return; // round 11 (BUG-R11-F4-09)
       if (rowStopIndex >= assets.length - 3) {
         onLoadMore();
       }
     },
-    [assets.length, canLoadMore, loadingMore, onLoadMore]
+    [assets.length, canLoadMore, loadMoreError, loadingMore, onLoadMore]
   );
 
   return (
@@ -653,6 +667,12 @@ const TrendingsDirectoryFileList = React.memo(function TrendingsDirectoryFileLis
         />
       )}
       {loadingMore && <div className="trendings-directory-virtual-loading">Loading more files...</div>}
+      {loadMoreError && !loadingMore && (
+        <div className="trendings-directory-virtual-loading trendings-load-more-error">
+          Could not load more files.
+          <button type="button" className="trendings-retry-button" onClick={onRetryLoadMore}>Retry</button>
+        </div>
+      )}
     </div>
   );
 });
@@ -686,6 +706,7 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
   const [assets, setAssets] = useState([]);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState(false); // round 11 (BUG-R11-F4-09)
   const [hasMore, setHasMore] = useState(false);
   const [nextCursor, setNextCursor] = useState(null);
   const [nextOffset, setNextOffset] = useState(null);
@@ -716,14 +737,23 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
   const [directoryStructure, setDirectoryStructure] = useState(() => loadDirectoryStructurePreference());
   const [selectedDirectoryNodes, setSelectedDirectoryNodes] = useState({});
   const [directoryGroupsByKey, setDirectoryGroupsByKey] = useState({});
+  const directoryGenerationRef = useRef(0);
   const [directoryGroupLoadingKeys, setDirectoryGroupLoadingKeys] = useState({});
   const [directoryFiles, setDirectoryFiles] = useState([]);
   const [directoryFilesLoading, setDirectoryFilesLoading] = useState(false);
   const [directoryFilesLoadingMore, setDirectoryFilesLoadingMore] = useState(false);
+  const [directoryFilesLoadMoreError, setDirectoryFilesLoadMoreError] = useState(false); // round 11 (BUG-R11-F4-09)
   const [directoryFilesHasMore, setDirectoryFilesHasMore] = useState(false);
   const [directoryFilesNextOffset, setDirectoryFilesNextOffset] = useState(0);
   const [directoryFilesPathKey, setDirectoryFilesPathKey] = useState('');
   const loadMoreInFlightRef = useRef(false);
+  // BUG-026 (round 10): the filters the list currently shows. A "load more" answer for
+  // filters the user has since changed is dropped instead of merged into the new list.
+  const databankFilterKey = `${filter}|${departmentFilter}|${search}|${sortBy}`;
+  const databankFilterKeyRef = useRef(databankFilterKey);
+  useEffect(() => {
+    databankFilterKeyRef.current = databankFilterKey;
+  }, [databankFilterKey]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -810,6 +840,7 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
     const load = async () => {
       setLoading(true);
       setLoadError('');
+      setLoadMoreError(false);
       try {
         const res = await taskAPI.getTaskAssets(
           {
@@ -848,10 +879,12 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
   }, [isOpen, activeView, filter, departmentFilter, search, sortBy]);
 
   const loadMoreAssets = useCallback(async () => {
-    if (loadMoreInFlightRef.current || loadingMore || loading || !hasMore || (!nextCursor && nextOffset == null)) return;
+    if (loadMoreInFlightRef.current || loadingMore || loading || !hasMore || loadMoreError
+      || (!nextCursor && nextOffset == null)) return;
     loadMoreInFlightRef.current = true;
     setLoadingMore(true);
     setLoadError('');
+    const requestFilterKey = databankFilterKeyRef.current;
     try {
       const res = await taskAPI.getTaskAssets(
         {
@@ -865,6 +898,7 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
         },
         { timeout: DATABANK_REQUEST_TIMEOUT_MS }
       );
+      if (databankFilterKeyRef.current !== requestFilterKey) return; // filters changed meanwhile (BUG-026)
       const nextRows = Array.isArray(res?.data) ? res.data : [];
       setAssets((prev) =>
         Array.from(new Map([...prev, ...nextRows].map((asset) => [asset.id, asset])).values())
@@ -875,12 +909,24 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
       setLastLatencyMs((current) => (Number.isFinite(res?.latencyMs) ? res.latencyMs : current));
     } catch (error) {
       console.error('Failed to load more trendings assets:', error);
-      setLoadError('Could not load more databank assets right now.');
+      if (databankFilterKeyRef.current === requestFilterKey) {
+        setLoadError('Could not load more databank assets right now.');
+        setLoadMoreError(true); // round 11 (BUG-R11-F4-09): wait for Retry, no automatic re-fire
+      }
     } finally {
       loadMoreInFlightRef.current = false;
       setLoadingMore(false);
     }
-  }, [departmentFilter, filter, hasMore, loading, loadingMore, nextCursor, nextOffset, search, sortBy]);
+  }, [departmentFilter, filter, hasMore, loading, loadMoreError, loadingMore, nextCursor, nextOffset, search, sortBy]);
+
+  const retryLoadMoreAssets = useCallback(() => {
+    setLoadError('');
+    setLoadMoreError(false);
+  }, []);
+  const retryLoadMoreDirectoryFiles = useCallback(() => {
+    setLoadError('');
+    setDirectoryFilesLoadMoreError(false);
+  }, []);
 
   const filteredAssets = useMemo(() => assets, [assets]);
   const canLoadMore = hasMore && (Boolean(nextCursor) || nextOffset != null);
@@ -926,6 +972,11 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
 
   const fetchDirectoryGroups = useCallback(async (groupBy, pathFilters = {}) => {
     const cacheKey = buildDirectoryGroupCacheKey(groupBy, pathFilters);
+    // Round 11 (BUG-R11-F4-04): the cache key holds only the folder path, not the search /
+    // media / department / sort filters. An answer for filters that have since changed (the
+    // reset below bumps the generation) is dropped - it used to overwrite the current folders.
+    const generation = directoryGenerationRef.current;
+    const isCurrent = () => generation === directoryGenerationRef.current;
     setDirectoryGroupLoadingKeys((current) => ({ ...current, [cacheKey]: true }));
     try {
       const response = await taskAPI.getTaskAssetDirectoryGroups(
@@ -936,28 +987,47 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
         },
         { timeout: DATABANK_REQUEST_TIMEOUT_MS }
       );
+      if (!isCurrent()) return;
       setDirectoryGroupsByKey((current) => ({
         ...current,
         [cacheKey]: Array.isArray(response?.items) ? response.items : [],
       }));
     } catch (error) {
+      if (!isCurrent()) return;
       console.error('Failed to load databank directory groups:', error);
       setLoadError('Could not load databank folders right now.');
+      // Round 11 (BUG-R11-F4-03): remember the failure, or the effect below saw "not cached,
+      // not loading" and fired the same request again at once, forever. Cleared by Retry.
+      setDirectoryGroupsByKey((current) => ({ ...current, [cacheKey]: { error: true, at: Date.now() } }));
     } finally {
-      setDirectoryGroupLoadingKeys((current) => {
-        const next = { ...current };
-        delete next[cacheKey];
-        return next;
-      });
+      // a superseded request must not clear the loading flag of the CURRENT request (same key)
+      if (isCurrent()) {
+        setDirectoryGroupLoadingKeys((current) => {
+          const next = { ...current };
+          delete next[cacheKey];
+          return next;
+        });
+      }
     }
   }, [directoryBaseFilters]);
+
+  const retryDirectoryGroups = useCallback((criterionKey, pathFilters) => {
+    const cacheKey = buildDirectoryGroupCacheKey(criterionKey, pathFilters);
+    setLoadError('');
+    setDirectoryGroupsByKey((current) => {
+      const next = { ...current };
+      delete next[cacheKey];
+      return next;
+    });
+    void fetchDirectoryGroups(criterionKey, pathFilters);
+  }, [fetchDirectoryGroups]);
 
   const loadDirectoryFiles = useCallback(async ({ pathFilters, append = false }) => {
     const pathKey = buildDirectoryFilePathKey(pathFilters, activeDirectoryCriteria);
     const requestOffset = append ? directoryFilesNextOffset : 0;
 
     if (append) {
-      if (directoryFilesLoading || directoryFilesLoadingMore || !directoryFilesHasMore) {
+      if (directoryFilesLoading || directoryFilesLoadingMore || !directoryFilesHasMore || directoryFilesLoadMoreError) {
         return;
       }
       setDirectoryFilesLoadingMore(true);
@@ -965,6 +1035,7 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
       setDirectoryFilesLoading(true);
       setDirectoryFiles([]);
       setDirectoryFilesHasMore(false);
+      setDirectoryFilesLoadMoreError(false);
       setDirectoryFilesNextOffset(0);
       setDirectoryFilesPathKey(pathKey);
     }
@@ -991,11 +1062,12 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
     } catch (error) {
       console.error('Failed to load databank directory files:', error);
       setLoadError('Could not load databank files right now.');
+      if (append) setDirectoryFilesLoadMoreError(true); // round 11 (BUG-R11-F4-09)
     } finally {
       if (append) setDirectoryFilesLoadingMore(false);
       else setDirectoryFilesLoading(false);
     }
-  }, [activeDirectoryCriteria, directoryBaseFilters, directoryFilesHasMore, directoryFilesLoading, directoryFilesLoadingMore, directoryFilesNextOffset]);
+  }, [activeDirectoryCriteria, directoryBaseFilters, directoryFilesHasMore, directoryFilesLoadMoreError, directoryFilesLoading, directoryFilesLoadingMore, directoryFilesNextOffset]);
 
   useEffect(() => {
     if (activeView !== 'directory') {
@@ -1003,11 +1075,13 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
     }
 
     setSelectedDirectoryNodes({});
+    directoryGenerationRef.current += 1;   // round 11 (BUG-R11-F4-04): older answers are dropped
     setDirectoryGroupsByKey({});
     setDirectoryGroupLoadingKeys({});
     setDirectoryFiles([]);
     setDirectoryFilesLoading(false);
     setDirectoryFilesLoadingMore(false);
+    setDirectoryFilesLoadMoreError(false);
     setDirectoryFilesHasMore(false);
     setDirectoryFilesNextOffset(0);
     setDirectoryFilesPathKey('');
@@ -1099,12 +1173,15 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
         ? buildDirectoryPathFilters(selectedDirectoryNodes, index - 1)
         : {};
       const cacheKey = buildDirectoryGroupCacheKey(criterionKey, pathFilters);
+      const cached = parentSelected ? directoryGroupsByKey[cacheKey] : null;
       return {
         criterionKey,
-        nodes: parentSelected ? (directoryGroupsByKey[cacheKey] || []) : [],
+        pathFilters,
+        nodes: Array.isArray(cached) ? cached : [],
         selectedNode: selectedDirectoryNodes[criterionKey] || null,
         isEnabled: parentSelected,
         isLoading: !!directoryGroupLoadingKeys[cacheKey],
+        loadFailed: Boolean(cached && !Array.isArray(cached) && cached.error), // round 11 (BUG-R11-F4-03)
       };
     })
   ), [
@@ -1156,6 +1233,7 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
       return normalizeDirectoryStructure(next);
     });
     setSelectedDirectoryNodes({});
+    directoryGenerationRef.current += 1;   // round 11 (BUG-R11-F4-04): older answers are dropped
     setDirectoryGroupsByKey({});
     setDirectoryGroupLoadingKeys({});
     setDirectoryFiles([]);
@@ -1198,7 +1276,7 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
   };
 
   const handleLoadMoreDirectoryFiles = useCallback(() => {
-    if (!directoryFilesHasMore || directoryFilesLoading || directoryFilesLoadingMore) {
+    if (!directoryFilesHasMore || directoryFilesLoading || directoryFilesLoadingMore || directoryFilesLoadMoreError) {
       return;
     }
     const pathFilters = buildDirectoryPathFilters(selectedDirectoryNodes);
@@ -1206,6 +1284,7 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
   }, [
     buildDirectoryPathFilters,
     directoryFilesHasMore,
+    directoryFilesLoadMoreError,
     directoryFilesLoading,
     directoryFilesLoadingMore,
     loadDirectoryFiles,
@@ -1247,14 +1326,14 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
     }
 
     if (ext === 'pdf') {
-      return <iframe src={previewUrl} title={asset.filename} className="trendings-preview-frame" />;
+      return <iframe src={safeHref(previewUrl)} title={asset.filename} className="trendings-preview-frame" />;
     }
 
     if (asset.stage?.includes('link') && asset.url) {
       return (
         <div className="trendings-preview-link">
           <p>External link preview may be restricted by the target site.</p>
-          <a href={asset.url} target="_blank" rel="noreferrer">Open Link</a>
+          <a href={safeHref(asset.url)} target="_blank" rel="noreferrer">Open Link</a>
         </div>
       );
     }
@@ -1507,7 +1586,7 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
                     </div>
                   </div>
 
-                  {!directoryLevels[0]?.nodes?.length && !directoryLevels[0]?.isLoading ? (
+                  {!directoryLevels[0]?.nodes?.length && !directoryLevels[0]?.isLoading && !directoryLevels[0]?.loadFailed ? (
                     <div className="trendings-directory-empty">
                       No databank folders match the current search and filters.
                     </div>
@@ -1539,7 +1618,19 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
                                   Loading {criterion?.label?.toLowerCase() || 'folder'} items...
                                 </div>
                               )}
-                              {level.nodes.length === 0 && (
+                              {level.loadFailed && !level.isLoading && (
+                                <div className="trendings-directory-load-state trendings-load-more-error">
+                                  Could not load {criterion?.label?.toLowerCase() || 'folder'} items.
+                                  <button
+                                    type="button"
+                                    className="trendings-retry-button"
+                                    onClick={() => retryDirectoryGroups(level.criterionKey, level.pathFilters)}
+                                  >
+                                    Retry
+                                  </button>
+                                </div>
+                              )}
+                              {level.nodes.length === 0 && !level.loadFailed && (
                                 <div className="trendings-directory-empty">
                                   {level.isEnabled
                                     ? levelIndex === 0
@@ -1584,11 +1675,13 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
                               buildOpenUrl={buildOpenUrl}
                               canDownload={canDownloadRmwData}
                               canLoadMore={directoryFilesHasMore}
+                              loadMoreError={directoryFilesLoadMoreError}
                               loadingMore={directoryFilesLoadingMore}
                               onDownload={downloadAsset}
                               onInfo={setInfoAsset}
                               onLoadMore={handleLoadMoreDirectoryFiles}
                               onPreview={setPreviewAsset}
+                              onRetryLoadMore={retryLoadMoreDirectoryFiles}
                             />
                           )}
                           {directoryFilesLoading && (
@@ -1624,7 +1717,9 @@ const TrendingsPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
                       canDownload={canDownloadRmwData}
                       canLoadMore={canLoadMore}
                       loadMoreAssets={loadMoreAssets}
+                      loadMoreError={loadMoreError}
                       loadingMore={loadingMore}
+                      onRetryLoadMore={retryLoadMoreAssets}
                       openMenuAssetId={openMenuAssetId}
                       onDownload={downloadAsset}
                       onInfo={handleInfoAsset}

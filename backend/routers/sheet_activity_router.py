@@ -18,11 +18,12 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 import database_config
+from utils.http_headers import content_disposition  # round 11 (SEC-R11-B1-01 / BUG-R11-B6-09)
 from database_config import get_operational_db
 from models_new import User
 from services import sheet_activity_service as svc
@@ -42,19 +43,58 @@ def _allowed_spreadsheets() -> set:
     return {s.strip() for s in (os.getenv(SPREADSHEETS_ENV) or "").split(",") if s.strip()}
 
 
-def _check_secret(provided: Optional[str]) -> None:
+ACCEPT_SHARED_ENV = "SHEET_ACTIVITY_ACCEPT_SHARED_SECRET"
+
+
+def _master_secret() -> str:
     expected = (os.getenv(SECRET_ENV) or "").strip()
     if len(expected) < MIN_SECRET_LENGTH:
         # Fail closed: an unset or weak secret must never mean "accept anything".
         logger.error("sheet activity webhook called but %s is unset or shorter than %s chars", SECRET_ENV, MIN_SECRET_LENGTH)
         raise HTTPException(status_code=503, detail="Sheet activity webhook is not configured")
-    if not provided or not hmac.compare_digest(provided.strip().encode(), expected.encode()):
+    return expected
+
+
+def spreadsheet_key(spreadsheet_id: str) -> str:
+    """SEC-059 (round 10): the key ONE spreadsheet's Apps Script holds (its WEBHOOK_SECRET
+    script property): HMAC(master secret, spreadsheet id). The master secret used to sit in
+    every sheet's script, readable by every editor of any of those sheets, and posted for
+    every spreadsheet. A per-sheet key only works for its own spreadsheet. Print one with
+    backend/scripts/sheet_activity_key.py."""
+    master = _master_secret()
+    return hmac.new(master.encode(), f"sheet-activity:{spreadsheet_id}".encode(), "sha256").hexdigest()
+
+
+def _shared_secret_accepted() -> bool:
+    # On by default so scripts still holding the shared secret keep working until each sheet
+    # gets its own key; set SHEET_ACTIVITY_ACCEPT_SHARED_SECRET=0 once all are switched.
+    return (os.getenv(ACCEPT_SHARED_ENV) or "1").strip() != "0"
+
+
+def _check_secret(provided: Optional[str], spreadsheet_ids=None) -> None:
+    """The shared secret (while still accepted), or the per-spreadsheet key of EVERY
+    spreadsheet in the request (spreadsheet_ids). With spreadsheet_ids=None only the
+    header's presence / the shared secret can be checked (early refusal)."""
+    master = _master_secret()
+    given = (provided or "").strip()
+    if not given:
+        raise HTTPException(status_code=401, detail="Invalid webhook secret")
+    if hmac.compare_digest(given.encode(), master.encode()):
+        if not _shared_secret_accepted():
+            raise HTTPException(status_code=401, detail="The shared secret is no longer accepted - use this spreadsheet's own key")
+        logger.warning("sheet activity: a script still sends the SHARED secret - give it its own key (SEC-059)")
+        return
+    if spreadsheet_ids is None:
+        return  # a per-sheet key: checked once the spreadsheet ids are known
+    ids = {f"{sid}" for sid in spreadsheet_ids}
+    if not ids or not all(hmac.compare_digest(given.encode(), spreadsheet_key(sid).encode()) for sid in ids):
         raise HTTPException(status_code=401, detail="Invalid webhook secret")
 
 
 def require_webhook_secret(x_sheet_activity_secret: Optional[str] = Header(None, alias="X-Sheet-Activity-Secret")) -> None:
-    """Dependency form of the shared-secret check, so a bad secret is refused
-    before the request body is even validated."""
+    """Dependency form of the early check, so a missing secret (or a shared one no longer
+    accepted) is refused before the request body is even validated. Handlers that know the
+    spreadsheet id finish the check with _check_secret(..., {spreadsheet_id})."""
     _check_secret(x_sheet_activity_secret)
 
 
@@ -82,6 +122,8 @@ async def receive_sheet_activity(
     except ValueError as exc:  # bad JSON or wrong shape
         raise HTTPException(status_code=422, detail=f"Malformed payload: {exc}")
 
+    # SEC-059 (round 10): a per-sheet key must belong to every spreadsheet in the batch.
+    _check_secret(x_sheet_activity_secret, {ev.spreadsheetId for ev in events})
     allowed = _allowed_spreadsheets()
     if allowed:
         foreign = {ev.spreadsheetId for ev in events} - allowed
@@ -96,20 +138,34 @@ def _parse_day(value: Optional[str], name: str):
     if not value:
         return None
     try:
-        return datetime.strptime(value.strip()[:10], "%Y-%m-%d").date()
+        day = datetime.strptime(value.strip()[:10], "%Y-%m-%d").date()
     except ValueError:
         raise HTTPException(status_code=400, detail=f"{name} must be a date in YYYY-MM-DD format")
+    # Round 11 (BUG-R11-B6-11): 0001-01-01 / 9999-12-31 overflowed the IST shift / "+1 day" -> 500.
+    if not 2000 <= day.year <= 2100:
+        raise HTTPException(status_code=400, detail=f"{name} is out of range (years 2000-2100)")
+    return day
 
 
 def _scope(db: Session, viewer: User) -> Optional[frozenset]:
     """Admins see every spreadsheet; others only the ones assigned to them
-    in the Sheets section."""
+    in the Sheets section with the "open" permission (SEC-060, round 10: a member
+    whose "open" was switched off still read the sheet's whole edit history here)."""
     from models_new import TrackedSheet
-    from services.sheets.queries import visible_sheet_ids
+    from services.sheets.queries import sheet_permissions_for
 
-    ids = visible_sheet_ids(db, viewer)
-    if ids is None:
+    perms = sheet_permissions_for(db, viewer)
+    if perms is None:
         return None
+    ids = [sheet_id for sheet_id, p in perms.items() if p.get("open")]
+    # Round 11 (SEC-R11-B6-04): a sheet the viewer registered themselves (membership they granted
+    # themselves) shows in the Sheets tab, but its edit history needs an admin's approval - a
+    # link-shared sheet registered before its audit script started exposed every later edit.
+    from models_new import TrackedSheetMember
+
+    self_added = {sid for (sid,) in db.query(TrackedSheetMember.sheet_id).filter(
+        TrackedSheetMember.user_id == viewer.id, TrackedSheetMember.added_by == viewer.id)}
+    ids = [sheet_id for sheet_id in ids if sheet_id not in self_added]
     rows = db.query(TrackedSheet.spreadsheet_id).filter(TrackedSheet.id.in_(ids or [-1])).all()
     return frozenset(sid for (sid,) in rows)
 
@@ -129,6 +185,27 @@ def _filters(user, sheet, changeType, start, end, q, scope=None) -> svc.Activity
     if f.start and f.end and f.start > f.end:
         raise HTTPException(status_code=400, detail="start must be on or before end")
     return f
+
+
+class _KeyCheckIn(BaseModel):
+    spreadsheetId: str = Field(..., min_length=1, max_length=128)
+
+
+@router.post("/key-check")
+def check_webhook_key(
+    payload: _KeyCheckIn,
+    x_sheet_activity_secret: Optional[str] = Header(None, alias="X-Sheet-Activity-Secret"),
+):
+    """Round 11 (SEC-R11-B6-03): what Code.gs / RankingLog.gs checkConfiguration call. Verifies
+    the key against THIS spreadsheet (the old check posted {} and read the 422 as "accepted",
+    so any per-sheet key - a typo, another sheet's - passed). Records nothing."""
+    _check_secret(x_sheet_activity_secret, {payload.spreadsheetId})
+    allowed = _allowed_spreadsheets()
+    if allowed and payload.spreadsheetId not in allowed:
+        raise HTTPException(status_code=403, detail="Spreadsheet is not allowed")
+    shared = hmac.compare_digest((x_sheet_activity_secret or "").strip().encode(), _master_secret().encode())
+    return {"success": True, "sharedSecret": shared,
+            "note": "This script still holds the SHARED secret - give it its own key (scripts/sheet_activity_key.py)" if shared else None}
 
 
 @router.get("")
@@ -198,5 +275,5 @@ def export_sheet_activity(
     return StreamingResponse(
         stream(),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+        headers={"Content-Disposition": content_disposition(name)},
     )

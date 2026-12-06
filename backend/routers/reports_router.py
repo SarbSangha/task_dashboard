@@ -11,27 +11,31 @@ require an external baseline (productivity lift, ROI) are returned as null with
 fabricating a value.
 """
 
+from utils.safe_compare import equal_secret  # round 9 (BUG-B3-03)
 import hashlib
 import hmac
 import io
 import json
 import math
 import os
+import threading
 import re
+import logging
 import time
 from collections import Counter, defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse, Response
-from sqlalchemy import String, and_, case, func, literal, or_, select, text
+from utils.http_headers import content_disposition  # round 11 (SEC-R11-B1-01 / BUG-R11-B6-09)
+from sqlalchemy import String, and_, case, func, literal, literal_column, or_, select, text
 from sqlalchemy.orm import Session
 
 from database_config import get_operational_db
 from models_new import ActivityStatus, GenerationRecord, GenerationTag, ITPortalTool, ITPortalToolCredential, ITPortalToolUsageEvent, ParticipantRole, Task, TaskParticipant, TaskStatus, TaskStatusHistory, ToolCreditRate, User, UserActivity
 from providers.chatgpt.models import ConversationCaptureEvent, ConversationPrompt, ConversationRecord, ConversationResponse
-from utils.avatar_urls import avatar_url
+from utils.avatar_urls import avatar_url, user_avatar_url
 from utils.credential_crypto import decrypt_secret
 from providers.elevenlabs.models import ElevenlabsGeneration
 from providers.flow.models import FlowGeneration
@@ -39,6 +43,7 @@ from providers.freepik.models import FreepikGeneration
 from providers.heygen.models import HeygenGeneration
 from providers.suno.models import SunoGeneration
 from utils import r2_storage
+from utils.url_safety import own_capture_key, sign_own_capture_link
 from utils.permissions import require_admin
 from utils.tool_renewal_service import account_credit_rates
 from utils.xlsx_compat import excel_safe
@@ -51,6 +56,37 @@ DEFAULT_WINDOW_DAYS = 30
 KLING_PROVIDER = "kling"
 CHATGPT_PROVIDER = "chatgpt"
 FREEPIK_PROVIDER = "freepik"
+
+
+
+# BUG-015: reports count days in REPORTS_TIMEZONE (default Asia/Kolkata), not
+# UTC. created_at / completed_at are stored as naive UTC, so a period's local
+# day bounds are converted to UTC for filtering (indexes stay usable) and day
+# buckets add the zone offset. Before, work between 00:00 and 05:30 IST was
+# counted on the previous day and "today" was the server's UTC date.
+def _report_tz_minutes() -> int:
+    import os
+    from zoneinfo import ZoneInfo
+
+    name = (os.getenv("REPORTS_TIMEZONE") or "Asia/Kolkata").strip()
+    try:
+        offset = datetime.now(ZoneInfo(name)).utcoffset()
+    except Exception:  # noqa: BLE001 - unknown zone: keep IST
+        offset = timedelta(minutes=330)
+    return int(offset.total_seconds() // 60)
+
+
+_REPORT_TZ_MINUTES = _report_tz_minutes()
+_REPORT_TZ_DELTA = timedelta(minutes=_REPORT_TZ_MINUTES)
+
+
+def _utc_bound(local_dt):
+    """A local-day period bound as the naive-UTC instant the DB columns use."""
+    return local_dt - _REPORT_TZ_DELTA if local_dt is not None else None
+
+
+def _local_today():
+    return (datetime.utcnow() + _REPORT_TZ_DELTA).date()
 
 
 # ---------------------------------------------------------------------------
@@ -67,10 +103,15 @@ def _parse_date(value: Optional[str]) -> Optional[date]:
 
 def _resolve_period(start: Optional[str], end: Optional[str]):
     """Return (start_dt, end_exclusive_dt, prev_start_dt, prev_end_exclusive_dt, days)."""
-    end_date = _parse_date(end) or date.today()
-    start_date = _parse_date(start) or (end_date - timedelta(days=DEFAULT_WINDOW_DAYS - 1))
+    from utils.usage_intelligence.service import bounded_year
+
+    end_date = bounded_year(_parse_date(end)) or _local_today()
+    start_date = bounded_year(_parse_date(start)) or (end_date - timedelta(days=DEFAULT_WINDOW_DAYS - 1))
     if start_date > end_date:
         start_date, end_date = end_date, start_date
+    from utils.usage_intelligence.service import check_period_bounds  # round 9 (BUG-B5-02): no 500 on year 0001 / 9999
+
+    check_period_bounds(start_date, end_date)
 
     start_dt = datetime(start_date.year, start_date.month, start_date.day)
     end_exclusive = datetime(end_date.year, end_date.month, end_date.day) + timedelta(days=1)
@@ -113,8 +154,8 @@ def _gen_query(db: Session, start_dt, end_exclusive, department: Optional[str], 
         db.query(GenerationRecord)
         .filter(
             GenerationRecord.archived_at.is_(None),
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
         )
     )
     if provider:
@@ -286,11 +327,33 @@ def _is_image_filter(query):
 # ---------------------------------------------------------------------------
 # Filter options
 # ---------------------------------------------------------------------------
+_REPORT_FILTERS_CACHE: dict = {"at": 0.0, "data": None}
+_REPORT_FILTERS_LOCK = threading.Lock()
+
+
 @router.get("/filters")
 def report_filters(
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(require_admin),
 ):
+    """Round 9 (PERF-B5-09): the filter options (same for every admin, they change
+    rarely) are built by several unwindowed SELECT DISTINCT scans of the capture
+    and generation tables - on every report page load, with no statement timeout.
+    Cached per worker for REPORT_FILTERS_CACHE_SECONDS (default 300)."""
+    import time as _time
+
+    ttl = max(0, int(os.getenv("REPORT_FILTERS_CACHE_SECONDS") or 300))
+    with _REPORT_FILTERS_LOCK:
+        cached = _REPORT_FILTERS_CACHE["data"]
+        if cached is not None and _time.monotonic() - _REPORT_FILTERS_CACHE["at"] < ttl:
+            return cached
+    data = _build_report_filters(db, current_user)
+    with _REPORT_FILTERS_LOCK:
+        _REPORT_FILTERS_CACHE.update(at=_time.monotonic(), data=data)
+    return data
+
+
+def _build_report_filters(db: Session, current_user: User):
     departments = [
         row[0]
         for row in db.query(User.department)
@@ -511,7 +574,7 @@ def executive_summary(
     # Task productivity (real completion signal; lift % needs a baseline).
     tasks_created = int(
         db.query(func.count(Task.id))
-        .filter(Task.created_at >= start_dt, Task.created_at < end_exclusive)
+        .filter(Task.created_at >= _utc_bound(start_dt), Task.created_at < _utc_bound(end_exclusive))
         .scalar()
         or 0
     )
@@ -520,8 +583,8 @@ def executive_summary(
         .filter(
             Task.status == TaskStatus.COMPLETED,
             Task.completed_at.isnot(None),
-            Task.completed_at >= start_dt,
-            Task.completed_at < end_exclusive,
+            Task.completed_at >= _utc_bound(start_dt),
+            Task.completed_at < _utc_bound(end_exclusive),
         )
         .scalar()
         or 0
@@ -531,12 +594,12 @@ def executive_summary(
     daily_rows = (
         _gen_query(db, start_dt, end_exclusive, department)
         .with_entities(
-            func.date(GenerationRecord.created_at).label("day"),
+            func.date(GenerationRecord.created_at + IST_INTERVAL).label("day"),
             func.count(GenerationRecord.id).label("count"),
             func.coalesce(func.sum(GenerationRecord.credits_burned), 0).label("credits"),
         )
-        .group_by(func.date(GenerationRecord.created_at))
-        .order_by(func.date(GenerationRecord.created_at).asc())
+        .group_by(func.date(GenerationRecord.created_at + IST_INTERVAL))
+        .order_by(func.date(GenerationRecord.created_at + IST_INTERVAL).asc())
         .all()
     )
     series_generations = [{"date": str(d), "value": int(c)} for d, c, _cr in daily_rows]
@@ -637,12 +700,12 @@ def kling_trends(
     daily_rows = (
         _gen_query(db, start_dt, end_exclusive, department, provider=KLING_PROVIDER, user=user)
         .with_entities(
-            func.date(GenerationRecord.created_at).label("day"),
+            func.date(GenerationRecord.created_at + IST_INTERVAL).label("day"),
             func.count(GenerationRecord.id).label("count"),
             func.coalesce(func.sum(GenerationRecord.credits_burned), 0).label("credits"),
         )
-        .group_by(func.date(GenerationRecord.created_at))
-        .order_by(func.date(GenerationRecord.created_at).asc())
+        .group_by(func.date(GenerationRecord.created_at + IST_INTERVAL))
+        .order_by(func.date(GenerationRecord.created_at + IST_INTERVAL).asc())
         .all()
     )
     daily = [{"date": str(d), "videos": int(c), "credits": float(cr)} for d, c, cr in daily_rows]
@@ -654,8 +717,8 @@ def kling_trends(
         .filter(
             GenerationRecord.archived_at.is_(None),
             GenerationRecord.provider == KLING_PROVIDER,
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
             User.department.isnot(None),
         )
         .group_by(User.department)
@@ -719,8 +782,8 @@ def kling_users(
         .filter(
             GenerationRecord.archived_at.is_(None),
             GenerationRecord.provider == KLING_PROVIDER,
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
         )
     )
     if department and department != "all":
@@ -743,8 +806,8 @@ def kling_users(
             .filter(
                 GenerationRecord.archived_at.is_(None),
                 GenerationRecord.provider == KLING_PROVIDER,
-                GenerationRecord.created_at >= start_dt,
-                GenerationRecord.created_at < end_exclusive,
+                GenerationRecord.created_at >= _utc_bound(start_dt),
+                GenerationRecord.created_at < _utc_bound(end_exclusive),
                 GenerationRecord.owner_user_id.in_(user_ids),
                 GenerationRecord.capture_status.in_(SUCCESS_STATUSES),
             )
@@ -891,12 +954,12 @@ def freepik_trends(
     daily_rows = (
         _gen_query(db, start_dt, end_exclusive, department, provider=FREEPIK_PROVIDER, user=user)
         .with_entities(
-            func.date(GenerationRecord.created_at).label("day"),
+            func.date(GenerationRecord.created_at + IST_INTERVAL).label("day"),
             func.count(GenerationRecord.id).label("count"),
             func.coalesce(func.sum(GenerationRecord.credits_burned), 0).label("credits"),
         )
-        .group_by(func.date(GenerationRecord.created_at))
-        .order_by(func.date(GenerationRecord.created_at).asc())
+        .group_by(func.date(GenerationRecord.created_at + IST_INTERVAL))
+        .order_by(func.date(GenerationRecord.created_at + IST_INTERVAL).asc())
         .all()
     )
     daily = [{"date": str(d), "generations": int(c), "creditsCharged": float(cr)} for d, c, cr in daily_rows]
@@ -907,8 +970,8 @@ def freepik_trends(
         .filter(
             GenerationRecord.archived_at.is_(None),
             GenerationRecord.provider == FREEPIK_PROVIDER,
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
             User.department.isnot(None),
         )
         .group_by(User.department)
@@ -971,8 +1034,8 @@ def freepik_users(
         .filter(
             GenerationRecord.archived_at.is_(None),
             GenerationRecord.provider == FREEPIK_PROVIDER,
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
         )
     )
     if department and department != "all":
@@ -995,8 +1058,8 @@ def freepik_users(
             .filter(
                 GenerationRecord.archived_at.is_(None),
                 GenerationRecord.provider == FREEPIK_PROVIDER,
-                GenerationRecord.created_at >= start_dt,
-                GenerationRecord.created_at < end_exclusive,
+                GenerationRecord.created_at >= _utc_bound(start_dt),
+                GenerationRecord.created_at < _utc_bound(end_exclusive),
                 GenerationRecord.owner_user_id.in_(user_ids),
                 GenerationRecord.capture_status.in_(SUCCESS_STATUSES),
             )
@@ -1018,8 +1081,8 @@ def freepik_users(
             .filter(
                 GenerationRecord.archived_at.is_(None),
                 GenerationRecord.provider == FREEPIK_PROVIDER,
-                GenerationRecord.created_at >= start_dt,
-                GenerationRecord.created_at < end_exclusive,
+                GenerationRecord.created_at >= _utc_bound(start_dt),
+                GenerationRecord.created_at < _utc_bound(end_exclusive),
                 GenerationRecord.owner_user_id.in_(user_ids),
             )
             .group_by(GenerationRecord.owner_user_id)
@@ -1046,6 +1109,12 @@ def freepik_users(
     return {"success": True, "users": users}
 
 
+# Round 10: the "Unassigned" label inlined as SQL text. As a bound parameter each copy -
+# in SELECT and in GROUP BY - was sent separately ($2, $3) by the psycopg 3 driver, so
+# Postgres could not see they were the same expression (GroupingError, 500) on the
+# Freepik / Kling task and client breakdowns.
+_UNASSIGNED = literal_column("'Unassigned'")
+
 @router.get("/freepik/tasks")
 def freepik_tasks_breakdown(
     start: Optional[str] = Query(None),
@@ -1065,11 +1134,11 @@ def freepik_tasks_breakdown(
     rows = (
         base.with_entities(
             GenerationRecord.linked_task_id,
-            func.coalesce(GenerationRecord.linked_task_name, "Unassigned").label("task_name"),
+            func.coalesce(GenerationRecord.linked_task_name, _UNASSIGNED).label("task_name"),
             func.count(GenerationRecord.id).label("generations"),
             func.coalesce(func.sum(GenerationRecord.credits_burned), 0).label("credits"),
         )
-        .group_by(GenerationRecord.linked_task_id, func.coalesce(GenerationRecord.linked_task_name, "Unassigned"))
+        .group_by(GenerationRecord.linked_task_id, func.coalesce(GenerationRecord.linked_task_name, _UNASSIGNED))
         .order_by(func.count(GenerationRecord.id).desc())
         .limit(limit)
         .all()
@@ -1101,11 +1170,11 @@ def freepik_clients_breakdown(
     rows = (
         base.with_entities(
             GenerationRecord.linked_client_id,
-            func.coalesce(GenerationRecord.linked_client_name, "Unassigned").label("client_name"),
+            func.coalesce(GenerationRecord.linked_client_name, _UNASSIGNED).label("client_name"),
             func.count(GenerationRecord.id).label("generations"),
             func.coalesce(func.sum(GenerationRecord.credits_burned), 0).label("credits"),
         )
-        .group_by(GenerationRecord.linked_client_id, func.coalesce(GenerationRecord.linked_client_name, "Unassigned"))
+        .group_by(GenerationRecord.linked_client_id, func.coalesce(GenerationRecord.linked_client_name, _UNASSIGNED))
         .order_by(func.count(GenerationRecord.id).desc())
         .limit(limit)
         .all()
@@ -1139,11 +1208,11 @@ def kling_tasks_breakdown(
     rows = (
         base.with_entities(
             GenerationRecord.linked_task_id,
-            func.coalesce(GenerationRecord.linked_task_name, "Unassigned").label("task_name"),
+            func.coalesce(GenerationRecord.linked_task_name, _UNASSIGNED).label("task_name"),
             func.count(GenerationRecord.id).label("generations"),
             func.coalesce(func.sum(GenerationRecord.credits_burned), 0).label("credits"),
         )
-        .group_by(GenerationRecord.linked_task_id, func.coalesce(GenerationRecord.linked_task_name, "Unassigned"))
+        .group_by(GenerationRecord.linked_task_id, func.coalesce(GenerationRecord.linked_task_name, _UNASSIGNED))
         .order_by(func.count(GenerationRecord.id).desc())
         .limit(limit)
         .all()
@@ -1175,11 +1244,11 @@ def kling_clients_breakdown(
     rows = (
         base.with_entities(
             GenerationRecord.linked_client_id,
-            func.coalesce(GenerationRecord.linked_client_name, "Unassigned").label("client_name"),
+            func.coalesce(GenerationRecord.linked_client_name, _UNASSIGNED).label("client_name"),
             func.count(GenerationRecord.id).label("generations"),
             func.coalesce(func.sum(GenerationRecord.credits_burned), 0).label("credits"),
         )
-        .group_by(GenerationRecord.linked_client_id, func.coalesce(GenerationRecord.linked_client_name, "Unassigned"))
+        .group_by(GenerationRecord.linked_client_id, func.coalesce(GenerationRecord.linked_client_name, _UNASSIGNED))
         .order_by(func.count(GenerationRecord.id).desc())
         .limit(limit)
         .all()
@@ -1223,8 +1292,8 @@ def kling_export_xlsx(
         .filter(
             GenerationRecord.archived_at.is_(None),
             GenerationRecord.provider == KLING_PROVIDER,
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
         )
     )
     if department and department != "all":
@@ -1250,8 +1319,8 @@ def kling_export_xlsx(
             .filter(
                 GenerationRecord.archived_at.is_(None),
                 GenerationRecord.provider == KLING_PROVIDER,
-                GenerationRecord.created_at >= start_dt,
-                GenerationRecord.created_at < end_exclusive,
+                GenerationRecord.created_at >= _utc_bound(start_dt),
+                GenerationRecord.created_at < _utc_bound(end_exclusive),
                 GenerationRecord.owner_user_id.in_(user_ids),
             )
             .group_by(GenerationRecord.owner_user_id, GenerationRecord.linked_client_name)
@@ -1291,12 +1360,14 @@ def kling_export_xlsx(
     ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{ws.max_row}"
 
     buf = io.BytesIO()
+    from utils.xlsx_safe import neutralize_formulas  # SEC-031: no live formulas from data
+    neutralize_formulas(wb)
     wb.save(buf)
     filename = f"Kling-Report_{(end_exclusive - timedelta(days=1)).date()}.xlsx"
     return Response(
         content=excel_safe(buf.getvalue()),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition(filename)},
     )
 
 
@@ -1313,19 +1384,25 @@ def kling_export_xlsx(
 KLING_TOOL_SLUGS = ("kling", "kling-ai", "klingai")
 # Ignore obviously-garbage per-event credit values (e.g. a captured credits_before
 # of 123456789) so a couple of bad rows don't dominate credit/cost totals.
-MAX_SANE_KLING_CREDITS = 3000
-IST_INTERVAL = text("interval '330 minutes'")
-KLING_GENERATION_EVENT = "network_generation"  # the observed, settled generation
+IST_INTERVAL = text(f"interval '{_REPORT_TZ_MINUTES} minutes'")  # REPORTS_TIMEZONE offset (default IST, +330)
+# Round 11 (ARCH-R11-01 / ARCH-R11-05): one definition of Kling generations, days and credits for
+# every report - utils/kling_metrics.py.
+from utils.kling_metrics import KLING_GENERATION_EVENT, MAX_SANE_KLING_CREDITS  # noqa: E402
+from utils.kling_metrics import is_generation_expr as _kling_generation_expr  # noqa: E402
+from utils.kling_metrics import owner_expr as _kling_owner_expr  # noqa: E402
+from utils.kling_metrics import safe_credits_expr as _kling_safe_credits  # noqa: E402
 
 
 def _kling_usage_query(db: Session, start_dt, end_exclusive, account=None):
+    # Round 11 (ARCH-R11-01): a Kling event belongs to its IST event_date (as in Usage
+    # Intelligence, the Credit Report and the Tools report) - this used the ingest time.
     q = (
         db.query(ITPortalToolUsageEvent)
         .join(ITPortalTool, ITPortalToolUsageEvent.tool_id == ITPortalTool.id)
         .filter(
             func.lower(func.coalesce(ITPortalTool.slug, "")).in_(KLING_TOOL_SLUGS),
-            ITPortalToolUsageEvent.created_at >= start_dt,
-            ITPortalToolUsageEvent.created_at < end_exclusive,
+            ITPortalToolUsageEvent.event_date >= start_dt.date(),
+            ITPortalToolUsageEvent.event_date < end_exclusive.date(),
         )
     )
     if account not in (None, "", "all"):
@@ -1361,6 +1438,7 @@ def _kling_account_label_map(db: Session, start_dt, end_exclusive) -> dict:
                 md = None
         if isinstance(md, dict):
             label = md.get("klingAccountLabel")
+            label = label if isinstance(label, str) else None  # round 11 (BUG-R11-B3-07s): client metadata
             if label:
                 label_map[cid] = label
     return label_map
@@ -1384,23 +1462,28 @@ def kling_accounts(
     """
     start_dt, end_exclusive, _ps, _pe, days = _resolve_period(start, end)
     rate_expr, currency = _credit_rate_context(db)  # keys on credential_id
-    sane_credits = case(
-        (ITPortalToolUsageEvent.credits_burned.between(0, MAX_SANE_KLING_CREDITS), ITPortalToolUsageEvent.credits_burned),
-        else_=0,
-    )
+    sane_credits = _kling_safe_credits(ITPortalToolUsageEvent)   # round 11 (ARCH-R11-05): the shared rule
     cost_expr = _cost_sum_expr(rate_expr, sane_credits)
-    gen_filter = ITPortalToolUsageEvent.event_type == KLING_GENERATION_EVENT
+
+    # Round 9 (BUG-B5-12): a Kling job recorded twice counts once, as in the Credit Report -
+    # round 11 (BUG-R11-B5-02): and "by person" credits it to whoever started it.
+    from datetime import timedelta as _td
+    from utils.credit_report.dedupe import kling_dedup_rules
+
+    duplicate_ids, owners = kling_dedup_rules(db, start_dt.date(), (end_exclusive - _td(days=1)).date())
+    gen_filter = _kling_generation_expr(ITPortalToolUsageEvent, duplicate_ids)   # round 11 (ARCH-R11-01)
+    person = _kling_owner_expr(owners, ITPortalToolUsageEvent)
 
     mode = (by or "account").lower()
     if mode == "user-account":
-        group_cols = (ITPortalToolUsageEvent.user_id, ITPortalToolUsageEvent.credential_id)
+        group_cols = (person, ITPortalToolUsageEvent.credential_id)
     elif mode == "user":
-        group_cols = (ITPortalToolUsageEvent.user_id,)
+        group_cols = (person,)
     else:
         group_cols = (ITPortalToolUsageEvent.credential_id,)
-
     rows = (
         _kling_usage_query(db, start_dt, end_exclusive, account=account)
+        .filter(~ITPortalToolUsageEvent.id.in_(duplicate_ids or {0}))
         .with_entities(
             *group_cols,
             func.count(ITPortalToolUsageEvent.id),
@@ -1502,8 +1585,12 @@ def kling_timing(
     ist_ts = ITPortalToolUsageEvent.created_at + IST_INTERVAL
     hour_col = func.extract("hour", ist_ts)
     dow_col = func.extract("dow", ist_ts)  # 0=Sunday .. 6=Saturday (Postgres)
+    from utils.credit_report.dedupe import kling_dedup_rules
+
+    drop, _owners = kling_dedup_rules(db, start_dt.date(), (end_exclusive - timedelta(days=1)).date())
     base = _kling_usage_query(db, start_dt, end_exclusive).filter(
-        ITPortalToolUsageEvent.event_type == KLING_GENERATION_EVENT
+        _kling_generation_expr(ITPortalToolUsageEvent, drop),       # round 11 (ARCH-R11-01)
+        ~ITPortalToolUsageEvent.id.in_(drop or {0}),
     )
 
     hour_rows = base.with_entities(hour_col, func.count(ITPortalToolUsageEvent.id)).group_by(hour_col).all()
@@ -1559,7 +1646,14 @@ def kling_funnel(
     events = [{"eventType": et or "unknown", "status": st or "unknown", "count": int(c)} for et, st, c in event_rows]
 
     clicks = sum(e["count"] for e in events if e["eventType"] == "generate_click")
-    generations = sum(e["count"] for e in events if e["eventType"] == KLING_GENERATION_EVENT)
+    # Round 11 (ARCH-R11-01): the same generation count as every other report (deduped jobs,
+    # including the ones only a history scan / balance fallback saw).
+    from utils.credit_report.dedupe import kling_dedup_rules
+
+    drop, _owners = kling_dedup_rules(db, start_dt.date(), (end_exclusive - timedelta(days=1)).date())
+    generations = int(base.filter(_kling_generation_expr(ITPortalToolUsageEvent, drop),
+                                  ~ITPortalToolUsageEvent.id.in_(drop or {0}))
+                      .with_entities(func.count(ITPortalToolUsageEvent.id)).scalar() or 0)
     # Generations can exceed captured clicks (re-runs, or clicks the extension missed),
     # so this is reported as a ratio + a click-capture coverage %, not a >100% "conversion".
     generations_per_click = round(generations / clicks, 2) if clicks else None
@@ -1595,8 +1689,8 @@ def _conv_query(db: Session, start_dt, end_exclusive, department: Optional[str])
     q = db.query(ConversationRecord).filter(
         ConversationRecord.archived_at.is_(None),
         ConversationRecord.provider == CHATGPT_PROVIDER,
-        ConversationRecord.created_at >= start_dt,
-        ConversationRecord.created_at < end_exclusive,
+        ConversationRecord.created_at >= _utc_bound(start_dt),
+        ConversationRecord.created_at < _utc_bound(end_exclusive),
     )
     if department and department != "all":
         q = q.join(User, ConversationRecord.owner_user_id == User.id).filter(User.department == department)
@@ -1629,9 +1723,9 @@ def chatgpt_summary(
 
     daily_rows = (
         _conv_query(db, start_dt, end_exclusive, department)
-        .with_entities(func.date(ConversationRecord.created_at), func.count(ConversationRecord.id))
-        .group_by(func.date(ConversationRecord.created_at))
-        .order_by(func.date(ConversationRecord.created_at).asc())
+        .with_entities(func.date(ConversationRecord.created_at + IST_INTERVAL), func.count(ConversationRecord.id))
+        .group_by(func.date(ConversationRecord.created_at + IST_INTERVAL))
+        .order_by(func.date(ConversationRecord.created_at + IST_INTERVAL).asc())
         .all()
     )
     series = [{"date": str(d), "value": int(c)} for d, c in daily_rows]
@@ -1667,12 +1761,12 @@ def chatgpt_trends(
     daily_rows = (
         _conv_query(db, start_dt, end_exclusive, department)
         .with_entities(
-            func.date(ConversationRecord.created_at),
+            func.date(ConversationRecord.created_at + IST_INTERVAL),
             func.count(ConversationRecord.id),
             func.coalesce(func.sum(ConversationRecord.prompt_count), 0),
         )
-        .group_by(func.date(ConversationRecord.created_at))
-        .order_by(func.date(ConversationRecord.created_at).asc())
+        .group_by(func.date(ConversationRecord.created_at + IST_INTERVAL))
+        .order_by(func.date(ConversationRecord.created_at + IST_INTERVAL).asc())
         .all()
     )
     daily = [{"date": str(d), "conversations": int(c), "prompts": int(p)} for d, c, p in daily_rows]
@@ -1698,8 +1792,8 @@ def chatgpt_trends(
         .filter(
             ConversationRecord.archived_at.is_(None),
             ConversationRecord.provider == CHATGPT_PROVIDER,
-            ConversationRecord.created_at >= start_dt,
-            ConversationRecord.created_at < end_exclusive,
+            ConversationRecord.created_at >= _utc_bound(start_dt),
+            ConversationRecord.created_at < _utc_bound(end_exclusive),
             User.department.isnot(None),
         )
         .group_by(User.department)
@@ -1757,8 +1851,8 @@ def chatgpt_user_timeline(
             ConversationRecord.archived_at.is_(None),
             ConversationRecord.provider == CHATGPT_PROVIDER,
             ConversationRecord.owner_user_id == userId,
-            ConversationRecord.created_at >= start_dt,
-            ConversationRecord.created_at < end_exclusive,
+            ConversationRecord.created_at >= _utc_bound(start_dt),
+            ConversationRecord.created_at < _utc_bound(end_exclusive),
         )
         .group_by(day_expr)
         .order_by(day_expr.desc())
@@ -1784,7 +1878,7 @@ def chatgpt_user_timeline(
 
     return {
         "success": True,
-        "user": {"userId": u.id, "name": u.name, "department": u.department, "avatar": avatar_url(u.avatar)},
+        "user": {"userId": u.id, "name": u.name, "department": u.department, "avatar": user_avatar_url(u)},
         "totals": {
             "days": len(timeline),
             "conversations": sum(t["conversations"] for t in timeline),
@@ -1822,8 +1916,8 @@ def chatgpt_conversations(
             ConversationRecord.archived_at.is_(None),
             ConversationRecord.provider == CHATGPT_PROVIDER,
             ConversationRecord.owner_user_id == userId,
-            ConversationRecord.created_at >= start_dt,
-            ConversationRecord.created_at < end_exclusive,
+            ConversationRecord.created_at >= _utc_bound(start_dt),
+            ConversationRecord.created_at < _utc_bound(end_exclusive),
         )
         .order_by(ConversationRecord.created_at.asc())
         .limit(limit)
@@ -1960,14 +2054,14 @@ def chatgpt_users(
             func.coalesce(func.sum(ConversationRecord.response_count), 0).label("responses"),
             func.max(ConversationRecord.created_at).label("last_active"),
             func.min(ConversationRecord.created_at).label("first_active"),
-            func.count(func.distinct(func.date(ConversationRecord.created_at))).label("days"),
+            func.count(func.distinct(func.date(ConversationRecord.created_at + IST_INTERVAL))).label("days"),
         )
         .join(ConversationRecord, ConversationRecord.owner_user_id == User.id)
         .filter(
             ConversationRecord.archived_at.is_(None),
             ConversationRecord.provider == CHATGPT_PROVIDER,
-            ConversationRecord.created_at >= start_dt,
-            ConversationRecord.created_at < end_exclusive,
+            ConversationRecord.created_at >= _utc_bound(start_dt),
+            ConversationRecord.created_at < _utc_bound(end_exclusive),
         )
     )
     if department and department != "all":
@@ -2107,13 +2201,13 @@ def cost_breakdown(
     daily_rows = (
         _with_cost_join(_gen_query(db, start_dt, end_exclusive, department))
         .with_entities(
-            func.date(GenerationRecord.created_at),
+            func.date(GenerationRecord.created_at + IST_INTERVAL),
             func.coalesce(func.sum(GenerationRecord.credits_burned), 0),
             cost_sum,
             func.count(GenerationRecord.id),
         )
-        .group_by(func.date(GenerationRecord.created_at))
-        .order_by(func.date(GenerationRecord.created_at).asc())
+        .group_by(func.date(GenerationRecord.created_at + IST_INTERVAL))
+        .order_by(func.date(GenerationRecord.created_at + IST_INTERVAL).asc())
         .all()
     )
     daily = [{"date": str(d), "credits": float(cr), "cost": _money(cost), "generations": int(g)}
@@ -2130,8 +2224,8 @@ def cost_breakdown(
         .outerjoin(ITPortalToolUsageEvent, GenerationRecord.source_usage_event_id == ITPortalToolUsageEvent.id)
         .filter(
             GenerationRecord.archived_at.is_(None),
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
             User.department.isnot(None),
         )
         .group_by(User.department)
@@ -2185,8 +2279,8 @@ def cost_breakdown(
         .outerjoin(ITPortalToolUsageEvent, GenerationRecord.source_usage_event_id == ITPortalToolUsageEvent.id)
         .filter(
             GenerationRecord.archived_at.is_(None),
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
         )
     )
     if department and department != "all":
@@ -2376,13 +2470,13 @@ def users_retention(
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(require_admin),
 ):
-    today = date.today()
+    today = _local_today()
     lookback_start = today - timedelta(weeks=weeks)
 
     user_q = db.query(User.id, User.created_at).filter(
         User.is_deleted.is_(False),
         User.created_at.isnot(None),
-        User.created_at >= datetime(lookback_start.year, lookback_start.month, lookback_start.day),
+        User.created_at >= _utc_bound(datetime(lookback_start.year, lookback_start.month, lookback_start.day)),
     )
     if department and department != "all":
         user_q = user_q.filter(User.department == department)
@@ -2500,8 +2594,8 @@ def users_power_users(
         .filter(
             User.is_deleted.is_(False),
             GenerationRecord.archived_at.is_(None),
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
         )
     )
     if department and department != "all":
@@ -2523,8 +2617,8 @@ def users_power_users(
         .filter(
             GenerationRecord.owner_user_id.in_(candidate_ids),
             GenerationRecord.archived_at.is_(None),
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
             GenerationRecord.capture_status.in_(SUCCESS_STATUSES),
         )
         .group_by(GenerationRecord.owner_user_id)
@@ -2551,8 +2645,8 @@ def users_power_users(
             ConversationRecord.owner_user_id.in_(candidate_ids),
             ConversationRecord.archived_at.is_(None),
             ConversationRecord.provider == CHATGPT_PROVIDER,
-            ConversationRecord.created_at >= start_dt,
-            ConversationRecord.created_at < end_exclusive,
+            ConversationRecord.created_at >= _utc_bound(start_dt),
+            ConversationRecord.created_at < _utc_bound(end_exclusive),
         )
         .group_by(ConversationRecord.owner_user_id)
         .all()
@@ -2726,8 +2820,8 @@ def users_contributors(
         db.query(GenerationRecord)
         .filter(
             GenerationRecord.archived_at.is_(None),
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
             GenerationRecord.owner_user_id.isnot(None),
         )
         .join(User, GenerationRecord.owner_user_id == User.id)
@@ -2748,7 +2842,7 @@ def users_contributors(
     cost_sum = _cost_sum_expr(rate_expr)
     first_at = func.min(GenerationRecord.created_at)
     last_at = func.max(GenerationRecord.created_at)
-    active_days = func.count(func.distinct(func.date(GenerationRecord.created_at)))
+    active_days = func.count(func.distinct(func.date(GenerationRecord.created_at + IST_INTERVAL)))
 
     order_by = {
         "generations": gen_count,
@@ -2846,8 +2940,8 @@ def user_generation_timeline(
     base_q = db.query(GenerationRecord).filter(
         GenerationRecord.archived_at.is_(None),
         GenerationRecord.owner_user_id == userId,
-        GenerationRecord.created_at >= start_dt,
-        GenerationRecord.created_at < end_exclusive,
+        GenerationRecord.created_at >= _utc_bound(start_dt),
+        GenerationRecord.created_at < _utc_bound(end_exclusive),
     )
     if provider and provider != "all":
         base_q = base_q.filter(GenerationRecord.provider == provider)
@@ -2893,7 +2987,7 @@ def user_generation_timeline(
         "provider": provider or "all",
         "user": {
             "userId": u.id, "name": u.name, "email": u.email,
-            "department": u.department, "avatar": avatar_url(u.avatar),
+            "department": u.department, "avatar": user_avatar_url(u),
         },
         "totals": {
             "days": len(timeline),
@@ -2947,7 +3041,7 @@ def user_timeline(
         "success": True,
         "user": {
             "userId": u.id, "name": u.name, "email": u.email,
-            "department": u.department, "avatar": avatar_url(u.avatar),
+            "department": u.department, "avatar": user_avatar_url(u),
         },
         "totals": {
             "days": len(timeline),
@@ -3012,7 +3106,7 @@ def user_day(
         "createdAt": t.created_at.isoformat() if t.created_at else None,
     } for t in (
         db.query(Task)
-        .filter(Task.creator_id == userId, Task.created_at >= day_start, Task.created_at < day_end,
+        .filter(Task.creator_id == userId, Task.created_at >= _utc_bound(day_start), Task.created_at < _utc_bound(day_end),
                 Task.is_deleted.is_(False))
         .order_by(Task.created_at.asc()).limit(100).all()
     )]
@@ -3032,15 +3126,13 @@ def user_day(
         db.query(TaskStatusHistory, Task)
         .join(Task, TaskStatusHistory.task_id == Task.id)
         .filter(TaskStatusHistory.user_id == userId,
-                TaskStatusHistory.timestamp >= day_start, TaskStatusHistory.timestamp < day_end)
+                TaskStatusHistory.timestamp >= _utc_bound(day_start), TaskStatusHistory.timestamp < _utc_bound(day_end))
         .order_by(TaskStatusHistory.timestamp.asc()).limit(100).all()
     )]
 
-    # 4) Tool usage that day (credits bounded so garbage rows don't skew the day)
-    sane = case(
-        (ITPortalToolUsageEvent.credits_burned.between(0, MAX_SANE_KLING_CREDITS), ITPortalToolUsageEvent.credits_burned),
-        else_=0,
-    )
+    # 4) Tool usage that day (credits bounded so garbage rows don't skew the day) - round 11:
+    # the shared credit rule (it only differs from a plain 0..3000 clamp on Kling's own sources).
+    sane = _kling_safe_credits(ITPortalToolUsageEvent)
     tool_usage = [{
         "tool": name or "Unknown",
         "events": int(cnt),
@@ -3049,7 +3141,7 @@ def user_day(
         db.query(ITPortalTool.name, func.count(ITPortalToolUsageEvent.id), func.coalesce(func.sum(sane), 0))
         .join(ITPortalToolUsageEvent, ITPortalToolUsageEvent.tool_id == ITPortalTool.id)
         .filter(ITPortalToolUsageEvent.user_id == userId,
-                ITPortalToolUsageEvent.created_at >= day_start, ITPortalToolUsageEvent.created_at < day_end)
+                ITPortalToolUsageEvent.created_at >= _utc_bound(day_start), ITPortalToolUsageEvent.created_at < _utc_bound(day_end))
         .group_by(ITPortalTool.name)
         .order_by(func.count(ITPortalToolUsageEvent.id).desc()).all()
     )]
@@ -3061,8 +3153,8 @@ def user_day(
     gen_day_q = db.query(GenerationRecord).filter(
         GenerationRecord.archived_at.is_(None),
         GenerationRecord.owner_user_id == userId,
-        GenerationRecord.created_at >= day_start,
-        GenerationRecord.created_at < day_end,
+        GenerationRecord.created_at >= _utc_bound(day_start),
+        GenerationRecord.created_at < _utc_bound(day_end),
     )
     if provider and provider != "all":
         gen_day_q = gen_day_q.filter(GenerationRecord.provider == provider)
@@ -3077,12 +3169,12 @@ def user_day(
         _with_cost_join(gen_day_q)
         .with_entities(
             GenerationRecord.linked_client_id,
-            func.coalesce(GenerationRecord.linked_client_name, "Unassigned").label("client_name"),
+            func.coalesce(GenerationRecord.linked_client_name, _UNASSIGNED).label("client_name"),
             func.count(GenerationRecord.id).label("generations"),
             func.coalesce(func.sum(GenerationRecord.credits_burned), 0).label("credits"),
             _cost_sum_expr(rate_expr).label("cost"),
         )
-        .group_by(GenerationRecord.linked_client_id, func.coalesce(GenerationRecord.linked_client_name, "Unassigned"))
+        .group_by(GenerationRecord.linked_client_id, func.coalesce(GenerationRecord.linked_client_name, _UNASSIGNED))
         .order_by(func.count(GenerationRecord.id).desc())
         .all()
     )
@@ -3153,7 +3245,7 @@ def user_day(
         "success": True,
         "date": day.isoformat(),
         "currency": currency,
-        "user": {"userId": u.id, "name": u.name, "email": u.email, "department": u.department, "avatar": avatar_url(u.avatar)},
+        "user": {"userId": u.id, "name": u.name, "email": u.email, "department": u.department, "avatar": user_avatar_url(u)},
         "activity": activity,
         "tasksCreated": tasks_created,
         "taskActions": task_actions,
@@ -3200,7 +3292,7 @@ def _capture_tool_account_user_triples(db: Session) -> set:
               ON t.table_name = c.table_name AND t.table_schema = c.table_schema
             WHERE c.table_schema = current_schema()
               AND t.table_type = 'BASE TABLE'
-              AND c.table_name LIKE '%\_capture\_events'
+              AND c.table_name LIKE '%\\_capture\\_events'
               AND c.column_name IN ('tool_id', 'credential_id', 'user_id')
             GROUP BY c.table_name
             HAVING COUNT(DISTINCT c.column_name) = 3
@@ -3276,6 +3368,15 @@ def _clean_chat_prompt(text_value: Optional[str]) -> str:
     return _CHAT_PROMPT_NOISE_RE.sub("", text_value or "").strip()
 
 
+def _avatars_for(db: Session, user_ids) -> dict:
+    """Round 9 (PERF-B5-01): one avatar per distinct person, not one copy of the
+    (base64) avatar on every one of up to 30,000 prompt rows."""
+    ids = sorted({uid for uid in user_ids if uid})
+    if not ids:
+        return {}
+    return {uid: avatar for uid, avatar in db.query(User.id, User.avatar).filter(User.id.in_(ids)).all()}
+
+
 def _chat_prompt_rows(db: Session, start_dt, end_exclusive, department: Optional[str], provider: str, user: Optional[int] = None, account: Optional[str] = None):
     """Owned chat prompts in the window as tuples:
     (text, answered, owner_id, model_label, name, avatar, department, at).
@@ -3298,7 +3399,6 @@ def _chat_prompt_rows(db: Session, start_dt, end_exclusive, department: Optional
             ConversationRecord.owner_user_id,
             ConversationRecord.model_label,
             User.name,
-            User.avatar,
             User.department,
             at.label("at"),
         )
@@ -3310,8 +3410,8 @@ def _chat_prompt_rows(db: Session, start_dt, end_exclusive, department: Optional
         .filter(
             ConversationRecord.provider == provider,
             ConversationRecord.archived_at.is_(None),
-            at >= start_dt,
-            at < end_exclusive,
+            at >= _utc_bound(start_dt),
+            at < _utc_bound(end_exclusive),
             ConversationPrompt.prompt_text.isnot(None),
             ConversationPrompt.prompt_text != "",
         )
@@ -3320,10 +3420,12 @@ def _chat_prompt_rows(db: Session, start_dt, end_exclusive, department: Optional
         q = q.filter(User.department == department)
     q = _scope_chats(q, provider, user, account)
     rows = []
-    for text_value, ok, owner_id, model_label, name, avatar, dept, when in q.order_by(at.asc()).limit(GOLDEN_FETCH_CAP).all():
+    fetched = q.order_by(at.asc()).limit(GOLDEN_FETCH_CAP).all()
+    avatars = _avatars_for(db, (r[2] for r in fetched))
+    for text_value, ok, owner_id, model_label, name, dept, when in fetched:
         cleaned = _clean_chat_prompt(text_value)
         if cleaned:
-            rows.append((cleaned, bool(ok), owner_id, model_label, name, avatar, dept, when))
+            rows.append((cleaned, bool(ok), owner_id, model_label, name, avatars.get(owner_id), dept, when))
     return rows
 
 
@@ -3333,8 +3435,8 @@ def _gen_prompt_query(db: Session, start_dt, end_exclusive, department: Optional
         db.query(GenerationRecord)
         .filter(
             GenerationRecord.archived_at.is_(None),
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
             GenerationRecord.prompt_text.isnot(None),
             GenerationRecord.prompt_text != "",
         )
@@ -3475,7 +3577,7 @@ def prompts_contributors(
             func.count(func.distinct(norm)).label("uniq"),
             func.sum(case((GenerationRecord.capture_status.in_(SUCCESS_STATUSES), 1), else_=0)).label("success"),
             func.avg(func.length(GenerationRecord.prompt_text)).label("avg_len"),
-            func.count(func.distinct(func.date(GenerationRecord.created_at))).label("days"),
+            func.count(func.distinct(func.date(GenerationRecord.created_at + IST_INTERVAL))).label("days"),
         )
         .group_by(User.id, User.name, User.avatar, User.department)
         .order_by(func.count(GenerationRecord.id).desc())
@@ -3563,7 +3665,7 @@ def prompts_user_timeline(
             })
         return {
             "success": True,
-            "user": {"userId": u.id, "name": u.name, "department": u.department, "avatar": avatar_url(u.avatar)},
+            "user": {"userId": u.id, "name": u.name, "department": u.department, "avatar": user_avatar_url(u)},
             "totals": {
                 "days": len(timeline),
                 "prompts": len(rows),
@@ -3608,7 +3710,7 @@ def prompts_user_timeline(
 
     return {
         "success": True,
-        "user": {"userId": u.id, "name": u.name, "department": u.department, "avatar": avatar_url(u.avatar)},
+        "user": {"userId": u.id, "name": u.name, "department": u.department, "avatar": user_avatar_url(u)},
         "totals": {
             "days": len(timeline),
             "prompts": sum(t["prompts"] for t in timeline),
@@ -3776,8 +3878,8 @@ def _chat_prompt_detail(db: Session, prompt_hash, start_dt, end_exclusive, depar
         .filter(
             ConversationRecord.provider == provider,
             ConversationRecord.archived_at.is_(None),
-            at >= start_dt,
-            at < end_exclusive,
+            at >= _utc_bound(start_dt),
+            at < _utc_bound(end_exclusive),
             ConversationPrompt.prompt_text.isnot(None),
             ConversationPrompt.prompt_text != "",
         )
@@ -3816,7 +3918,7 @@ def _chat_prompt_detail(db: Session, prompt_hash, start_dt, end_exclusive, depar
         success_total += 1 if ok else 0
         ts = prompt.prompt_timestamp or prompt.created_at
         u = by_user.setdefault(usr.id, {
-            "userId": usr.id, "name": usr.name or "Unknown", "avatar": avatar_url(usr.avatar),
+            "userId": usr.id, "name": usr.name or "Unknown", "avatar": user_avatar_url(usr),
             "department": usr.department or "Unassigned",
             "uses": 0, "success": 0, "credits": 0.0, "firstAt": None, "lastAt": None,
         })
@@ -3925,9 +4027,68 @@ def _mirrored_asset_keys(db: Session, record_ids) -> dict:
     return keys
 
 
-def _asset_link_sig(record_id: int) -> str:
-    secret = (os.getenv("SECRET_KEY") or "").strip()
-    return hmac.new(f"report-asset:{secret}".encode(), str(record_id).encode(), hashlib.sha256).hexdigest()[:32]
+def _asset_link_sig(record_id: int, exp: Optional[int] = None) -> str:
+    """exp=None is the legacy (never-expiring) form, still accepted for reports
+    already sent unless REPORT_ASSET_LEGACY_LINKS=0."""
+    secret = (os.getenv("REPORT_LINK_SECRET") or os.getenv("SECRET_KEY") or "").strip()
+    if not secret:
+        # No secret = a public signing key: refused in production, like the session
+        # serializer (auth._get_session_serializer); dev keeps working (verifier, 2026-11-30).
+        from auth import _is_production
+
+        if _is_production():
+            raise HTTPException(status_code=503, detail="Report links are not configured on this server")
+        secret = "rmw-dev-secret-key-change-me"
+    payload = str(record_id) if exp is None else f"{record_id}:{int(exp)}"
+    return hmac.new(f"report-asset:{secret}".encode(), payload.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def _asset_link_days() -> int:
+    try:
+        return max(1, int(os.getenv("REPORT_ASSET_LINK_DAYS") or 365))
+    except ValueError:
+        return 365
+
+
+_REPORT_ASSET_HOST_SUFFIXES = ("klingai.com", "kling.ai")
+
+
+def _report_asset_host_ok(url: str) -> bool:
+    """Round 9 (SEC-B5-04): only https on a known output host (Kling's CDNs, our own
+    R2, REPORT_ASSET_EXTRA_HOSTS) - a captured URL pointing at a phishing page was
+    redirected to by a no-login link printed in a company report."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        return False
+    extra = tuple(h.strip().lower() for h in (os.getenv("REPORT_ASSET_EXTRA_HOSTS") or "").split(",") if h.strip())
+    for base in ("R2_PUBLIC_BASE_URL", "R2_ENDPOINT"):
+        r2_host = (urlparse((os.getenv(base) or "").strip()).hostname or "").lower()
+        if r2_host:
+            extra += (r2_host,)
+    return any(host == suffix or host.endswith("." + suffix) for suffix in _REPORT_ASSET_HOST_SUFFIXES + extra)
+
+
+def _leaving_page(url: str) -> Response:
+    """Any other https output host (Higgsfield, Envato, un-mirrored Freepik/HeyGen/...):
+    no silent redirect - the reader sees where the link goes and clicks through
+    (verifier, 2026-11-30: a strict host list 404'd every non-Kling output)."""
+    import html as _html
+    from urllib.parse import urlparse
+
+    host = _html.escape(urlparse(url).hostname or "")
+    href = _html.escape(url, quote=True)
+    body = (
+        "<!doctype html><meta charset=utf-8><meta name=referrer content=no-referrer>"
+        "<title>Open output</title><body style=\"font-family:system-ui;max-width:40rem;margin:4rem auto;padding:0 1rem\">"
+        f"<p>This report output is hosted on <b>{host}</b>, outside RMW.</p>"
+        f"<p><a href=\"{href}\" rel=\"noopener noreferrer\">Open the output on {host}</a></p></body>"
+    )
+    return Response(content=body, media_type="text/html; charset=utf-8",
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                             "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
 
 
 def _asset_link(record_id: int) -> str:
@@ -3946,16 +4107,28 @@ def _asset_link(record_id: int) -> str:
     """
     from utils.credit_report import public_dashboard_url
 
-    path = f"/api/reports/asset/{record_id}?sig={_asset_link_sig(record_id)}"
+    # Round 9 (SEC-B5-04): new links expire (REPORT_ASSET_LINK_DAYS, default 365) -
+    # a forwarded report no longer opens the outputs forever.
+    exp = int(time.time()) + _asset_link_days() * 86400
+    path = f"/api/reports/asset/{record_id}?exp={exp}&sig={_asset_link_sig(record_id, exp)}"
     return f"{public_dashboard_url() or ''}{path}"
 
 
 @router.get("/asset/{record_id}")
-def report_asset(record_id: int, sig: str = Query(..., min_length=8, max_length=64), db: Session = Depends(get_operational_db)):
+def report_asset(record_id: int, sig: str = Query(..., min_length=8, max_length=64),
+                 exp: Optional[int] = Query(None, ge=0), db: Session = Depends(get_operational_db)):
     """Opens a generation's output from a report link: our R2 copy when one
     exists, otherwise the provider's own URL. No login - see _asset_link."""
-    if not hmac.compare_digest(sig, _asset_link_sig(record_id)):
-        raise HTTPException(status_code=403, detail="Invalid link")
+    if exp is not None:
+        if not equal_secret(sig, _asset_link_sig(record_id, exp)):  # round 9 (BUG-B3-03)
+            raise HTTPException(status_code=403, detail="Invalid link")
+        if exp < int(time.time()):
+            raise HTTPException(status_code=410, detail="This report link has expired - ask for a fresh report")
+    else:
+        legacy_ok = (os.getenv("REPORT_ASSET_LEGACY_LINKS") or "1").strip() != "0"
+        if not legacy_ok or not equal_secret(sig, _asset_link_sig(record_id)):
+            raise HTTPException(status_code=403, detail="Invalid link")
+    logging.getLogger(__name__).info("report asset link used: record %s", record_id)
     key = _mirrored_asset_keys(db, [record_id]).get(record_id)
     rec = db.query(GenerationRecord).filter(GenerationRecord.id == record_id).first()
     url = _asset_urls(rec)["assetUrl"] if rec else None
@@ -3966,8 +4139,16 @@ def report_asset(record_id: int, sig: str = Query(..., min_length=8, max_length=
             return RedirectResponse(r2_storage.generate_presigned_url(key))
         except Exception:  # noqa: BLE001 - fall back to the provider URL below
             pass
-    if not url or not re.match(r"^https?://", url, re.I):
+    # An extension capture stored as our own /api/files/open link: that link
+    # needs a login, and this one is opened by report readers without one -
+    # sign the capture's R2 key instead (FIX2-01).
+    signed = sign_own_capture_link(url)
+    if signed:
+        return RedirectResponse(signed)
+    if not url or not url.lower().startswith("https://"):
         raise HTTPException(status_code=404, detail="This output is not available")
+    if not _report_asset_host_ok(url):
+        return _leaving_page(url)
     return RedirectResponse(url)
 
 
@@ -4057,11 +4238,23 @@ REPORT_LINK_TTL_SECONDS = 7 * 24 * 3600
 _SIGNED_EXPIRY = re.compile(r"[?&~]exp=(\d{9,11})")
 
 
+_REPORT_R2_CLIENT = []
+
+
+def _report_r2_client():
+    """One shared R2 client for report links (boto3 clients are thread-safe)."""
+    if not _REPORT_R2_CLIENT:
+        if not r2_storage.is_configured():
+            return None
+        _REPORT_R2_CLIENT.append(r2_storage.build_client())
+    return _REPORT_R2_CLIENT[0]
+
+
 def _direct_asset_url(rec, mirrored_key, r2_client) -> Optional[str]:
     """A link that opens one output from any machine with no login and no
-    deploy: our own R2 copy, presigned for 7 days, else the provider's URL.
-
-    Used instead of _asset_link while that route isn't live. A provider URL
+    deploy: our own R2 copy, presigned for 7 days, else the provider's URL when
+    it is https on a known output host, else our signed /asset link (_asset_link),
+    which shows the "leaving RMW" page for that host. A provider URL
     whose own `exp=` token (Pikaso's) has already passed is dropped - it would
     only open an error page.
     """
@@ -4070,18 +4263,40 @@ def _direct_asset_url(rec, mirrored_key, r2_client) -> Optional[str]:
             return r2_storage.generate_presigned_url(mirrored_key, expires_in=REPORT_LINK_TTL_SECONDS, client=r2_client, inline=True)
         except Exception:  # noqa: BLE001 - fall back to the provider URL
             pass
+    # BUG-029 (round 7): an extension capture (Kling and others) is stored as our
+    # own /api/files/open link, which needs a login - report readers have none.
+    # Sign its R2 key for the same 7 days as a mirrored output instead.
+    capture_key = own_capture_key(_asset_urls(rec)["assetUrl"])
+    if capture_key:
+        client = r2_client or _report_r2_client()
+        if client is None:
+            return None
+        try:
+            return r2_storage.generate_presigned_url(capture_key, expires_in=REPORT_LINK_TTL_SECONDS, client=client, inline=True)
+        except Exception:  # noqa: BLE001 - no usable link rather than one that 401s
+            return None
     # Freepik's own (Pikaso "private") links 403 for anyone outside the
     # capturing session even before their exp= passes - tested 0 of 8
     # unexpired ones opening - so an un-mirrored Freepik output gets no link.
     if rec.provider == "freepik":
         return None
     url = _asset_urls(rec)["assetUrl"]
-    if not url or not re.match(r"^https?://", url, re.I):
+    # Round 9 (SEC-B5-04, verifier r1 2026-11-30): only https - /asset 404s plain
+    # http too, and a cleartext output link is no use in a shared report.
+    if not url or not url.lower().startswith("https://"):
         return None
     exp = _SIGNED_EXPIRY.search(url)
     if exp and int(exp.group(1)) < time.time():
         return None
-    return url
+    if _report_asset_host_ok(url):
+        return url
+    # Any other host (a captured URL can be anything the extension sent): print our
+    # own signed /asset link, which shows the "leaving RMW" page naming the host,
+    # never the raw captured address.
+    try:
+        return _asset_link(rec.id)
+    except HTTPException:  # production without a link secret: no link rather than a raw one
+        return None
 
 
 @router.get("/prompts/detail")
@@ -4116,8 +4331,8 @@ def prompt_detail(
         .outerjoin(User, GenerationRecord.owner_user_id == User.id)
         .filter(
             GenerationRecord.archived_at.is_(None),
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
             GenerationRecord.prompt_text.isnot(None),
             GenerationRecord.prompt_text != "",
         )
@@ -4150,7 +4365,7 @@ def prompt_detail(
         success_total += 1 if ok else 0
 
         u = by_user.setdefault(usr.id, {
-            "userId": usr.id, "name": usr.name or "Unknown", "avatar": avatar_url(usr.avatar),
+            "userId": usr.id, "name": usr.name or "Unknown", "avatar": user_avatar_url(usr),
             "department": usr.department or "Unassigned",
             "uses": 0, "success": 0, "credits": 0.0, "firstAt": None, "lastAt": None,
         })
@@ -4274,9 +4489,9 @@ def prompts_summary(
         )
         daily_rows = (
             gq(start_dt, end_exclusive)
-            .with_entities(func.date(GenerationRecord.created_at), func.count(GenerationRecord.id))
-            .group_by(func.date(GenerationRecord.created_at))
-            .order_by(func.date(GenerationRecord.created_at).asc())
+            .with_entities(func.date(GenerationRecord.created_at + IST_INTERVAL), func.count(GenerationRecord.id))
+            .group_by(func.date(GenerationRecord.created_at + IST_INTERVAL))
+            .order_by(func.date(GenerationRecord.created_at + IST_INTERVAL).asc())
             .all()
         )
         series = [{"date": str(d), "value": int(c)} for d, c in daily_rows]
@@ -4295,8 +4510,8 @@ def prompts_summary(
                     .filter(
                         ConversationRecord.provider == chat_provider,
                         ConversationRecord.archived_at.is_(None),
-                        at >= start_dt,
-                        at < end_exclusive,
+                        at >= _utc_bound(start_dt),
+                        at < _utc_bound(end_exclusive),
                         ConversationPrompt.prompt_text.isnot(None),
                         ConversationPrompt.prompt_text != "",
                         ~ConversationPrompt.prompt_text.like("<system-reminder>%"),
@@ -4368,13 +4583,13 @@ def prompts_trends(
     daily_rows = (
         gq()
         .with_entities(
-            func.date(GenerationRecord.created_at),
+            func.date(GenerationRecord.created_at + IST_INTERVAL),
             func.count(GenerationRecord.id),
             func.sum(_SUCCESS_CASE),
             func.avg(func.length(GenerationRecord.prompt_text)),
         )
-        .group_by(func.date(GenerationRecord.created_at))
-        .order_by(func.date(GenerationRecord.created_at).asc())
+        .group_by(func.date(GenerationRecord.created_at + IST_INTERVAL))
+        .order_by(func.date(GenerationRecord.created_at + IST_INTERVAL).asc())
         .all()
     )
     daily = [
@@ -4446,7 +4661,7 @@ def prompts_golden(
             GenerationRecord.credits_burned,
             GenerationRecord.model_label,
             User.name,
-            User.avatar,
+            literal(None).label("avatar"),  # filled once per person below (PERF-B5-01)
             User.department,
         )
         # Outer join: unowned generations count toward the library's stats
@@ -4456,8 +4671,8 @@ def prompts_golden(
         .outerjoin(User, GenerationRecord.owner_user_id == User.id)
         .filter(
             GenerationRecord.archived_at.is_(None),
-            GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
             GenerationRecord.prompt_text.isnot(None),
             GenerationRecord.prompt_text != "",
         )
@@ -4478,6 +4693,8 @@ def prompts_golden(
             q = q.filter(GenerationRecord.provider == provider)
         q = _scope_generations(q, user, account)
         rows = q.order_by(GenerationRecord.created_at.asc()).limit(GOLDEN_FETCH_CAP).all()
+        gen_avatars = _avatars_for(db, (r[2] for r in rows))
+        rows = [(r[0], r[1], r[2], r[3], r[4], r[5], gen_avatars.get(r[2]), r[7]) for r in rows]
 
     agg = {}
     for prompt_text, status, owner_id, credits, model_label, name, avatar, dept in rows:
@@ -4587,8 +4804,8 @@ def prompts_engineers(
             .filter(
                 User.is_deleted.is_(False),
                 GenerationRecord.archived_at.is_(None),
-                GenerationRecord.created_at >= start_dt,
-                GenerationRecord.created_at < end_exclusive,
+                GenerationRecord.created_at >= _utc_bound(start_dt),
+                GenerationRecord.created_at < _utc_bound(end_exclusive),
                 GenerationRecord.prompt_text.isnot(None),
                 GenerationRecord.prompt_text != "",
             )
@@ -4646,10 +4863,18 @@ def _enum_val(v):
     return v.value if hasattr(v, "value") else (str(v) if v is not None else "unknown")
 
 
+def _as_utc_naive(value):
+    """Round 10: the database hands some timestamps back timezone-aware and some naive
+    (UTC); subtracting one from the other raised a TypeError (tasks/bottlenecks 500)."""
+    if value is not None and value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
 def _hours_between(a, b):
     if not a or not b:
         return None
-    return (b - a).total_seconds() / 3600.0
+    return (_as_utc_naive(b) - _as_utc_naive(a)).total_seconds() / 3600.0
 
 
 def _task_dept(q, department):
@@ -4696,8 +4921,8 @@ def _build_task_detail_query(db: Session, start, end, department, status, user_i
         .filter(
             Task.is_deleted.is_(False),
             Task.status != TaskStatus.DRAFT,
-            Task.created_at >= start_dt,
-            Task.created_at < end_exclusive,
+            Task.created_at >= _utc_bound(start_dt),
+            Task.created_at < _utc_bound(end_exclusive),
         )
     )
     query = _task_dept(query, department)
@@ -4901,13 +5126,18 @@ def tasks_detail_xlsx(
     ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{ws.max_row}"
 
     buf = io.BytesIO()
+    from utils.xlsx_safe import neutralize_formulas  # SEC-031: no live formulas from data
+    neutralize_formulas(wb)
     wb.save(buf)
     department_label = department if department and department != "all" else "All-Departments"
-    filename = f"Task-Report_{department_label.replace(' ', '-')}_{(end_exclusive - timedelta(days=1)).date()}.xlsx"
+    # Round 9 (SEC-B5-05): the raw query value went into the header - a quote could
+    # rename the download (filename*=... .html) and non-ASCII text crashed it (500).
+    safe_label = re.sub(r"[^A-Za-z0-9_-]+", "-", department_label).strip("-")[:60] or "Department"
+    filename = f"Task-Report_{safe_label}_{(end_exclusive - timedelta(days=1)).date()}.xlsx"
     return Response(
         content=excel_safe(buf.getvalue()),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition(filename)},
     )
 
 
@@ -4941,7 +5171,7 @@ def tasks_contributors(
         start_dt, end_exclusive, _ps, _pe, _days = _resolve_period(start, end)
 
     completed_at = _completed_at_expr()
-    in_window = and_(completed_at.isnot(None), completed_at >= start_dt, completed_at < end_exclusive)
+    in_window = and_(completed_at.isnot(None), completed_at >= _utc_bound(start_dt), completed_at < _utc_bound(end_exclusive))
     is_done = Task.status == TaskStatus.COMPLETED
 
     def scoped(q):
@@ -4958,8 +5188,8 @@ def tasks_contributors(
             func.sum(case((and_(is_done, in_window), 1), else_=0)).label("created_done"),
         ).filter(
             Task.is_deleted.is_(False),
-            Task.created_at >= start_dt,
-            Task.created_at < end_exclusive,
+            Task.created_at >= _utc_bound(start_dt),
+            Task.created_at < _utc_bound(end_exclusive),
         )
     ).group_by(Task.creator_id)
 
@@ -4975,8 +5205,8 @@ def tasks_contributors(
             Task.is_deleted.is_(False),
             TaskParticipant.role == ParticipantRole.ASSIGNEE,
             TaskParticipant.is_active.is_(True),
-            Task.created_at >= start_dt,
-            Task.created_at < end_exclusive,
+            Task.created_at >= _utc_bound(start_dt),
+            Task.created_at < _utc_bound(end_exclusive),
         )
     ).group_by(TaskParticipant.user_id)
 
@@ -5005,7 +5235,7 @@ def tasks_contributors(
         users.append({
             "userId": uid,
             "name": (u.name if u else None) or "Unknown",
-            "avatar": avatar_url(u.avatar) if u else None,
+            "avatar": user_avatar_url(u) if u else None,
             "department": (u.department if u else None) or "Unassigned",
             "created": created,
             "createdCompleted": c_done,
@@ -5026,8 +5256,8 @@ def tasks_contributors(
     base = scoped(
         db.query(Task).filter(
             Task.is_deleted.is_(False),
-            Task.created_at >= start_dt,
-            Task.created_at < end_exclusive,
+            Task.created_at >= _utc_bound(start_dt),
+            Task.created_at < _utc_bound(end_exclusive),
         )
     )
     total_created = int(base.with_entities(func.count(Task.id)).scalar() or 0)
@@ -5060,7 +5290,7 @@ def tasks_summary(
     start_dt, end_exclusive, prev_start, prev_end, days = _resolve_period(start, end)
 
     def created_count(s, e):
-        q = db.query(func.count(Task.id)).filter(Task.is_deleted.is_(False), Task.created_at >= s, Task.created_at < e)
+        q = db.query(func.count(Task.id)).filter(Task.is_deleted.is_(False), Task.created_at >= _utc_bound(s), Task.created_at < _utc_bound(e))
         return int(_task_dept(q, department).scalar() or 0)
 
     completed_at = _completed_at_expr()
@@ -5068,7 +5298,7 @@ def tasks_summary(
     def completed_count(s, e):
         q = db.query(func.count(Task.id)).filter(
             Task.is_deleted.is_(False), Task.status == TaskStatus.COMPLETED,
-            completed_at.isnot(None), completed_at >= s, completed_at < e,
+            completed_at.isnot(None), completed_at >= _utc_bound(s), completed_at < _utc_bound(e),
         )
         return int(_task_dept(q, department).scalar() or 0)
 
@@ -5081,7 +5311,7 @@ def tasks_summary(
     # Cycle time + on-time from completed-in-range tasks (bounded fetch).
     comp_q = db.query(Task.created_at, completed_at, Task.deadline).filter(
         Task.is_deleted.is_(False), Task.status == TaskStatus.COMPLETED,
-        completed_at.isnot(None), completed_at >= start_dt, completed_at < end_exclusive,
+        completed_at.isnot(None), completed_at >= _utc_bound(start_dt), completed_at < _utc_bound(end_exclusive),
     )
     comp_rows = _task_dept(comp_q, department).limit(TASK_FETCH_CAP).all()
     cycle_hours = [h for h in (_hours_between(c, d) for c, d, _dl in comp_rows) if h is not None and h >= 0]
@@ -5093,19 +5323,19 @@ def tasks_summary(
     # Estimation accuracy: actual / estimated where both present.
     est_q = db.query(func.avg(Task.actual_hours * 1.0 / Task.estimated_hours)).filter(
         Task.is_deleted.is_(False), Task.estimated_hours.isnot(None), Task.estimated_hours > 0,
-        Task.actual_hours.isnot(None), Task.completed_at >= start_dt, Task.completed_at < end_exclusive,
+        Task.actual_hours.isnot(None), Task.completed_at >= _utc_bound(start_dt), Task.completed_at < _utc_bound(end_exclusive),
     )
     est_ratio = _task_dept(est_q, department).scalar()
     est_accuracy = round(float(est_ratio) * 100.0, 1) if est_ratio else None
 
     completed_daily = (
         _task_dept(
-            db.query(func.date(completed_at), func.count(Task.id)).filter(
+            db.query(func.date(completed_at + IST_INTERVAL), func.count(Task.id)).filter(
                 Task.is_deleted.is_(False), Task.status == TaskStatus.COMPLETED,
-                completed_at.isnot(None), completed_at >= start_dt, completed_at < end_exclusive,
+                completed_at.isnot(None), completed_at >= _utc_bound(start_dt), completed_at < _utc_bound(end_exclusive),
             ), department,
         )
-        .group_by(func.date(completed_at)).order_by(func.date(completed_at).asc()).all()
+        .group_by(func.date(completed_at + IST_INTERVAL)).order_by(func.date(completed_at + IST_INTERVAL).asc()).all()
     )
     series = [{"date": str(d), "value": int(c)} for d, c in completed_daily]
 
@@ -5135,18 +5365,18 @@ def tasks_trends(
 
     created_daily = dict(
         _task_dept(
-            db.query(func.date(Task.created_at), func.count(Task.id)).filter(
-                Task.is_deleted.is_(False), Task.created_at >= start_dt, Task.created_at < end_exclusive,
+            db.query(func.date(Task.created_at + IST_INTERVAL), func.count(Task.id)).filter(
+                Task.is_deleted.is_(False), Task.created_at >= _utc_bound(start_dt), Task.created_at < _utc_bound(end_exclusive),
             ), department,
-        ).group_by(func.date(Task.created_at)).all()
+        ).group_by(func.date(Task.created_at + IST_INTERVAL)).all()
     )
     completed_daily = dict(
         _task_dept(
-            db.query(func.date(Task.completed_at), func.count(Task.id)).filter(
+            db.query(func.date(Task.completed_at + IST_INTERVAL), func.count(Task.id)).filter(
                 Task.is_deleted.is_(False), Task.status == TaskStatus.COMPLETED,
-                Task.completed_at.isnot(None), Task.completed_at >= start_dt, Task.completed_at < end_exclusive,
+                Task.completed_at.isnot(None), Task.completed_at >= _utc_bound(start_dt), Task.completed_at < _utc_bound(end_exclusive),
             ), department,
-        ).group_by(func.date(Task.completed_at)).all()
+        ).group_by(func.date(Task.completed_at + IST_INTERVAL)).all()
     )
     all_days = sorted(set(list(created_daily.keys()) + list(completed_daily.keys())))
     daily = [{"date": str(d), "created": int(created_daily.get(d, 0)), "completed": int(completed_daily.get(d, 0))} for d in all_days]
@@ -5155,13 +5385,13 @@ def tasks_trends(
     dept_created = dict(
         db.query(Task.to_department, func.count(Task.id)).filter(
             Task.is_deleted.is_(False), Task.to_department.isnot(None),
-            Task.created_at >= start_dt, Task.created_at < end_exclusive,
+            Task.created_at >= _utc_bound(start_dt), Task.created_at < _utc_bound(end_exclusive),
         ).group_by(Task.to_department).all()
     )
     dept_completed = dict(
         db.query(Task.to_department, func.count(Task.id)).filter(
             Task.is_deleted.is_(False), Task.to_department.isnot(None), Task.status == TaskStatus.COMPLETED,
-            Task.completed_at >= start_dt, Task.completed_at < end_exclusive,
+            Task.completed_at >= _utc_bound(start_dt), Task.completed_at < _utc_bound(end_exclusive),
         ).group_by(Task.to_department).all()
     )
     by_department = sorted(
@@ -5179,7 +5409,7 @@ def tasks_trends(
             Task.priority,
             func.count(Task.id),
             func.sum(case((Task.status == TaskStatus.COMPLETED, 1), else_=0)),
-        ).filter(Task.is_deleted.is_(False), Task.created_at >= start_dt, Task.created_at < end_exclusive),
+        ).filter(Task.is_deleted.is_(False), Task.created_at >= _utc_bound(start_dt), Task.created_at < _utc_bound(end_exclusive)),
         department,
     ).group_by(Task.priority).all()
     by_priority = [
@@ -5191,7 +5421,7 @@ def tasks_trends(
     # Status distribution (of tasks created in range).
     status_rows = _task_dept(
         db.query(Task.status, func.count(Task.id)).filter(
-            Task.is_deleted.is_(False), Task.created_at >= start_dt, Task.created_at < end_exclusive,
+            Task.is_deleted.is_(False), Task.created_at >= _utc_bound(start_dt), Task.created_at < _utc_bound(end_exclusive),
         ), department,
     ).group_by(Task.status).all()
     status_distribution = [{"status": _enum_val(s), "count": int(c)} for s, c in status_rows]
@@ -5210,28 +5440,26 @@ def tasks_bottlenecks(
     start_dt, end_exclusive, _ps, _pe, _days = _resolve_period(start, end)
     now = datetime.utcnow()
 
-    # Aging backlog: open tasks bucketed by age.
-    open_q = db.query(Task.created_at).filter(
-        Task.is_deleted.is_(False), Task.status.notin_(TASK_OPEN_EXCLUDE),
-    )
-    open_rows = _task_dept(open_q, department).limit(TASK_FETCH_CAP).all()
-    buckets = {"0-1d": 0, "1-3d": 0, "3-7d": 0, "7-14d": 0, "14d+": 0}
-    for (created,) in open_rows:
-        if not created:
-            continue
-        age = (now - created).total_seconds() / 86400.0
-        if age <= 1:
-            buckets["0-1d"] += 1
-        elif age <= 3:
-            buckets["1-3d"] += 1
-        elif age <= 7:
-            buckets["3-7d"] += 1
-        elif age <= 14:
-            buckets["7-14d"] += 1
-        else:
-            buckets["14d+"] += 1
+    # Aging backlog: open tasks bucketed by age. Round 11 (BUG-R11-B5-08): counted in SQL - this
+    # fetched at most TASK_FETCH_CAP rows, so a large backlog was silently cut (and the open total
+    # with it).
+    def _within(days):
+        return Task.created_at >= now - timedelta(days=days)
+
+    def _bucket(cond):
+        return func.coalesce(func.sum(case((cond, 1), else_=0)), 0)
+
+    age_q = db.query(
+        func.count(Task.id),
+        _bucket(_within(1)),
+        _bucket(and_(~_within(1), _within(3))),
+        _bucket(and_(~_within(3), _within(7))),
+        _bucket(and_(~_within(7), _within(14))),
+        _bucket(~_within(14)),
+    ).filter(Task.is_deleted.is_(False), Task.status.notin_(TASK_OPEN_EXCLUDE))
+    open_total, b1, b3, b7, b14, bmore = (int(v or 0) for v in _task_dept(age_q, department).one())
+    buckets = {"0-1d": b1, "1-3d": b3, "3-7d": b7, "7-14d": b14, "14d+": bmore}
     aging_backlog = [{"bucket": k, "count": v} for k, v in buckets.items()]
-    open_total = len(open_rows)
 
     # Overdue open tasks.
     overdue_q = db.query(func.count(Task.id)).filter(
@@ -5241,12 +5469,19 @@ def tasks_bottlenecks(
     overdue = int(_task_dept(overdue_q, department).scalar() or 0)
 
     # Dwell time by status (from status history within window).
-    hist_rows = (
+    # Round 11 (BUG-R11-B5-08): bounded by the period END and the department too, and streamed
+    # instead of cut at TASK_FETCH_CAP rows ordered by task id (newer tasks silently dropped out).
+    hist_q = (
         db.query(TaskStatusHistory.task_id, TaskStatusHistory.status_to, TaskStatusHistory.timestamp)
-        .filter(TaskStatusHistory.timestamp >= start_dt)
+        .join(Task, Task.id == TaskStatusHistory.task_id)
+        .filter(TaskStatusHistory.timestamp >= _utc_bound(start_dt),
+                TaskStatusHistory.timestamp < _utc_bound(end_exclusive),
+                Task.is_deleted.is_(False))
+    )
+    hist_rows = (
+        _task_dept(hist_q, department)
         .order_by(TaskStatusHistory.task_id.asc(), TaskStatusHistory.timestamp.asc())
-        .limit(TASK_FETCH_CAP)
-        .all()
+        .yield_per(5000)
     )
     dwell_sums = defaultdict(float)
     dwell_counts = defaultdict(int)
@@ -5255,7 +5490,7 @@ def tasks_bottlenecks(
     prev_ts = None
     for task_id, status_to, ts in hist_rows:
         if task_id == prev_task and prev_ts is not None and ts is not None:
-            hours = (ts - prev_ts).total_seconds() / 3600.0
+            hours = _hours_between(prev_ts, ts)
             if hours >= 0:
                 dwell_sums[_enum_val(prev_status)] += hours
                 dwell_counts[_enum_val(prev_status)] += 1
@@ -5268,9 +5503,9 @@ def tasks_bottlenecks(
     # Slowest task types (avg cycle among completed in range).
     comp_q = db.query(Task.task_type, Task.created_at, Task.completed_at).filter(
         Task.is_deleted.is_(False), Task.status == TaskStatus.COMPLETED,
-        Task.completed_at.isnot(None), Task.completed_at >= start_dt, Task.completed_at < end_exclusive,
+        Task.completed_at.isnot(None), Task.completed_at >= _utc_bound(start_dt), Task.completed_at < _utc_bound(end_exclusive),
     )
-    comp_rows = _task_dept(comp_q, department).limit(TASK_FETCH_CAP).all()
+    comp_rows = _task_dept(comp_q, department).yield_per(5000)  # round 11: no silent row cap
     type_sums = defaultdict(float)
     type_counts = defaultdict(int)
     for ttype, c, done in comp_rows:
@@ -5286,12 +5521,12 @@ def tasks_bottlenecks(
 
     # Rework / rejection rate.
     created_total = int(_task_dept(
-        db.query(func.count(Task.id)).filter(Task.is_deleted.is_(False), Task.created_at >= start_dt, Task.created_at < end_exclusive),
+        db.query(func.count(Task.id)).filter(Task.is_deleted.is_(False), Task.created_at >= _utc_bound(start_dt), Task.created_at < _utc_bound(end_exclusive)),
         department,
     ).scalar() or 0)
     rework = int(_task_dept(
         db.query(func.count(Task.id)).filter(
-            Task.is_deleted.is_(False), Task.created_at >= start_dt, Task.created_at < end_exclusive,
+            Task.is_deleted.is_(False), Task.created_at >= _utc_bound(start_dt), Task.created_at < _utc_bound(end_exclusive),
             Task.status.in_((TaskStatus.NEED_IMPROVEMENT, TaskStatus.REJECTED)),
         ),
         department,
@@ -5324,14 +5559,14 @@ def tasks_ai_impact(
     gen_owner_rows = (
         db.query(func.distinct(GenerationRecord.owner_user_id))
         .filter(GenerationRecord.archived_at.is_(None), GenerationRecord.owner_user_id.isnot(None),
-                GenerationRecord.created_at >= start_dt, GenerationRecord.created_at < end_exclusive)
+                GenerationRecord.created_at >= _utc_bound(start_dt), GenerationRecord.created_at < _utc_bound(end_exclusive))
         .all()
     )
     cg_owner_rows = (
         db.query(func.distinct(ConversationRecord.owner_user_id))
         .filter(ConversationRecord.archived_at.is_(None), ConversationRecord.owner_user_id.isnot(None),
                 ConversationRecord.provider == CHATGPT_PROVIDER,
-                ConversationRecord.created_at >= start_dt, ConversationRecord.created_at < end_exclusive)
+                ConversationRecord.created_at >= _utc_bound(start_dt), ConversationRecord.created_at < _utc_bound(end_exclusive))
         .all()
     )
     ai_users = {r[0] for r in gen_owner_rows} | {r[0] for r in cg_owner_rows}
@@ -5339,7 +5574,7 @@ def tasks_ai_impact(
     # Tasks created in window, attributed to creator.
     task_q = db.query(Task.creator_id, Task.to_department, Task.status, Task.created_at, Task.completed_at).filter(
         Task.is_deleted.is_(False), Task.creator_id.isnot(None),
-        Task.created_at >= start_dt, Task.created_at < end_exclusive,
+        Task.created_at >= _utc_bound(start_dt), Task.created_at < _utc_bound(end_exclusive),
     )
     task_rows = _task_dept(task_q, department).limit(TASK_FETCH_CAP).all()
 
@@ -5558,8 +5793,8 @@ def recommendations(
         db.query(GenerationRecord.prompt_text, GenerationRecord.capture_status, GenerationRecord.owner_user_id, User.department)
         .join(User, GenerationRecord.owner_user_id == User.id)
         .filter(
-            GenerationRecord.archived_at.is_(None), GenerationRecord.created_at >= start_dt,
-            GenerationRecord.created_at < end_exclusive,
+            GenerationRecord.archived_at.is_(None), GenerationRecord.created_at >= _utc_bound(start_dt),
+            GenerationRecord.created_at < _utc_bound(end_exclusive),
             GenerationRecord.prompt_text.isnot(None), GenerationRecord.prompt_text != "",
         )
     )
@@ -5611,7 +5846,7 @@ def recommendations(
         .join(GenerationRecord, GenerationRecord.owner_user_id == User.id)
         .filter(User.is_deleted.is_(False), User.department.isnot(None),
                 GenerationRecord.archived_at.is_(None),
-                GenerationRecord.created_at >= start_dt, GenerationRecord.created_at < end_exclusive)
+                GenerationRecord.created_at >= _utc_bound(start_dt), GenerationRecord.created_at < _utc_bound(end_exclusive))
         .group_by(User.department).all()
     )
     ai_by_dept = {d: int(c) for d, c in ai_dept_rows}
@@ -5647,7 +5882,7 @@ def recommendations(
                  func.count(func.distinct(GenerationRecord.provider)))
         .join(GenerationRecord, GenerationRecord.owner_user_id == User.id)
         .filter(User.is_deleted.is_(False), GenerationRecord.archived_at.is_(None),
-                GenerationRecord.created_at >= start_dt, GenerationRecord.created_at < end_exclusive)
+                GenerationRecord.created_at >= _utc_bound(start_dt), GenerationRecord.created_at < _utc_bound(end_exclusive))
     )
     if department and department != "all":
         mg = mg.filter(User.department == department)
@@ -5668,7 +5903,7 @@ def recommendations(
             db.query(ConversationRecord.owner_user_id, func.count(ConversationRecord.id))
             .filter(ConversationRecord.owner_user_id.in_(cand_ids), ConversationRecord.archived_at.is_(None),
                     ConversationRecord.provider == CHATGPT_PROVIDER,
-                    ConversationRecord.created_at >= start_dt, ConversationRecord.created_at < end_exclusive)
+                    ConversationRecord.created_at >= _utc_bound(start_dt), ConversationRecord.created_at < _utc_bound(end_exclusive))
             .group_by(ConversationRecord.owner_user_id).all()
         )}
 
@@ -5739,7 +5974,7 @@ def recommendations(
         ))
 
     # ---- Churn re-engagement ----
-    today = date.today()
+    today = _local_today()
     last_rows = (
         db.query(UserActivity.user_id, func.max(UserActivity.date))
         .join(User, UserActivity.user_id == User.id)
@@ -5791,7 +6026,7 @@ def chatgpt_account_usage_xlsx(
     a Summary (account -> person), a Daily breakdown, and every prompt."""
     from utils.ai_report.chatgpt_accounts import build_account_usage, render_account_usage
 
-    end_date = _parse_date(end) or _parse_date(start) or date.today()
+    end_date = _parse_date(end) or _parse_date(start) or _local_today()
     start_date = _parse_date(start) or end_date
     account_id = _report_account_id(account)
     if account_id:
@@ -5804,16 +6039,19 @@ def chatgpt_account_usage_xlsx(
         if (tool_slug or "").lower() not in ("chat-gpt", "chatgpt", "gpt"):
             raise HTTPException(status_code=400, detail="The selected account is not a ChatGPT account. Pick a ChatGPT account (or All accounts).")
 
-    data = build_account_usage(
-        db, start=start_date, end=end_date, account_id=account_id,
-        department=department, user_id=user,
-    )
+    try:
+        data = build_account_usage(
+            db, start=start_date, end=end_date, account_id=account_id,
+            department=department, user_id=user,
+        )
+    except ValueError as exc:  # round 9 (PERF-B5-05): period too long
+        raise HTTPException(status_code=400, detail=str(exc))
     db.close()
     content, mimetype, filename = render_account_usage(data)
     return Response(
         content=content,
         media_type=mimetype,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition(filename)},
     )
 
 
@@ -5842,11 +6080,18 @@ def ai_workbook_xlsx(
     # the connection stayed checked out for the whole serialization of a
     # seven-sheet workbook. build_dataset returns plain dataclasses, so the
     # session can go back before any rendering starts.
+    # Round 11 (BUG-R11-B5-06): the same year guard as every other report (year 0001 / 9999
+    # overflowed in the cycle arithmetic -> 500), and the default cycle ends on TODAY IN INDIA,
+    # not on the server's UTC date.
+    from utils.usage_intelligence.service import bounded_year
+
+    start_date, end_date = bounded_year(_parse_date(start)), bounded_year(_parse_date(end))
+    ref_date = bounded_year(_parse_date(ref)) or (datetime.utcnow() + timedelta(minutes=330)).date()
     dataset = build_dataset(
         db,
-        start=_parse_date(start),
-        end=_parse_date(end),
-        ref_date=_parse_date(ref),
+        start=start_date,
+        end=end_date,
+        ref_date=ref_date,
     )
     db.close()
 
@@ -5854,5 +6099,5 @@ def ai_workbook_xlsx(
     return Response(
         content=data,
         media_type=mimetype,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition(filename)},
     )

@@ -5,6 +5,7 @@ import { useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { creditReportAPI, downloadBlobResponse } from '../../services/reports';
+import { safeHref } from '../../utils/safeUrl';
 
 const OUTPUT_LINK_RE = /^rmw-output:\/\/([^/]+)\/(\d+)$/;
 
@@ -16,11 +17,14 @@ function OutputLink({ tool, id, children }) {
     event.preventDefault();
     // Opened before the request so the browser doesn't treat it as a pop-up.
     const tab = window.open('', '_blank');
+    if (tab) tab.opener = null; // SEC-038: the opened page can't navigate the dashboard
     setState('loading');
     try {
       const data = await creditReportAPI.outputUrl(decodeURIComponent(tool), id);
-      if (tab) tab.location.href = data.url;
-      else window.open(data.url, '_blank', 'noopener');
+      const target = safeHref(data?.url); // http(s) only (SEC-015)
+      if (!target) throw new Error('unsafe output url');
+      if (tab) tab.location.href = target;
+      else window.open(target, '_blank', 'noopener');
       setState('idle');
     } catch {
       if (tab) tab.close();
@@ -39,8 +43,17 @@ const markdownComponents = {
   a: ({ href, children }) => {
     const match = OUTPUT_LINK_RE.exec(href || '');
     if (match) return <OutputLink tool={match[1]} id={match[2]}>{children}</OutputLink>;
-    return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
+    return <a href={safeHref(href)} target="_blank" rel="noopener noreferrer">{children}</a>;
   },
+  // Round 9 (SEC-F4-01): never auto-load an image from an answer. A prompt-
+  // injected answer could put dashboard data into an image URL the browser
+  // fetches without any click. RMW AI never needs images (outputs are links), so
+  // an image becomes a plain link the user can choose to open.
+  img: ({ src, alt }) => (
+    <a href={safeHref(src)} target="_blank" rel="noopener noreferrer nofollow">
+      {alt ? `[image: ${alt}]` : '[image]'}
+    </a>
+  ),
 };
 
 export function AssistantMarkdown({ text }) {

@@ -9,7 +9,10 @@ import './Login.css';
 const Login = () => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [rememberMe, setRememberMe] = useState(false);
+  // Round 9 (SEC-F4-02): the Login & Security "Keep me logged in" switch sets this default.
+  const [rememberMe, setRememberMe] = useState(() => {
+    try { return localStorage.getItem('keepLoggedIn') === 'true'; } catch { return false; }
+  });
   const [error, setError] = useState('');
   const [errorDetails, setErrorDetails] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -62,7 +65,7 @@ const Login = () => {
       
       if (result.success) {
         // Save rememberMe preference to localStorage to sync with profile/security menu
-        localStorage.setItem('keepLoggedIn', rememberMe.toString());
+        try { localStorage.setItem('keepLoggedIn', rememberMe.toString()); } catch { /* storage blocked (round 9, BUG-F1-10) */ }
         console.log('✅ Redirecting to dashboard...');
         navigate('/dashboard');
       } else {

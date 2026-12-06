@@ -7,6 +7,7 @@ import AdminApprovalsPanel from './settingsButtons/admin/AdminApprovalsPanel';
 import NotificationCenter from './settingsButtons/NotificationCenter';
 import ExtensionInstallPanel from './settingsButtons/ExtensionInstallPanel';
 import { useAuth } from '../../context/AuthContext';
+import { useCustomDialogs } from '../common/CustomDialogs';
 import { useTheme } from '../../context/ThemeContext';
 import { usePermissions } from '../../hooks/usePermissions';
 import { taskAPI } from '../../services/api';
@@ -60,6 +61,7 @@ const SettingsSidebar = ({ isOpen, onClose }) => {
   const [activePanel, setActivePanel] = useState(null);
   const [unreadCount, setUnreadCount] = useState(0);
   const { logout, user } = useAuth();
+  const { showAlert } = useCustomDialogs();
   const { isDarkMode, setTheme } = useTheme();
   const { can } = usePermissions();
 
@@ -99,7 +101,8 @@ const SettingsSidebar = ({ isOpen, onClose }) => {
   };
 
   const handleLogout = async () => {
-    await logout();
+    const result = await logout();
+    if (result && result.success === false) await showAlert(result.message, { title: 'Logout failed' }); // round 9 (SEC-F1-05)
   };
 
   if (!isOpen) return null;

@@ -1,0 +1,10 @@
+{
+  "version": "0.1.112",
+  "name": "RMW Tool Hub Auto Login (Updater test)",
+  "size": 980078,
+  "sha256": "af3598b9774c6950c58c00d77ae44320d582d6eec2b090b3a4060f35ededeaf0",
+  "signature": "NOghCn9GRh8QThMTMBqz/SEsN/t0MqbJuqmuyVzmiz6RsEGsN5V0fgnWFHm5kEf88gUcwOTplZ2H3DZehsZ0UA==",
+  "releasedAt": "2026-12-02T07:14:38+00:00",
+  "notes": "Security: launch tickets verified by the server, Google sign-in only for the launched tool, local dashboard pinned to its ports; launch records no longer overwrite each other. Includes 0.1.111 capture fixes.",
+  "files": 134
+}

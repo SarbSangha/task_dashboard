@@ -10,7 +10,7 @@ async function handleSunoBalanceMessage(message, senderTabId = 0, openerTabId = 
     return { ok: false, error: 'Invalid billing payload' };
   }
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'suno');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'suno');
   const activeLaunch = directLaunch || inheritedLaunch;

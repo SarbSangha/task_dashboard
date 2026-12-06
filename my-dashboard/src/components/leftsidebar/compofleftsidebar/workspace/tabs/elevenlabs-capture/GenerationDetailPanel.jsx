@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { safeHref } from '../../../../../../utils/safeUrl';
+import { useCallback, useEffect, useState, useRef } from 'react';
 import { elevenlabsCaptureAPI } from '../../../../../../services/api';
 import AdminCardActions from '../../../../../common/AdminCardActions';
 import { AdminMediaDrawerPreview } from '../../../../../common/AdminMediaPreview';
@@ -42,23 +43,30 @@ export default function GenerationDetailPanel({ generationId, onGenerationUpdate
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
+  // Round 9 (BUG-F2-09): only the newest load (the generation now selected) may set state.
+  const loadTokenRef = useRef(0);
   const load = useCallback(async (id) => {
     if (!id) return;
+    const token = ++loadTokenRef.current;
     setLoading(true);
     setError('');
     try {
       const response = await elevenlabsCaptureAPI.getGeneration(id);
+      if (token !== loadTokenRef.current) return;
       setGeneration(response.data);
     } catch (fetchError) {
+      if (token !== loadTokenRef.current) return;
       setError(normalizeApiError(fetchError, 'Unable to load this generation.'));
     } finally {
-      setLoading(false);
+      if (token === loadTokenRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    // A's card (with its edit / delete actions) must not stay on screen while B loads
+    // (verifier, 2026-11-30).
+    setGeneration(null);
     if (generationId) load(generationId);
-    else setGeneration(null);
   }, [generationId, load]);
 
   if (loading && !generation) {
@@ -133,12 +141,12 @@ export default function GenerationDetailPanel({ generationId, onGenerationUpdate
 
       <div className="kling-drawer-actions">
         {primaryAudioUrl && (
-          <a href={primaryAudioUrl} target="_blank" rel="noreferrer" className="kling-drawer-action-btn">
+          <a href={safeHref(primaryAudioUrl)} target="_blank" rel="noreferrer" className="kling-drawer-action-btn">
             Open Original
           </a>
         )}
         {primaryAudioUrl && (
-          <a href={primaryAudioUrl} download className="kling-drawer-action-btn">
+          <a href={safeHref(primaryAudioUrl)} download className="kling-drawer-action-btn">
             Download
           </a>
         )}

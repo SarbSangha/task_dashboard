@@ -131,6 +131,12 @@ const TaskChatPanel = ({ task, isOpen, onClose }) => {
   const minimizedWindowStyle = useMinimizedWindowStack('task-chat-panel', isOpen && isMinimized);
 
   const taskId = task?.id;
+  // BUG-023: a response that lands after the panel switched to another task
+  // must not overwrite the new task's chat/history (or its cache entry).
+  const currentTaskIdRef = useRef(taskId);
+  currentTaskIdRef.current = taskId;
+  const isStale = (requestedTaskId) => currentTaskIdRef.current !== requestedTaskId;
+  const uploadAbortRef = useRef(null);
 
   const applyCachedState = (cacheEntry) => {
     if (!cacheEntry) return false;
@@ -155,13 +161,17 @@ const TaskChatPanel = ({ task, isOpen, onClose }) => {
 
   const loadChat = async ({ silent = false } = {}) => {
     if (!taskId) return;
+    const requestedTaskId = taskId;
     if (!silent) setLoadingChat(true);
     try {
-      const response = await taskAPI.getComments(taskId, {
+      const response = await taskAPI.getComments(requestedTaskId, {
         include_history: false,
         include_seen_by: true,
-        page_size: 40,
+        // Round 9 (BUG-F3-06): the newest 100 comments, not the oldest 40.
+        latest: true,
+        page_size: 100,
       });
+      if (isStale(requestedTaskId)) return;
       const nextComments = response.comments || [];
       const nextSeenBy = response.seenBy || [];
       setComments(nextComments);
@@ -175,19 +185,21 @@ const TaskChatPanel = ({ task, isOpen, onClose }) => {
     } catch (error) {
       console.error('Failed to load task chat', error);
     } finally {
-      if (!silent) setLoadingChat(false);
+      if (!silent && !isStale(requestedTaskId)) setLoadingChat(false);
     }
   };
 
   const loadHistory = async ({ silent = false } = {}) => {
     if (!taskId) return;
+    const requestedTaskId = taskId;
     if (!silent) setLoadingHistory(true);
     try {
-      const response = await taskAPI.getComments(taskId, {
+      const response = await taskAPI.getComments(requestedTaskId, {
         include_history: true,
         include_seen_by: false,
         page_size: 40,
       });
+      if (isStale(requestedTaskId)) return;
       const nextHistory = response.history || [];
       setHistory(nextHistory);
       setHistoryLoaded(true);
@@ -198,12 +210,14 @@ const TaskChatPanel = ({ task, isOpen, onClose }) => {
     } catch (error) {
       console.error('Failed to load task history', error);
     } finally {
-      if (!silent) setLoadingHistory(false);
+      if (!silent && !isStale(requestedTaskId)) setLoadingHistory(false);
     }
   };
 
   useEffect(() => {
     if (!isOpen || !taskId) return;
+    uploadAbortRef.current?.abort();   // round 11 (BUG-R11-F3-03): the previous task's upload
+    uploadAbortRef.current = null;
     setIsMinimized(false);
     setIsMaximized(isMobileViewport());
     setActiveTab('chat');
@@ -217,6 +231,8 @@ const TaskChatPanel = ({ task, isOpen, onClose }) => {
     setSeenBy([]);
     setChatLoaded(false);
     setHistoryLoaded(false);
+    setLoadingChat(false);
+    setLoadingHistory(false);
 
     const cacheEntry = taskChatCache.get(getCacheKey(taskId));
     const hasCache = applyCachedState(cacheEntry);
@@ -280,8 +296,44 @@ const TaskChatPanel = ({ task, isOpen, onClose }) => {
     };
   }, [activeTab, isOpen, taskId]);
 
+  // Round 9 (BUG-F3-07): every background refresh (realtime event, focus, 3-min
+  // poll) gives a new comments array, and the panel scrolled to the bottom each
+  // time - even while the reader was scrolled up. Now it scrolls when the chat
+  // opens, after you send, or when a NEW comment arrives while you're near the end.
+  const wasNearBottomRef = useRef(true);
+  const lastCommentIdRef = useRef(null);
+  const justOpenedRef = useRef(true);
+  const scrollAfterSendRef = useRef(false);
+
   useEffect(() => {
-    if (!isOpen || activeTab !== 'chat') return;
+    justOpenedRef.current = true;
+    wasNearBottomRef.current = true;
+  }, [taskId, isOpen, activeTab]);
+
+  const hasComments = comments.length > 0;
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'chat') return undefined;
+    let scroller = commentsEndRef.current?.parentElement || null;
+    while (scroller && !/(auto|scroll)/.test(window.getComputedStyle(scroller).overflowY)) {
+      scroller = scroller.parentElement;
+    }
+    if (!scroller) return undefined;
+    const onScroll = () => {
+      wasNearBottomRef.current = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    return () => scroller.removeEventListener('scroll', onScroll);
+  }, [isOpen, activeTab, hasComments]);
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'chat') return undefined;
+    const lastId = comments.length ? comments[comments.length - 1]?.id ?? null : null;
+    const lastChanged = lastId !== lastCommentIdRef.current;
+    lastCommentIdRef.current = lastId;
+    const shouldScroll = justOpenedRef.current || scrollAfterSendRef.current || (lastChanged && wasNearBottomRef.current);
+    if (!shouldScroll) return undefined;
+    justOpenedRef.current = false;
+    scrollAfterSendRef.current = false;
     const id = window.requestAnimationFrame(() => {
       commentsEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     });
@@ -291,12 +343,27 @@ const TaskChatPanel = ({ task, isOpen, onClose }) => {
   const sendComment = async () => {
     const value = commentText.trim();
     if (!taskId || sending || (!value && pendingAttachments.length === 0)) return;
+    const requestedTaskId = taskId;
     setSending(true);
     try {
-      const response = await taskAPI.addComment(taskId, value, false, commentType, {
+      const response = await taskAPI.addComment(requestedTaskId, value, false, commentType, {
         attachments: pendingAttachments,
       });
       const nextComment = response?.comment;
+      // Round 11 (BUG-R11-F3-03): the user opened another task's chat while this was sending.
+      // The comment belongs to the task it was written in: add it to THAT task's saved chat
+      // only - it used to show in the new task's chat, clear its composer and save the new
+      // task's comments under the old task.
+      if (isStale(requestedTaskId)) {
+        const savedEntry = taskChatCache.get(getCacheKey(requestedTaskId));
+        if (nextComment && savedEntry) {
+          taskChatCache.set(getCacheKey(requestedTaskId), {
+            ...savedEntry,
+            comments: [...(savedEntry.comments || []).filter((row) => row?.id !== nextComment.id), nextComment],
+          });
+        }
+        return;
+      }
       if (nextComment) {
         const nextSeenBy = seenBy.some((entry) => entry.id === nextComment.user?.id)
           ? seenBy
@@ -309,6 +376,7 @@ const TaskChatPanel = ({ task, isOpen, onClose }) => {
                 department: nextComment.user?.department,
               },
             ];
+        scrollAfterSendRef.current = true; // your own new comment: always show it
         setComments((prev) => {
           const merged = [...prev, nextComment];
           saveCache({
@@ -333,12 +401,21 @@ const TaskChatPanel = ({ task, isOpen, onClose }) => {
   const handleAttachmentSelect = async (selectedFiles) => {
     const files = Array.from(selectedFiles || []);
     if (!files.length) return;
+    // Round 11 (BUG-R11-F3-03): an upload belongs to the task it was started in. Opening
+    // another task aborts it (the taskId effect), and a result that still arrives is dropped -
+    // the file used to be attached to the NEW task's next comment.
+    const requestedTaskId = taskId;
+    uploadAbortRef.current?.abort();
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     const initialUploadState = buildAttachmentUploadState(files);
     setUploadingAttachment(true);
     setAttachmentUploadState(initialUploadState);
     try {
       const response = await fileAPI.uploadFiles(files, {
+        signal: controller.signal,
         onProgress: (_percent, metrics = {}) => {
+          if (isStale(requestedTaskId)) return;
           setAttachmentUploadState((prev) => {
             const totalBytes = prev.totalBytes || initialUploadState.totalBytes;
             const uploadedBytes = totalBytes
@@ -353,6 +430,7 @@ const TaskChatPanel = ({ task, isOpen, onClose }) => {
           });
         },
         onFileProgress: (metrics = {}) => {
+          if (isStale(requestedTaskId)) return;
           const currentFileTotalBytes = Math.max(Number(metrics.file?.size) || Number(metrics.total) || 0, 0);
           const currentFileUploadedBytes = currentFileTotalBytes
             ? Math.min(Math.max(Number(metrics.loaded) || 0, 0), currentFileTotalBytes)
@@ -368,12 +446,17 @@ const TaskChatPanel = ({ task, isOpen, onClose }) => {
           }));
         },
       });
+      if (isStale(requestedTaskId) || controller.signal.aborted) return;
       setPendingAttachments((prev) => mergeUniqueAttachments(prev, response?.data || []));
     } catch (error) {
+      if (isStale(requestedTaskId) || controller.signal.aborted) return;
       await showAlert(error?.response?.data?.detail || 'Failed to upload attachment', { title: 'Upload Failed' });
     } finally {
-      setUploadingAttachment(false);
-      setAttachmentUploadState(createInitialAttachmentUploadState());
+      if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
+      if (!isStale(requestedTaskId)) {
+        setUploadingAttachment(false);
+        setAttachmentUploadState(createInitialAttachmentUploadState());
+      }
     }
   };
 

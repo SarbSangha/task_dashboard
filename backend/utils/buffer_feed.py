@@ -20,11 +20,10 @@ normalizes each into one common row shape (including a best-effort media
 type - image/video/audio/other - since only Envato has a real per-row type
 column; everything else is classified by provider/tool-name heuristics, see
 _classify_* below), and merges/sorts/paginates them in Python rather than
-one SQL UNION across ~9 structurally different tables. Each per-table fetch
-is capped (SOURCE_FETCH_CAP) and filtered on an indexed linked_client_id
-column, so this stays cheap as long as one client's activity stays well
-under that cap; if Buffer's own volume ever grows past it, revisit with real
-cross-table keyset pagination instead of the in-Python merge.
+one SQL UNION across ~9 structurally different tables (the media-type and
+title rules are Python heuristics). Round 10 (PERF-B6-09): two phases - a
+light scan of every item's small columns (exact counts / totals / paging,
+no per-source cap) and full rows for the requested page only; see SOURCES.
 
 One source is not tool-captured at all: BufferSelfUpload holds files a user
 uploads directly (see routers/buffer_router.py's /self-uploads endpoints and
@@ -33,9 +32,12 @@ that model's own docstring for why it has no linked_client_id to filter on).
 
 from __future__ import annotations
 
+import os
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from sqlalchemy.orm import Session
 
@@ -72,9 +74,6 @@ GENERATION_RECORD_PROVIDER_MEDIA_TYPE = {
 # type/tool fields. Excluding them from the GenerationRecord fetch avoids
 # double-counting the same generation from two different tables.
 GENERATION_RECORD_EXCLUDED_PROVIDERS = frozenset({"envato", "freepik"})
-
-SOURCE_FETCH_CAP = 300
-
 
 def _classify_envato_item_type(item_type: Optional[str]) -> str:
     text = (item_type or "").lower()
@@ -147,252 +146,6 @@ class BufferFeedItem:
         }
 
 
-def _fetch_envato(db: Session, client_id: int) -> list[BufferFeedItem]:
-    items: list[BufferFeedItem] = []
-
-    generations = (
-        db.query(EnvatoGeneration)
-        .filter(EnvatoGeneration.linked_client_id == client_id, EnvatoGeneration.archived_at.is_(None))
-        .order_by(EnvatoGeneration.created_at.desc())
-        .limit(SOURCE_FETCH_CAP)
-        .all()
-    )
-    for row in generations:
-        items.append(BufferFeedItem(
-            id=f"envato-generation-{row.id}",
-            provider="envato",
-            kind="generation",
-            media_type=_classify_envato_item_type(row.item_type),
-            title=row.title or row.prompt or "Envato generation",
-            asset_url=row.thumbnail_url or row.canvas_url or row.fallback_url,
-            asset_key=_admin_media_key(row.admin_edit_json),
-            owner_user_id=row.owner_user_id,
-            created_at=row.created_at,
-        ))
-
-    downloads = (
-        db.query(EnvatoDownload)
-        .filter(EnvatoDownload.linked_client_id == client_id)
-        .order_by(EnvatoDownload.created_at.desc())
-        .limit(SOURCE_FETCH_CAP)
-        .all()
-    )
-    for row in downloads:
-        items.append(BufferFeedItem(
-            id=f"envato-download-{row.id}",
-            provider="envato",
-            kind="download",
-            media_type=_classify_envato_item_type(row.item_type),
-            title=row.asset_title or "Envato download",
-            asset_url=row.asset_thumbnail_url or row.asset_source_url,
-            asset_key=row.mirrored_asset_key,
-            owner_user_id=row.owner_user_id,
-            created_at=row.created_at,
-        ))
-    return items
-
-
-def _fetch_freepik(db: Session, client_id: int) -> list[BufferFeedItem]:
-    items: list[BufferFeedItem] = []
-
-    generations = (
-        db.query(FreepikGeneration)
-        .filter(FreepikGeneration.linked_client_id == client_id, FreepikGeneration.archived_at.is_(None))
-        .order_by(FreepikGeneration.created_at.desc())
-        .limit(SOURCE_FETCH_CAP)
-        .all()
-    )
-    for row in generations:
-        items.append(BufferFeedItem(
-            id=f"freepik-generation-{row.id}",
-            provider="freepik",
-            kind="generation",
-            media_type=_classify_freepik(row.tool, row.tool_name, row.mode, row.service, row.slug),
-            title=row.prompt or row.input_prompt or row.name_field or "Freepik generation",
-            asset_url=row.thumbnail_url or row.preview_url or row.large_preview_url,
-            asset_key=_admin_media_key(row.admin_edit_json) or row.mirrored_asset_key or row.mirrored_thumbnail_key,
-            owner_user_id=row.owner_user_id,
-            created_at=row.created_at,
-        ))
-
-    downloads = (
-        db.query(FreepikDownload)
-        .filter(FreepikDownload.linked_client_id == client_id)
-        .order_by(FreepikDownload.created_at.desc())
-        .limit(SOURCE_FETCH_CAP)
-        .all()
-    )
-    for row in downloads:
-        items.append(BufferFeedItem(
-            id=f"freepik-download-{row.id}",
-            provider="freepik",
-            kind="download",
-            media_type=MEDIA_IMAGE,
-            title=row.asset_title or "Freepik download",
-            asset_url=row.asset_thumbnail_url or row.asset_source_url,
-            owner_user_id=row.owner_user_id,
-            created_at=row.created_at,
-        ))
-    return items
-
-
-def _fetch_generation_record_providers(db: Session, client_id: int) -> list[BufferFeedItem]:
-    rows = (
-        db.query(GenerationRecord)
-        .filter(
-            GenerationRecord.linked_client_id == client_id,
-            GenerationRecord.provider.notin_(GENERATION_RECORD_EXCLUDED_PROVIDERS),
-            # A card an admin deleted archives its record; keep it out of Buffer too.
-            GenerationRecord.archived_at.is_(None),
-        )
-        .order_by(GenerationRecord.created_at.desc())
-        .limit(SOURCE_FETCH_CAP)
-        .all()
-    )
-    items: list[BufferFeedItem] = []
-    for row in rows:
-        provider = (row.provider or "unknown").lower()
-        items.append(BufferFeedItem(
-            id=f"{provider}-generation-{row.id}",
-            provider=provider,
-            kind="generation",
-            media_type=GENERATION_RECORD_PROVIDER_MEDIA_TYPE.get(provider, MEDIA_OTHER),
-            title=row.prompt_text or f"{provider.title()} generation",
-            asset_url=row.canonical_asset_url,
-            owner_user_id=row.owner_user_id,
-            created_at=row.created_at,
-        ))
-    return items
-
-
-def _fetch_epidemicsound(db: Session, client_id: int) -> list[BufferFeedItem]:
-    items: list[BufferFeedItem] = []
-
-    downloads = (
-        db.query(EpidemicDownload)
-        .filter(EpidemicDownload.linked_client_id == client_id)
-        .order_by(EpidemicDownload.created_at.desc())
-        .limit(SOURCE_FETCH_CAP)
-        .all()
-    )
-    for row in downloads:
-        items.append(BufferFeedItem(
-            id=f"epidemicsound-download-{row.id}",
-            provider="epidemic-sound",
-            kind="download",
-            media_type=MEDIA_AUDIO,
-            title=row.asset_title or "Epidemic Sound download",
-            asset_url=row.asset_source_url,
-            owner_user_id=row.owner_user_id,
-            created_at=row.created_at,
-        ))
-
-    adaptations = (
-        db.query(EpidemicAdaptation)
-        .filter(EpidemicAdaptation.linked_client_id == client_id)
-        .order_by(EpidemicAdaptation.created_at.desc())
-        .limit(SOURCE_FETCH_CAP)
-        .all()
-    )
-    for row in adaptations:
-        items.append(BufferFeedItem(
-            id=f"epidemicsound-adaptation-{row.id}",
-            provider="epidemic-sound",
-            kind="generation",
-            media_type=MEDIA_AUDIO,
-            title=row.original_track_title or row.prompt or "Epidemic Sound adaptation",
-            asset_url=row.media_url,
-            owner_user_id=row.owner_user_id,
-            created_at=row.created_at,
-        ))
-    return items
-
-
-def _fetch_splice(db: Session, client_id: int) -> list[BufferFeedItem]:
-    downloads = (
-        db.query(SpliceDownload)
-        .filter(SpliceDownload.linked_client_id == client_id)
-        .order_by(SpliceDownload.created_at.desc())
-        .limit(SOURCE_FETCH_CAP)
-        .all()
-    )
-    return [
-        BufferFeedItem(
-            id=f"splice-download-{row.id}",
-            provider="splice",
-            kind="download",
-            media_type=MEDIA_AUDIO,
-            title=row.asset_title or "Splice download",
-            asset_url=row.preview_mp3_url or row.asset_source_url,
-            owner_user_id=row.owner_user_id,
-            created_at=row.created_at,
-        )
-        for row in downloads
-    ]
-
-
-def _fetch_grammarly_docs(db: Session, client_id: int) -> list[BufferFeedItem]:
-    sessions = (
-        db.query(GrammarlyDocSession)
-        .filter(GrammarlyDocSession.linked_client_id == client_id)
-        .order_by(GrammarlyDocSession.created_at.desc())
-        .limit(SOURCE_FETCH_CAP)
-        .all()
-    )
-    return [
-        BufferFeedItem(
-            id=f"grammarly-docs-{row.id}",
-            provider="grammarly",
-            kind="generation",
-            media_type=MEDIA_OTHER,
-            title=row.doc_title or "Grammarly document",
-            asset_url=row.doc_url or row.page_url,
-            owner_user_id=row.owner_user_id,
-            created_at=row.created_at,
-        )
-        for row in sessions
-    ]
-
-
-def _fetch_self_uploads(db: Session) -> list[BufferFeedItem]:
-    # No linked_client_id filter here - see BufferSelfUpload's own docstring
-    # for why every row in this table is unconditionally Buffer content.
-    rows = (
-        db.query(BufferSelfUpload)
-        .order_by(BufferSelfUpload.created_at.desc())
-        .limit(SOURCE_FETCH_CAP)
-        .all()
-    )
-    return [
-        BufferFeedItem(
-            id=f"self-upload-{row.id}",
-            raw_id=row.id,
-            provider="self-upload",
-            kind="upload",
-            media_type=row.media_type or MEDIA_OTHER,
-            title=row.title or row.original_filename or "Self upload",
-            asset_url=row.asset_url,
-            file_path=row.file_path,
-            tags=[tag.strip() for tag in (row.tags or "").split(",") if tag.strip()],
-            owner_user_id=row.owner_user_id,
-            created_at=row.created_at,
-        )
-        for row in rows
-    ]
-
-
-def _fetch_all(db: Session, client_id: int) -> list[BufferFeedItem]:
-    items: list[BufferFeedItem] = []
-    items.extend(_fetch_envato(db, client_id))
-    items.extend(_fetch_freepik(db, client_id))
-    items.extend(_fetch_generation_record_providers(db, client_id))
-    items.extend(_fetch_epidemicsound(db, client_id))
-    items.extend(_fetch_splice(db, client_id))
-    items.extend(_fetch_grammarly_docs(db, client_id))
-    items.extend(_fetch_self_uploads(db))
-    return items
-
-
 def _admin_media_key(admin_edit_json) -> Optional[str]:
     media = admin_edit_json.get("media") if isinstance(admin_edit_json, dict) else None
     key = media.get("key") if isinstance(media, dict) else None
@@ -430,6 +183,233 @@ def _resolve_owner_names(db: Session, items: list[BufferFeedItem]) -> None:
         if item.owner_user_id:
             item.owner_name = names_by_id.get(item.owner_user_id)
 
+# ── Round 10 (PERF-B6-09): two-phase feed ───────────────────────────────────
+# Phase 1 reads only the few small columns every row needs for sorting, the
+# media-type chips, the search and the counts (id, created_at, title / type
+# columns, tags) from every source - no per-source cap of 300 / 2,000 any
+# more, so totals and counts are exact and every item is reachable. Phase 2
+# loads the full rows for the ~24 items on the requested page only.
+# LIGHT_SCAN_MAX is a safety net per source (far above Buffer's volume); if a
+# source ever reaches it, hasMore stays true past the counted total.
+LIGHT_SCAN_MAX = 50_000
+
+
+@dataclass(frozen=True)
+class _Source:
+    name: str                 # id prefix, e.g. "envato-download"
+    model: Any
+    light: tuple              # extra small columns for phase 1
+    where: Callable           # (model, client_id) -> list of filters
+    media: Callable           # (row) -> media type
+    title: Callable           # (row) -> display title (also what search matches)
+    build: Callable           # (full row, media, title) -> BufferFeedItem
+    tags: Callable = lambda row: None
+    item_id: Optional[Callable] = None  # (row) -> feed id, default f"{name}-{id}"
+
+
+def _id_of(source: _Source, row) -> str:
+    return source.item_id(row) if source.item_id else f"{source.name}-{row.id}"
+
+
+def _by_client(model, client_id):
+    return [model.linked_client_id == client_id]
+
+
+def _by_client_not_archived(model, client_id):
+    return [model.linked_client_id == client_id, model.archived_at.is_(None)]
+
+
+def _genrec_provider(row) -> str:
+    return (row.provider or "unknown").lower()
+
+
+SOURCES: tuple[_Source, ...] = (
+    _Source(
+        "envato-generation", EnvatoGeneration, ("item_type", "title", "prompt"), _by_client_not_archived,
+        media=lambda r: _classify_envato_item_type(r.item_type),
+        title=lambda r: r.title or r.prompt or "Envato generation",
+        build=lambda row, media, title: BufferFeedItem(
+            id=f"envato-generation-{row.id}", provider="envato", kind="generation", media_type=media, title=title,
+            asset_url=row.thumbnail_url or row.canvas_url or row.fallback_url,
+            asset_key=_admin_media_key(row.admin_edit_json), owner_user_id=row.owner_user_id, created_at=row.created_at),
+    ),
+    _Source(
+        "envato-download", EnvatoDownload, ("item_type", "asset_title"), _by_client,
+        media=lambda r: _classify_envato_item_type(r.item_type),
+        title=lambda r: r.asset_title or "Envato download",
+        build=lambda row, media, title: BufferFeedItem(
+            id=f"envato-download-{row.id}", provider="envato", kind="download", media_type=media, title=title,
+            asset_url=row.asset_thumbnail_url or row.asset_source_url, asset_key=row.mirrored_asset_key,
+            owner_user_id=row.owner_user_id, created_at=row.created_at),
+    ),
+    _Source(
+        "freepik-generation", FreepikGeneration,
+        ("tool", "tool_name", "mode", "service", "slug", "prompt", "input_prompt", "name_field"), _by_client_not_archived,
+        media=lambda r: _classify_freepik(r.tool, r.tool_name, r.mode, r.service, r.slug),
+        title=lambda r: r.prompt or r.input_prompt or r.name_field or "Freepik generation",
+        build=lambda row, media, title: BufferFeedItem(
+            id=f"freepik-generation-{row.id}", provider="freepik", kind="generation", media_type=media, title=title,
+            asset_url=row.thumbnail_url or row.preview_url or row.large_preview_url,
+            asset_key=_admin_media_key(row.admin_edit_json) or row.mirrored_asset_key or row.mirrored_thumbnail_key,
+            owner_user_id=row.owner_user_id, created_at=row.created_at),
+    ),
+    _Source(
+        "freepik-download", FreepikDownload, ("asset_title",), _by_client,
+        media=lambda r: MEDIA_IMAGE,
+        title=lambda r: r.asset_title or "Freepik download",
+        build=lambda row, media, title: BufferFeedItem(
+            id=f"freepik-download-{row.id}", provider="freepik", kind="download", media_type=media, title=title,
+            asset_url=row.asset_thumbnail_url or row.asset_source_url,
+            owner_user_id=row.owner_user_id, created_at=row.created_at),
+    ),
+    _Source(
+        "generation-record", GenerationRecord, ("provider", "prompt_text"),
+        # A card an admin deleted archives its record; keep it out of Buffer too.
+        lambda model, client_id: [model.linked_client_id == client_id,
+                                  model.provider.notin_(GENERATION_RECORD_EXCLUDED_PROVIDERS),
+                                  model.archived_at.is_(None)],
+        media=lambda r: GENERATION_RECORD_PROVIDER_MEDIA_TYPE.get(_genrec_provider(r), MEDIA_OTHER),
+        title=lambda r: r.prompt_text or f"{_genrec_provider(r).title()} generation",
+        build=lambda row, media, title: BufferFeedItem(
+            id=f"{_genrec_provider(row)}-generation-{row.id}", provider=_genrec_provider(row), kind="generation",
+            media_type=media, title=title, asset_url=row.canonical_asset_url,
+            owner_user_id=row.owner_user_id, created_at=row.created_at),
+        item_id=lambda r: f"{_genrec_provider(r)}-generation-{r.id}",
+    ),
+    _Source(
+        "epidemicsound-download", EpidemicDownload, ("asset_title",), _by_client,
+        media=lambda r: MEDIA_AUDIO,
+        title=lambda r: r.asset_title or "Epidemic Sound download",
+        build=lambda row, media, title: BufferFeedItem(
+            id=f"epidemicsound-download-{row.id}", provider="epidemic-sound", kind="download", media_type=media,
+            title=title, asset_url=row.asset_source_url, owner_user_id=row.owner_user_id, created_at=row.created_at),
+    ),
+    _Source(
+        "epidemicsound-adaptation", EpidemicAdaptation, ("original_track_title", "prompt"), _by_client,
+        media=lambda r: MEDIA_AUDIO,
+        title=lambda r: r.original_track_title or r.prompt or "Epidemic Sound adaptation",
+        build=lambda row, media, title: BufferFeedItem(
+            id=f"epidemicsound-adaptation-{row.id}", provider="epidemic-sound", kind="generation", media_type=media,
+            title=title, asset_url=row.media_url, owner_user_id=row.owner_user_id, created_at=row.created_at),
+    ),
+    _Source(
+        "splice-download", SpliceDownload, ("asset_title",), _by_client,
+        media=lambda r: MEDIA_AUDIO,
+        title=lambda r: r.asset_title or "Splice download",
+        build=lambda row, media, title: BufferFeedItem(
+            id=f"splice-download-{row.id}", provider="splice", kind="download", media_type=media, title=title,
+            asset_url=row.preview_mp3_url or row.asset_source_url, owner_user_id=row.owner_user_id,
+            created_at=row.created_at),
+    ),
+    _Source(
+        "grammarly-docs", GrammarlyDocSession, ("doc_title",), _by_client,
+        media=lambda r: MEDIA_OTHER,
+        title=lambda r: r.doc_title or "Grammarly document",
+        build=lambda row, media, title: BufferFeedItem(
+            id=f"grammarly-docs-{row.id}", provider="grammarly", kind="generation", media_type=media, title=title,
+            asset_url=row.doc_url or row.page_url, owner_user_id=row.owner_user_id, created_at=row.created_at),
+    ),
+    _Source(
+        # No linked_client_id filter - see BufferSelfUpload's own docstring for why
+        # every row in this table is unconditionally Buffer content.
+        "self-upload", BufferSelfUpload, ("media_type", "title", "original_filename", "tags"),
+        lambda model, client_id: [],
+        media=lambda r: r.media_type or MEDIA_OTHER,
+        title=lambda r: r.title or r.original_filename or "Self upload",
+        tags=lambda r: [tag.strip() for tag in (r.tags or "").split(",") if tag.strip()],
+        build=lambda row, media, title: BufferFeedItem(
+            id=f"self-upload-{row.id}", raw_id=row.id, provider="self-upload", kind="upload", media_type=media,
+            title=title, asset_url=row.asset_url, file_path=row.file_path,
+            tags=[tag.strip() for tag in (row.tags or "").split(",") if tag.strip()],
+            owner_user_id=row.owner_user_id, created_at=row.created_at),
+    ),
+)
+
+
+@dataclass
+class _Entry:
+    source: int
+    row_id: int
+    created_at: Optional[datetime]
+    media_type: str
+    title: str
+    tags: Optional[list]
+
+
+def _scan_sources(db: Session, client_id: int) -> tuple[list[_Entry], bool]:
+    """Phase 1: every Buffer item's light columns. (entries, a source hit LIGHT_SCAN_MAX)."""
+    entries: list[_Entry] = []
+    capped = False
+    for index, source in enumerate(SOURCES):
+        model = source.model
+        columns = [model.id, model.created_at] + [getattr(model, name) for name in source.light]
+        rows = (
+            db.query(*columns)
+            .filter(*source.where(model, client_id))
+            .order_by(model.created_at.desc(), model.id.desc())
+            .limit(LIGHT_SCAN_MAX)
+            .all()
+        )
+        capped = capped or len(rows) >= LIGHT_SCAN_MAX
+        for row in rows:
+            entries.append(_Entry(index, row.id, row.created_at, source.media(row), source.title(row), source.tags(row)))
+    return entries, capped
+
+
+# Round 11 (PERF-R11-B6-06): the light scan of a client, reused for a few seconds. Infinite
+# scroll, a chip change and every search keystroke each re-ran all 10 source queries (with
+# their prompt texts); now consecutive page requests share one scan. New captured items show
+# within BUFFER_FEED_SCAN_CACHE_SECONDS; a self-upload change clears it at once (buffer_router).
+SCAN_CACHE_SECONDS = float(os.getenv("BUFFER_FEED_SCAN_CACHE_SECONDS") or 20)
+_SCAN_CACHE_MAX_CLIENTS = 32
+_scan_cache: dict = {}
+_scan_cache_lock = threading.Lock()
+
+
+def invalidate_scan_cache() -> None:
+    with _scan_cache_lock:
+        _scan_cache.clear()
+
+
+def _cached_scan(db: Session, client_id: int) -> tuple[list[_Entry], bool]:
+    now = time.monotonic()
+    with _scan_cache_lock:
+        hit = _scan_cache.get(client_id)
+        if hit and now - hit[0] < SCAN_CACHE_SECONDS:
+            return hit[1], hit[2]
+    entries, capped = _scan_sources(db, client_id)
+    with _scan_cache_lock:
+        if len(_scan_cache) >= _SCAN_CACHE_MAX_CLIENTS:
+            _scan_cache.pop(next(iter(_scan_cache)))
+        _scan_cache[client_id] = (now, entries, capped)
+    return entries, capped
+
+
+def _load_page(db: Session, page: list[_Entry]) -> list[BufferFeedItem]:
+    """Phase 2: full rows for the page only - one query per source on the page."""
+    wanted: dict[int, list[int]] = {}
+    for entry in page:
+        wanted.setdefault(entry.source, []).append(entry.row_id)
+    loaded: dict[tuple[int, int], Any] = {}
+    for index, ids in wanted.items():
+        model = SOURCES[index].model
+        for row in db.query(model).filter(model.id.in_(ids)).all():
+            loaded[(index, row.id)] = row
+    items = []
+    for entry in page:
+        row = loaded.get((entry.source, entry.row_id))
+        if row is None:  # deleted between the two phases
+            continue
+        items.append(SOURCES[entry.source].build(row, entry.media_type, entry.title))
+    return items
+
+
+def _fetch_all(db: Session, client_id: int) -> list[BufferFeedItem]:
+    """Every Buffer item, fully loaded (newest first) - for callers that need them all."""
+    entries, _capped = _scan_sources(db, client_id)
+    entries.sort(key=lambda e: (e.created_at or datetime.min, -e.source, e.row_id), reverse=True)
+    return _load_page(db, entries)
+
 
 def get_buffer_feed(
     db: Session,
@@ -440,45 +420,42 @@ def get_buffer_feed(
     limit: int = 24,
     offset: int = 0,
 ) -> dict:
-    """Merged, filtered, paginated Buffer feed, plus per-media-type counts for
-    the filter chip badges - both computed from the same single fetch so a
-    page load only does one round of DB queries, not two."""
-    all_items = _fetch_all(db, client_id)
+    """Merged, filtered, paginated Buffer feed, plus per-media-type counts for the
+    filter chip badges. Round 10 (PERF-B6-09): counts, total and paging are exact
+    across every source (light scan of all items, full rows for the page only)."""
+    limit = max(1, int(limit or 24))
+    offset = max(0, int(offset or 0))
+    entries, capped = _cached_scan(db, client_id)
 
     counts = {media: 0 for media in ALL_MEDIA_TYPES}
-    for item in all_items:
-        counts[item.media_type] = counts.get(item.media_type, 0) + 1
-    counts["all"] = len(all_items)
+    for entry in entries:
+        counts[entry.media_type] = counts.get(entry.media_type, 0) + 1
+    counts["all"] = len(entries)
 
-    filtered = all_items
+    filtered = list(entries)          # the cached scan is shared - never sorted in place
     if media_type and media_type in ALL_MEDIA_TYPES:
-        filtered = [item for item in filtered if item.media_type == media_type]
+        filtered = [entry for entry in filtered if entry.media_type == media_type]
 
     normalized_q = (q or "").strip().lower()
     if normalized_q:
-        # Title OR tags. Tags are substring-matched exactly like the title is,
-        # so searching "camp" still finds a "q3-campaign" tag - matching whole
-        # tags only would be surprising next to a title box that has always
-        # matched partials.
-        #
-        # Only self-uploads actually carry tags (see _fetch_self_uploads);
-        # every other source leaves the field None, so this is a no-op for
-        # them and the search behaves exactly as before.
-        def _matches_query(item) -> bool:
-            if normalized_q in (item.title or "").lower():
+        # Title OR tags, substring match (only self-uploads carry tags).
+        def _matches_query(entry: _Entry) -> bool:
+            if normalized_q in (entry.title or "").lower():
                 return True
-            return any(normalized_q in (tag or "").lower() for tag in (item.tags or []))
+            return any(normalized_q in (tag or "").lower() for tag in (entry.tags or []))
 
-        filtered = [item for item in filtered if _matches_query(item)]
+        filtered = [entry for entry in filtered if _matches_query(entry)]
 
-    filtered.sort(key=lambda item: item.created_at or datetime.min, reverse=True)
+    # Newest first; ties broken the same way on every request so pages never overlap.
+    filtered.sort(key=lambda e: (e.created_at or datetime.min, -e.source, e.row_id), reverse=True)
 
     total = len(filtered)
-    page = filtered[offset:offset + limit]
+    page = _load_page(db, filtered[offset:offset + limit])
     _resolve_owner_names(db, page)
     _resolve_asset_urls(page)
     return {
         "items": [item.to_dict() for item in page],
         "total": total,
+        "hasMore": offset + limit < total or (capped and offset + limit >= total and len(page) == limit),
         "counts": counts,
     }

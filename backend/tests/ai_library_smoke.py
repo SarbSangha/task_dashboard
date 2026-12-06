@@ -224,7 +224,13 @@ state = qs["state"][0]
 r = api.get("/api/ai-library/google/callback", params={"code": "good-code", "state": "tampered"}, follow_redirects=False)
 check(r.status_code == 307 and "drive_error" in r.headers["location"], "tampered state is refused")
 r = api.get("/api/ai-library/google/callback", params={"code": "bad-code", "state": state}, follow_redirects=False)
-check("drive_error" in r.headers["location"] and "Bad+code" in r.headers["location"], "Google's error reaches the panel")
+# Round 11 (SEC-R11-F4-10): only a code reaches the panel (it shows its own fixed sentence) -
+# never free text, which a crafted link could otherwise put in the app's error banner.
+check("drive_error=connect_failed" in r.headers["location"] and "Bad" not in r.headers["location"],
+      "a failed Google connect reaches the panel as a code, not as text")
+r = api.get("/api/ai-library/google/callback", params={"error": "Re-verify at evil.example"}, follow_redirects=False)
+check(r.headers["location"].endswith("drive_error=cancelled") and "evil" not in r.headers["location"],
+      "Google's raw error value is not reflected into the panel URL")
 r = api.get("/api/ai-library/google/callback", params={"code": "good-code", "state": state}, follow_redirects=False)
 check(r.headers["location"] == R._frontend_panel_url(drive="connected") and "ai-library?drive=connected" in r.headers["location"], "good code -> back to the panel")
 

@@ -10,6 +10,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response
+from utils.http_headers import content_disposition  # round 11 (SEC-R11-B1-01 / BUG-R11-B6-09)
 from sqlalchemy.orm import Session
 
 from database_config import get_operational_db
@@ -201,7 +202,7 @@ def usage_workbook(
     return Response(
         content=data,
         media_type=mimetype,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition(filename)},
     )
 
 
@@ -242,5 +243,5 @@ def tool_logins_workbook(
     return Response(
         content=data,
         media_type=mimetype,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition(filename)},
     )

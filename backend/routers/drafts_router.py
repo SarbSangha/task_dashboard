@@ -1,8 +1,10 @@
 # routers/drafts_router.py - Updated with new schema
 from fastapi import APIRouter, HTTPException, Depends, Cookie, Header
+from utils.file_access import verify_attachments  # round 9 (SEC-B1-04)
 from sqlalchemy.orm import Session
 from typing import Optional, List, Any, Dict
 from pydantic import BaseModel, Field
+from utils.url_safety import SafeLinksModel
 from datetime import datetime
 
 from database_config import get_operational_db
@@ -10,12 +12,13 @@ from models_new import Task, User, TaskStatus, Priority, ParticipantRole, TaskPa
 from auth import get_request_session_token, resolve_session_user
 from task_helpers import TaskHelpers
 from utils.datetime_utils import normalize_deadline_to_utc_naive
+from utils.session_user import get_optional_session_user
 
 router = APIRouter(prefix="/api/drafts", tags=["Drafts"])
 
 
 # ==================== SCHEMAS ====================
-class DraftCreate(BaseModel):
+class DraftCreate(SafeLinksModel):  # rejects javascript:/data: links (SEC-015)
     title: Optional[str] = Field(default="", max_length=200)
     description: Optional[str] = None
     projectName: Optional[str] = None
@@ -135,19 +138,10 @@ def _serialize_draft(task: Task) -> Dict[str, Any]:
     return task_dict
 
 
-def get_current_user_from_session(
-    session_id: Optional[str] = Cookie(None, alias="session_id"),
-    x_session_id: Optional[str] = Header(None, alias="X-Session-Id"),
-    db: Session = Depends(get_operational_db)
-):
-    resolved_session_id = get_request_session_token(session_id, x_session_id)
-    if not resolved_session_id:
-        return None
-    try:
-        return resolve_session_user(resolved_session_id, db, raise_on_missing=False)
-    except:
-        return None
-
+# Shared dependency (utils/session_user.py): only a real auth failure means
+# "no user"; pool/Redis errors now reach the 503 handlers instead of
+# turning into 401s that log everyone out (CHK-001).
+get_current_user_from_session = get_optional_session_user
 
 # ==================== CREATE DRAFT ====================
 @router.post("/save")
@@ -161,6 +155,7 @@ def save_draft(
         raise HTTPException(status_code=401, detail="Not authenticated")
     if not _has_meaningful_draft_content(draft_data):
         raise HTTPException(status_code=400, detail="Add some task details before saving a draft")
+    verify_attachments(db, current_user, draft_data.attachments)  # round 9 (SEC-B1-04): only files you uploaded or can already open
     
     try:
         deadline = parse_deadline(draft_data.deadline)
@@ -221,10 +216,12 @@ def save_draft(
             "data": _serialize_draft(new_draft)
         }
         
+    except HTTPException:  # round 9 (LEAK-B2-01): deliberate errors pass through
+        raise
     except Exception as e:
         db.rollback()
         print(f"❌ Error saving draft: {str(e)}")
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail="The draft could not be saved - please try again")  # round 9 (LEAK-B2-01): no raw exception text
 
 
 # ==================== GET ALL DRAFTS ====================
@@ -252,9 +249,11 @@ def get_drafts(
             "data": [_serialize_draft(draft) for draft in drafts]
         }
         
+    except HTTPException:  # round 9 (LEAK-B2-01): deliberate errors pass through
+        raise
     except Exception as e:
         print(f"❌ Error fetching drafts: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Drafts are not available right now - please try again")  # round 9 (LEAK-B2-01): no raw exception text
 
 
 # ==================== GET LATEST DRAFT ====================
@@ -283,7 +282,7 @@ def get_latest_draft(
         raise
     except Exception as e:
         print(f"❌ Error fetching latest draft: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Drafts are not available right now - please try again")  # round 9 (LEAK-B2-01): no raw exception text
 
 
 @router.get("/{draft_id}")
@@ -325,6 +324,7 @@ def update_draft(
         raise HTTPException(status_code=401, detail="Not authenticated")
     if not _has_meaningful_draft_content(draft_data):
         raise HTTPException(status_code=400, detail="Add some task details before saving a draft")
+    verify_attachments(db, current_user, draft_data.attachments)  # round 9 (SEC-B1-04): only files you uploaded or can already open
     
     draft = db.query(Task).filter(
         Task.id == draft_id,
@@ -373,10 +373,12 @@ def update_draft(
             "data": _serialize_draft(draft)
         }
         
+    except HTTPException:  # round 9 (LEAK-B2-01): deliberate errors pass through
+        raise
     except Exception as e:
         db.rollback()
         print(f"❌ Error updating draft: {str(e)}")
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail="The draft could not be saved - please try again")  # round 9 (LEAK-B2-01): no raw exception text
 
 
 # ==================== DELETE DRAFT ====================
@@ -410,7 +412,9 @@ def delete_draft(
             "message": "Draft deleted successfully"
         }
         
+    except HTTPException:  # round 9 (LEAK-B2-01): deliberate errors pass through
+        raise
     except Exception as e:
         db.rollback()
         print(f"❌ Error deleting draft: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Drafts are not available right now - please try again")  # round 9 (LEAK-B2-01): no raw exception text

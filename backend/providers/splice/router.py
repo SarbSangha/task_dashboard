@@ -55,7 +55,10 @@ from providers.splice.schemas import (
 from utils import r2_storage
 from utils.permissions import require_admin
 
+from routers.auth_router import get_current_user
+from providers.capture_access import ensure_can_push_media
 router = APIRouter(prefix="/api/providers/splice", tags=["splice"])
+from utils.db_errors import is_transient_db_error  # round 9 fix-check
 logger = logging.getLogger("splice_router")
 
 
@@ -124,28 +127,52 @@ def capture_events(
             credential_id = credential.id if credential else None
             resolution_cache[cache_key] = (current_user, credential_id, None)
 
-        outcome = ingest_capture_event(
-            db,
-            tool=tool,
-            credential_id=credential_id,
-            user=current_user,
-            event_type=item.event_type,
-            client_event_id=item.client_event_id,
-            download_id=item.download_id,
-            payload=item.payload,
-            capture_version=item.capture_version,
-            extension_version=item.extension_version,
-            browser=item.browser,
-            tab_id=item.tab_id,
-            session_id=item.session_id,
-            extension_session_id=item.extension_session_id,
-            event_date=item.event_date,
-            task_id=item.linked_task_id,
-            client_id=item.linked_client_id,
-            ownership_confidence=_ownership_confidence(
-                has_ticket=bool(item.usage_ticket or item.extension_ticket),
-            ),
-        )
+        # Round 9 (REL-B4-02): one bad event (e.g. an int too big for its column,
+        # a NUL byte JSONB can't store) used to 500 the whole 200-event batch;
+        # the extension retried it forever and its queue stayed blocked. Each
+        # event gets its own savepoint: a failure rolls back only that event
+        # (earlier events of the uncommitted chunk are kept) and is answered
+        # 'rejected', the other events still succeed - same as ChatGPT/Claude.
+        try:
+            with db.begin_nested():
+                outcome = ingest_capture_event(
+                    db,
+                    tool=tool,
+                    credential_id=credential_id,
+                    user=current_user,
+                    event_type=item.event_type,
+                    client_event_id=item.client_event_id,
+                    download_id=item.download_id,
+                    payload=item.payload,
+                    capture_version=item.capture_version,
+                    extension_version=item.extension_version,
+                    browser=item.browser,
+                    tab_id=item.tab_id,
+                    session_id=item.session_id,
+                    extension_session_id=item.extension_session_id,
+                    event_date=item.event_date,
+                    task_id=item.linked_task_id,
+                    client_id=item.linked_client_id,
+                    ownership_confidence=_ownership_confidence(
+                        has_ticket=bool(item.usage_ticket or item.extension_ticket),
+                    ),
+                )
+        except Exception as exc:
+            # Fix-check (round 9): a TRANSIENT database problem (lost connection,
+            # timeout, deadlock, aborted transaction) must fail the whole batch
+            # (500) so the extension retries it - 'rejected' events are dropped
+            # by the extension for good. Only a bad-data error rejects one event.
+            if is_transient_db_error(exc):
+                raise
+            logger.exception("splice capture event ingest failed, rejecting this event only client_event_id=%s", item.client_event_id)
+            results.append(
+                CaptureEventResult(
+                    client_event_id=item.client_event_id,
+                    status="rejected",
+                    reason="internal error while storing this event - see server logs",
+                )
+            )
+            continue
         if outcome.status == "created" and outcome.event is not None:
             newly_created_events.append(outcome.event)
         results.append(
@@ -178,10 +205,20 @@ def capture_events(
 MAX_DOWNLOAD_MEDIA_BYTES = 100 * 1024 * 1024  # generous for a single sample/loop audio file
 
 
+def _discard_upload(key: str) -> None:
+    """Delete an object this request uploaded but did not end up referencing
+    (SEC-R11-B4-07, ported from flow/asset_upload.py)."""
+    try:
+        r2_storage.delete_object(key)
+    except Exception:  # noqa: BLE001 - an orphan is logged, the request's own error matters more
+        logger.warning("splice media push: could not delete the unused object %s", key, exc_info=True)
+
+
 @router.post("/capture/download-media", response_model=CaptureDownloadMediaResult)
 def capture_download_media(
     payload: CaptureDownloadMediaIn,
     db: Session = Depends(get_operational_db),
+    current_user: User = Depends(get_current_user),
 ):
     """Mirrors providers/epidemicsound/router.py's capture_download_media -
     see CaptureDownloadMediaIn's own docstring for why client_event_id, not a
@@ -192,17 +229,18 @@ def capture_download_media(
     the same sample is downloaded again. The source URL's 119-second expiry
     means the extension pushes bytes here almost immediately - an
     extension-side timing concern, not a backend one."""
-    event = (
-        db.query(SpliceCaptureEvent)
-        .filter(SpliceCaptureEvent.client_event_id == payload.client_event_id)
-        .order_by(SpliceCaptureEvent.id.desc())
-        .first()
-    )
+    from providers.capture_access import find_capture_event  # round 9 (PERF-B4-07)
+    from providers.splice.constants import PROVIDER as _CAPTURE_PROVIDER
+
+    event = find_capture_event(db, SpliceCaptureEvent, provider=_CAPTURE_PROVIDER, client_event_id=payload.client_event_id,
+                               tool=resolve_splice_tool(db), user=current_user)
     if not event:
         # The download_click event itself hasn't landed/committed yet (the
         # extension's own capture queue can flush after this push fires) -
         # not an error, the extension retries shortly.
         return CaptureDownloadMediaResult(success=False, status="download_not_found")
+    # SEC-029: logged-in caller who owns this capture or uses this tool.
+    ensure_can_push_media(db, current_user, tool_id=event.tool_id, owner_user_id=event.user_id)
 
     download = (
         db.query(SpliceDownload)
@@ -245,17 +283,37 @@ def capture_download_media(
     db.close()
     r2_storage.put_object(key, media_bytes, content_type=content_type)
 
-    download = db.query(SpliceDownload).filter(SpliceDownload.id == download_id).first()
-    if not download:
-        # Deleted while the upload was in flight - the object is in R2 but
-        # has no row to hang off. Nothing to report as mirrored.
-        return CaptureDownloadMediaResult(success=False, status="download_not_found")
+    # SEC-R11-B4-07 (ported from flow/asset_upload.py): re-load the row LOCKED
+    # and check the slot again - a concurrent push may have stored a good file
+    # during ours. Then the good file stays and our just-uploaded object is
+    # deleted, instead of silently replacing it and orphaning the other object.
+    try:
+        download = db.query(SpliceDownload).filter(SpliceDownload.id == download_id).with_for_update().first()
+        if not download:
+            # Deleted while the upload was in flight - the object is in R2 but
+            # has no row to hang off. Nothing to report as mirrored.
+            db.rollback()
+            _discard_upload(key)
+            return CaptureDownloadMediaResult(success=False, status="download_not_found")
+        if download.asset_mirror_status == "mirrored" and download.mirrored_asset_key:
+            db.rollback()
+            _discard_upload(key)
+            return CaptureDownloadMediaResult(success=True, status="already_mirrored")
+    except BaseException:
+        db.rollback()
+        _discard_upload(key)
+        raise
 
     download.mirrored_asset_key = key
     download.asset_mirror_status = "mirrored"
     download.asset_mirror_attempted_at = datetime.utcnow()
     download.asset_mirror_error = None
-    db.commit()
+    try:
+        db.commit()
+    except BaseException:
+        db.rollback()
+        _discard_upload(key)
+        raise
 
     return CaptureDownloadMediaResult(success=True, status="mirrored")
 
@@ -283,9 +341,13 @@ def report_capture_health(
     if not current_user:
         return CaptureHealthOut(success=False, data={"reason": "splice tool is not configured"})
 
-    credential_id = payload.credential_id
-    if tool and not credential_id:
-        credential = resolve_splice_credential(db, tool_id=tool.id, user_id=current_user.id)
+    # Round 9 (SEC-B4-04): the client's credential_id is only a hint, checked like
+    # every capture report (the caller's own / launched account) - never stored raw.
+    credential_id = None
+    if tool:
+        credential = resolve_splice_credential(
+            db, tool_id=tool.id, user_id=current_user.id, explicit_credential_id=payload.credential_id,
+        )
         credential_id = credential.id if credential else None
 
     record = record_health_ping(

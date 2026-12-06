@@ -1,5 +1,5 @@
 # routers/approvals.py
-from fastapi import APIRouter, HTTPException, Depends, Cookie, Header
+from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.orm import Session
 from typing import Optional
 from datetime import datetime
@@ -7,25 +7,16 @@ from datetime import datetime
 # ✅ UPDATED IMPORTS
 from database_config import get_operational_db as get_db
 from models_new import Task, User
-from auth import get_request_session_token, resolve_session_user
+from utils.permissions import get_optional_user
 
 router = APIRouter(prefix="/api/approvals", tags=["Approvals"])
 
 
 # ==================== HELPER FUNCTIONS ====================
-def get_current_user_from_session(
-    session_id: Optional[str] = Cookie(None, alias="session_id"),
-    x_session_id: Optional[str] = Header(None, alias="X-Session-Id"),
-    db: Session = Depends(get_db)
-):
-    """Get current user from session"""
-    resolved_session_id = get_request_session_token(session_id, x_session_id)
-    if not resolved_session_id:
-        return None
-    try:
-        return resolve_session_user(resolved_session_id, db, raise_on_missing=False)
-    except:
-        return None
+# ARCH-008: the shared optional-session dependency. This router's own copy
+# swallowed every exception (a pool timeout became "not logged in" -> 401 ->
+# the dashboard logs the user out, CHK-001) and skipped the device check.
+get_current_user_from_session = get_optional_user
 
 
 # ==================== APPROVAL ENDPOINTS ====================

@@ -232,9 +232,10 @@ export default function AdminLoginTab({
     const isActive = targetUser.isActive;
     try {
       if (isActive) {
-        const reason = (await showPrompt('Reason to remove login access:', {
+        const reason = await showPrompt('Reason to remove login access:', {
           title: 'Remove Login Access', defaultValue: '',
-        })) ?? '';
+        });
+        if (reason === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
         await authAPI.deactivateUserAccess(targetUser.id, reason);
         setUsers((p) => p.map((u) => u.id === targetUser.id ? { ...u, isActive: false, rejectionReason: reason } : u));
         addToast(`Login access removed for ${targetUser.name}.`);
@@ -273,7 +274,8 @@ export default function AdminLoginTab({
       { title: 'Delete Account' },
     );
     if (!ok) return;
-    const reason = (await showPrompt('Reason for deletion (optional):', { title: 'Delete Reason', defaultValue: '' })) ?? '';
+    const reason = await showPrompt('Reason for deletion (optional):', { title: 'Delete Reason', defaultValue: '' });
+    if (reason === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
     try {
       await authAPI.deleteUserAccount(targetUser.id, reason);
       addToast(`Account deleted: ${targetUser.name}.`);
@@ -306,14 +308,27 @@ They will be able to manage users, approvals and every admin setting.`
   // ── Bulk actions ───────────────────────────────────────────────────────────
 
   const handleBulkAccess = async (enable) => {
-    const ids  = [...selected];
+    // Round 11 (BUG-R11-F3-04): the bulk path follows the row rule - never your own account,
+    // other admins or deleted users (select-all on the "All" page included them, so one click
+    // could lock out every admin). They are skipped and the confirmation says so.
+    const byId = new Map(users.map((u) => [u.id, u]));
+    const eligible = (u) => u && !u.isDeleted && !u.isAdmin && u.id !== currentUser?.id;
+    const ids = [...selected].filter((id) => eligible(byId.get(id)));
+    const skipped = selected.size - ids.length;
+    if (!ids.length) {
+      addToast('None of the selected users can be changed here (admins, your own account and deleted users are skipped).', 'error');
+      return;
+    }
     const verb = enable ? 'Restore login access' : 'Remove login access';
-    const ok   = await showConfirm(`${verb} for ${ids.length} user${ids.length !== 1 ? 's' : ''}?`, { title: `Bulk: ${verb}` });
+    const skippedNote = skipped ? ` ${skipped} selected (admins, you or deleted users) will be skipped.` : '';
+    const ok   = await showConfirm(`${verb} for ${ids.length} user${ids.length !== 1 ? 's' : ''}?${skippedNote}`, { title: `Bulk: ${verb}` });
     if (!ok) return;
 
     let reason = '';
     if (!enable) {
-      reason = (await showPrompt('Reason (applied to all selected users):', { title: 'Bulk Disable Reason', defaultValue: '' })) ?? '';
+      const reasonInput = await showPrompt('Reason (applied to all selected users):', { title: 'Bulk Disable Reason', defaultValue: '' });
+      if (reasonInput === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
+      reason = reasonInput;
     }
 
     setBulkLoading(true);

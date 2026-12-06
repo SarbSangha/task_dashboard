@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import defer, Session, selectinload
 
 from database_config import get_operational_db
 from models_new import DepartmentDirectory, User, UserApprovalRequest
@@ -264,9 +264,14 @@ def reject_user(
         raise HTTPException(status_code=404, detail="User not found")
     if user.is_deleted:
         raise HTTPException(status_code=400, detail="Cannot reject a deleted user")
+    # Round 9 (SEC-B1-09): same protection as deactivate-user - reject-user could
+    # switch off the super admin, and left the rejected user's sessions working.
+    if is_super_admin(user):
+        raise HTTPException(status_code=403, detail="The super admin account cannot be rejected")
 
     user.is_active = False
     user.rejection_reason = payload.reason
+    revoke_user_sessions(db, user.id)
 
     req = _get_signup_request(db, user_id)
     if req and req.status == "pending":
@@ -317,18 +322,21 @@ def review_request(
                 user.approved_at = datetime.utcnow()
                 user.rejection_reason = None
             elif req.request_type == "profile_update":
-                data = req.payload_json or {}
-                user.name = data.get("name", user.name)
-                user.email = data.get("email", user.email)
-                user.employee_id = data.get("employee_id", user.employee_id)
-                user.position = data.get("position", user.position)
-                user.department = data.get("department", user.department)
+                from routers.auth_router import apply_profile_update  # round 9 (SEC-B1-02); lazy import
+
+                apply_profile_update(db, user, req.payload_json or {})
             elif req.request_type == "password_change":
                 pending_password = pending_password_change_for_request(db, req)
                 if not pending_password or pending_password.status != "pending":
                     raise HTTPException(status_code=400, detail="Password change request is missing password data")
                 if pending_password.expires_at and pending_password.expires_at < datetime.utcnow():
+                    # Round 9 (BUG-B1-07): keep the outcome - the raise below used to be
+                    # rolled back, so the request stayed 'pending' and kept failing.
                     pending_password.status = "expired"
+                    pending_password.consumed_at = datetime.utcnow()
+                    req.status = "rejected"
+                    req.review_notes = "Expired before it was approved - the user can submit a new request"
+                    db.commit()
                     raise HTTPException(status_code=400, detail="Password change request has expired")
                 user.hashed_password = pending_password.password_hash
                 pending_password.status = "approved"
@@ -341,8 +349,14 @@ def review_request(
                     pending_password.status = "rejected"
                     pending_password.consumed_at = datetime.utcnow()
             if req.request_type == "signup":
+                # Fix-check (round 9, SEC-B1-09): the same protection as
+                # reject-user / deactivate-user - rejecting a (stale) signup
+                # request must not switch off the super admin.
+                if is_super_admin(user):
+                    raise HTTPException(status_code=403, detail="The super admin account cannot be rejected")
                 user.is_active = False
                 user.rejection_reason = payload.notes or "Request rejected by admin"
+                revoke_user_sessions(db, user.id)
 
         db.commit()
     except HTTPException:
@@ -386,10 +400,25 @@ def deactivate_user(
         raise HTTPException(status_code=400, detail="User account is deleted")
     if is_super_admin(user):
         raise HTTPException(status_code=403, detail="The super admin account cannot be deactivated")
+    # Round 11 (BUG-R11-F3-04): the same rules as the Login Access row buttons, enforced here -
+    # the bulk "Disable Login" sent every selected row, so an admin could lock out themselves
+    # and the other admins in one click.
+    if user.id == current_user.id:
+        raise HTTPException(status_code=400, detail="You can't remove your own login access")
+    if (getattr(user, "is_admin", False) or ADMIN_ROLE in user_role_names(user)) and not is_super_admin(current_user):
+        raise HTTPException(status_code=403, detail="Remove this person's admin access before disabling their login")
     user.is_active = False
     if payload and payload.reason:
         user.rejection_reason = payload.reason
     revoke_user_sessions(db, user.id)
+    # Round 9 (SEC-B3-06): free any single-seat tool lock they hold (seats are kept -
+    # deactivation can be undone - but the lock must not block colleagues).
+    from models_new import ITPortalTool
+
+    for tool in db.query(ITPortalTool).filter(ITPortalTool.active_session_user_id == user.id).all():
+        tool.active_session_user_id = None
+        tool.active_session_started_at = None
+        tool.active_session_heartbeat_at = None
     db.commit()
     push_admin_realtime_event(
         db,
@@ -421,6 +450,14 @@ def activate_user(
         raise HTTPException(status_code=400, detail="Cannot restore login for deleted account")
     user.is_active = True
     user.rejection_reason = None
+    # Fix-check (round 9): restoring access also closes a still-pending signup
+    # request, so it can't be "rejected" later and switch the account off again.
+    req = _get_signup_request(db, user_id)
+    if req and req.status == "pending":
+        req.status = "approved"
+        req.reviewed_by = current_user.id
+        req.reviewed_at = datetime.utcnow()
+        req.review_notes = "Closed: login access restored by admin"
     db.commit()
     push_admin_realtime_event(
         db,
@@ -584,7 +621,7 @@ def bulk_set_workplace_policy(
     if not payload.user_ids:
         raise HTTPException(status_code=400, detail="No user IDs provided")
     rows = (
-        db.query(User)
+        db.query(User).options(defer(User.avatar))
         .filter(
             User.id.in_(payload.user_ids),
             User.is_deleted == False,
@@ -795,7 +832,7 @@ def bulk_set_feature_access(
         raise HTTPException(status_code=400, detail="No user IDs provided")
 
     rows = (
-        db.query(User)
+        db.query(User).options(defer(User.avatar))
         .filter(User.id.in_(payload.user_ids), User.is_deleted == False)
         .all()
     )
@@ -1024,9 +1061,20 @@ def admin_update_user_profile(
         if not payload.email:
             raise HTTPException(status_code=400, detail="Email is required")
         email = str(payload.email).strip().lower()
+        # Round 11 (SEC-R11-B1-06): the same rules as a self-service email change - never the
+        # address startup grants super admin to, only company domains, and "taken" compared
+        # the way startup compares (trimmed, lower-case).
+        from routers.auth_router import _is_allowed_company_email
+        from services.role_service import is_reserved_super_admin_email
+
+        if (email or "").strip().lower() != (user.email or "").strip().lower():
+            if is_reserved_super_admin_email(email, user.id, db):
+                raise HTTPException(status_code=403, detail="This email address is reserved")
+            if not _is_allowed_company_email(email):
+                raise HTTPException(status_code=400, detail="Use a company email address")
         taken = (
             db.query(User.id)
-            .filter(func.lower(User.email) == email, User.id != user.id)
+            .filter(func.lower(func.trim(User.email)) == email, User.id != user.id)
             .first()
         )
         if taken:

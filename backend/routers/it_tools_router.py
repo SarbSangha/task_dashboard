@@ -1,3 +1,4 @@
+from utils.safe_compare import equal_secret  # round 9 (BUG-B3-03)
 import asyncio
 import base64
 import hashlib
@@ -18,10 +19,16 @@ from urllib.parse import urlparse
 from xml.sax.saxutils import escape as xml_escape
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
+from utils.db_locks import xact_lock
+from utils.ticket_claims import claim_ticket, ticket_used  # BUG-010 (round 10)
+from utils.session_user import get_optional_session_user  # SEC-048 (round 10)
 from fastapi.responses import HTMLResponse, StreamingResponse
+from utils.http_headers import content_disposition  # round 11 (SEC-R11-B1-01 / BUG-R11-B6-09)
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, func, case
-from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value  # round 11 (BUG-R11-B3-02)
+from sqlalchemy.orm import defer, Session
 
 from auth import get_request_session_token, resolve_session_user, verify_session_token
 from database_config import OperationalSessionLocal, get_operational_db
@@ -43,7 +50,8 @@ from utils.tool_renewal_service import (
     normalize_renewal_type,
     process_auto_renewal,
 )
-from services.otp_mail_service import fetch_auth_link_from_gmail, fetch_otp_from_gmail, latest_otp_uid_from_gmail
+from services.otp_mail_service import (MailboxBusy, fetch_auth_link_from_gmail, fetch_otp_from_gmail,
+                                       is_too_many_connections, latest_otp_uid_from_gmail, run_imap)
 from services.totp_service import generate_totp_code, parse_totp_config
 from services.workplace_access_service import (
     enforce_workplace_tools_access,
@@ -96,8 +104,9 @@ SINGLE_SEAT_PRESENCE_RECEIVE_TIMEOUT_SEC = 45
 # Uvicorn's close code for "server restarting" - the socket dropping then
 # says nothing about the holder's browser, so it must not shorten the lock.
 WEBSOCKET_CLOSE_SERVICE_RESTART = 1012
-MAX_REASONABLE_KLING_CREDIT_BURN = 3000
-MAX_EXPECTED_LOCK_AUTO_BURN = 300
+# Round 11 (ARCH-R11-05): one Kling credit rule for every report - utils/kling_metrics.py.
+from utils.kling_metrics import MAX_EXPECTED_LOCK_CREDITS as MAX_EXPECTED_LOCK_AUTO_BURN  # noqa: E402
+from utils.kling_metrics import MAX_SANE_KLING_CREDITS as MAX_REASONABLE_KLING_CREDIT_BURN  # noqa: E402
 # Sources that carry what Kling itself billed for a generation, matched by task
 # id: its credit ledger and the price it lists on the generation. They replace
 # click-time estimates in _choose_usage_credits_burned. (The timing-matched
@@ -225,7 +234,8 @@ class OtpRequestPayload(BaseModel):
     hostname: Optional[str] = Field(None, max_length=255)
     page_url: Optional[str] = Field(None, max_length=2000)
     extension_ticket: Optional[str] = Field(None, max_length=4000)
-    otp_not_before_epoch_ms: Optional[int] = Field(None, ge=0)
+    # Round 11 (BUG-R11-B3-01): bounded (year 2100) - a huge value overflowed datetime.fromtimestamp -> 500.
+    otp_not_before_epoch_ms: Optional[int] = Field(None, ge=0, le=4102444800000)
     otp_after_uid: Optional[str] = Field(None, max_length=80)
 
 
@@ -243,7 +253,7 @@ class ExtensionUsageEventPayload(BaseModel):
     model_label: Optional[str] = Field(None, max_length=255)
     duration_label: Optional[str] = Field(None, max_length=80)
     resolution_label: Optional[str] = Field(None, max_length=80)
-    prompt_text: Optional[str] = None
+    prompt_text: Optional[str] = Field(None, max_length=50_000)  # round 11 (SEC-R11-B3-05)
     expected_credits: Optional[float] = None
     credits_before: Optional[float] = None
     credits_after: Optional[float] = None
@@ -382,9 +392,11 @@ def _validate_launch_mode(value: str) -> str:
 
 
 def _validate_auto_login_method(value: Optional[str]) -> str:
+    # Round 9 (SEC-B3-04): GET put the decrypted vault password in the URL (history,
+    # proxy and server logs, Referer). Auto-login forms are POST only.
     normalized = (value or "POST").strip().upper()
-    if normalized not in {"POST", "GET"}:
-        raise HTTPException(status_code=400, detail="Auto-login method must be GET or POST")
+    if normalized != "POST":
+        raise HTTPException(status_code=400, detail="Auto-login forms must use POST (GET would put the password in the URL)")
     return normalized
 
 
@@ -403,6 +415,8 @@ def _auto_login_config_from_payload(payload: ToolCreatePayload | ToolUpdatePaylo
 
     if getattr(payload, "auto_login_action_url", None) is not None:
         auto_login["actionUrl"] = _validate_url(payload.auto_login_action_url, "auto_login_action_url")
+        if auto_login["actionUrl"] and not auto_login["actionUrl"].lower().startswith("https://"):
+            raise HTTPException(status_code=400, detail="The auto-login address must be https (the password is sent to it)")
     elif not auto_login.get("actionUrl"):
         auto_login["actionUrl"] = None
 
@@ -538,7 +552,11 @@ def _apply_plan_rules(credential: ITPortalToolCredential) -> None:
         credential.credit_enabled = False
 
 
-def _attach_tool_renew_fields(db: Session, credential: ITPortalToolCredential, serialized: dict, rate=None) -> dict:
+_NOT_BATCHED = object()
+
+
+def _attach_tool_renew_fields(db: Session, credential: ITPortalToolCredential, serialized: dict, rate=None,
+                              usage=_NOT_BATCHED) -> dict:
     """Adds the computed side of Tool Renew (remaining credits, current rate,
     renewal status) to an already-serialized credential summary. Kept
     separate from _serialize_credential_summary so callers that don't need
@@ -546,9 +564,11 @@ def _attach_tool_renew_fields(db: Session, credential: ITPortalToolCredential, s
     the extra query/credit-consumption lookup. Only looks up a rate when the
     account is credit-enabled and none was already batched in by the caller
     -- a disabled account has nothing to look up."""
-    if rate is None and credential.credit_enabled:
-        rate = get_current_rate(db, credential.id)
-    usage = credit_usage(db, credential, rate=rate)
+    if usage is _NOT_BATCHED:
+        if rate is None and credential.credit_enabled:
+            rate = get_current_rate(db, credential.id)
+        usage = credit_usage(db, credential, rate=rate)
+    # else: rate and usage were batched by the caller (credit_usage_many)
     total_credits = float(rate.package_credits) if rate and rate.package_credits is not None else None
     status = calculate_renewal_status(credential, usage["remaining"] if usage else None,
                                       total_credits=usage["total"] if usage else None)
@@ -644,12 +664,28 @@ def _build_admin_credential_summaries_by_tool(
     live_balance_by_credential_id = safe_latest_balances(
         db, [c.id for c in credentials if c.scope == "company"]
     )
+    # The tool's own plan / price / next charge, where the extension read it
+    # from the tool's billing page (utils/tool_subscription.py).
+    from utils.tool_subscription import latest_subscriptions, serialize_subscription
+    subscription_by_credential_id = latest_subscriptions(db, [c.id for c in credentials if c.scope == "company"])
+
+    # Round 11 follow-up: credits used this period for every company account in ONE query (was
+    # one sum per account - 8 round trips on GET /tools).
+    from utils.tool_renewal_service import credit_usage_many
+    usage_by_credential_id = credit_usage_many(
+        db, [c for c in credentials if c.scope == "company"], rate_by_credential_id
+    )
 
     for credential in credentials:
         serialized = _serialize_credential_summary(credential)
         if credential.scope == "company":
-            _attach_tool_renew_fields(db, credential, serialized, rate=rate_by_credential_id.get(credential.id))
+            _attach_tool_renew_fields(db, credential, serialized, rate=rate_by_credential_id.get(credential.id),
+                                      usage=usage_by_credential_id.get(credential.id))
             serialized["liveCredits"] = serialize_snapshot(live_balance_by_credential_id.get(credential.id))
+            serialized["liveSubscription"] = serialize_subscription(
+                subscription_by_credential_id.get(credential.id),
+                tool_by_id.get(credential.tool_id).name if tool_by_id.get(credential.tool_id) else None,
+            )
         tool_key = f"{credential.tool_id}"
         summaries_by_tool_id.setdefault(tool_key, []).append(serialized)
         serialized_by_tool_and_credential_id[(credential.tool_id, credential.id)] = serialized
@@ -1181,6 +1217,18 @@ def _resolve_tool_credential(db: Session, tool_id: int, user_id: int) -> Optiona
     return None
 
 
+def _credential_for_tool_by_id(db: Session, tool_id: int, credential_id: Optional[int]) -> Optional[ITPortalToolCredential]:
+    """Lookup by id with NO ownership check. Only for ids the server derived
+    itself (e.g. matching a provider account id) - never for a client value."""
+    if int(credential_id or 0) <= 0:
+        return None
+    return (
+        db.query(ITPortalToolCredential)
+        .filter(ITPortalToolCredential.id == int(credential_id), ITPortalToolCredential.tool_id == tool_id)
+        .first()
+    )
+
+
 def _resolve_usage_event_credential(
     db: Session,
     *,
@@ -1188,20 +1236,42 @@ def _resolve_usage_event_credential(
     user_id: int,
     explicit_credential_id: Optional[int] = None,
 ) -> Optional[ITPortalToolCredential]:
-    explicit_id = int(explicit_credential_id or 0)
-    if explicit_id > 0:
-        explicit_credential = (
-            db.query(ITPortalToolCredential)
-            .filter(
-                ITPortalToolCredential.id == explicit_id,
-                ITPortalToolCredential.tool_id == tool_id,
-            )
-            .first()
-        )
-        if explicit_credential:
-            return explicit_credential
+    """The credential a usage event / balance / subscription report from this
+    user belongs to. A client-supplied credential_id is honoured only when it
+    is the caller's own credential (their record or the company account it is
+    linked to); any other id falls back to the caller's own credential.
 
-    return _resolve_tool_credential(db, tool_id, user_id)
+    Before (FIX1-02 / SEC-025): any id of the tool was accepted, so one
+    employee could file events or balances against another person's / the
+    company's credential and read its decrypted login back in /usage-report."""
+    resolved = _resolve_tool_credential(db, tool_id, user_id)
+    explicit_id = int(explicit_credential_id or 0)
+    if explicit_id <= 0 or (resolved is not None and explicit_id == resolved.id):
+        return resolved
+    own = _latest_user_credential_record(db, tool_id, user_id)
+    allowed = {resolved.linked_credential_id if resolved is not None else None}
+    if own is not None:
+        allowed |= {own.id, own.linked_credential_id}
+    allowed.discard(None)
+    if explicit_id in allowed or _user_launched_credential_recently(db, tool_id, user_id, explicit_id):
+        return _credential_for_tool_by_id(db, tool_id, explicit_id) or resolved
+    return resolved
+
+
+def _user_launched_credential_recently(db: Session, tool_id: int, user_id: int, credential_id: int) -> bool:
+    """True when the launch audit shows this user launched this exact
+    credential from the dashboard within LAUNCH_LOOKBACK (24 h) - the same
+    proof utils/tool_balance and the subscription router already rely on.
+    The extension's credential_id comes from such a launch."""
+    from utils.tool_balance import LAUNCH_LOOKBACK
+
+    return db.query(ITPortalToolAudit.id).filter(
+        ITPortalToolAudit.action == "tool_launched",
+        ITPortalToolAudit.tool_id == tool_id,
+        ITPortalToolAudit.actor_id == user_id,
+        ITPortalToolAudit.credential_id == credential_id,
+        ITPortalToolAudit.created_at >= datetime.utcnow() - LAUNCH_LOOKBACK,
+    ).first() is not None
 
 
 def _normalize_login_identifier(value: Optional[str]) -> str:
@@ -1614,14 +1684,71 @@ def _find_extension_tool(db: Session, payload: ExtensionCredentialPayload) -> Op
     return None
 
 
+# Round 11 (SEC-R11-B3-03): keys from before SEC-020 are only accepted for a bounded window
+# after a deploy (TICKET_LEGACY_ACCEPT_UNTIL = an epoch; default: 24 h after this process
+# started - the life of a usage ticket; 0 = never), not forever.
+_PROCESS_STARTED_AT = time.time()
+# The longest life each ticket kind is ever issued with (+ slack for clock drift). A ticket whose
+# exp lies further out was not issued by this server (SEC-R11-B3-03).
+_TICKET_MAX_TTL_SEC = {
+    "automation_launch": 60,
+    "extension_autofill": EXTENSION_AUTOFILL_TICKET_TTL_SEC,
+    "tool_usage_tracking": 24 * 60 * 60,
+}
+_TICKET_DEFAULT_MAX_TTL_SEC = 24 * 60 * 60
+_TICKET_TTL_SLACK_SEC = 300
+
+
+def _legacy_ticket_keys_accepted() -> bool:
+    raw = (os.getenv("TICKET_LEGACY_ACCEPT_UNTIL") or "").strip()
+    if raw:
+        try:
+            return time.time() < float(raw)
+        except ValueError:
+            return False
+    return time.time() < _PROCESS_STARTED_AT + 24 * 60 * 60
+
+
+def _ticket_key_sets() -> tuple:
+    """(current keys, legacy keys). Current: TOOL_CREDENTIAL_LAUNCH_SECRET when set, otherwise
+    a key DERIVED from SECRET_KEY for tickets only (HMAC with a fixed label) - the raw
+    SECRET_KEY also signs sessions. Legacy (still verifiable only inside the window above):
+    the SECRET_KEY-derived key once a dedicated secret exists, and the raw SECRET_KEY /
+    encryption key tickets were signed with before SEC-020."""
+    dedicated = (os.getenv("TOOL_CREDENTIAL_LAUNCH_SECRET") or "").strip()
+    secret_key = (os.getenv("SECRET_KEY") or "").strip()
+    enc_key = (os.getenv("TOOL_CREDENTIAL_ENCRYPTION_KEY") or "").strip()
+    derived = (hmac.new(secret_key.encode("utf-8"), b"rmw-tool-launch-ticket-v2", hashlib.sha256).digest()
+               if secret_key else None)
+    current, legacy = [], []
+    if dedicated:
+        current.append(dedicated.encode("utf-8"))
+        if derived:
+            legacy.append(derived)
+    elif derived:
+        current.append(derived)
+    old_raw = secret_key or enc_key
+    if old_raw and old_raw.encode("utf-8") not in current:
+        legacy.append(old_raw.encode("utf-8"))
+    if not current:
+        from auth import _is_production
+
+        if _is_production():
+            raise HTTPException(status_code=503, detail="Tool launch signing is not configured on this server")
+        current.append(b"rmw-dev-tool-launch-secret-change-me")
+    legacy = [key for key in dict.fromkeys(legacy) if key not in current]
+    return current, legacy
+
+
+def _ticket_secrets() -> list:
+    """Signing key first, then the keys accepted when checking a ticket right now (SEC-020,
+    round 10; legacy keys only inside their window since round 11)."""
+    current, legacy = _ticket_key_sets()
+    return current + (legacy if _legacy_ticket_keys_accepted() else [])
+
+
 def _ticket_secret() -> bytes:
-    secret = (
-        os.getenv("TOOL_CREDENTIAL_LAUNCH_SECRET")
-        or os.getenv("SECRET_KEY")
-        or os.getenv("TOOL_CREDENTIAL_ENCRYPTION_KEY")
-        or "rmw-dev-tool-launch-secret-change-me"
-    )
-    return secret.encode("utf-8")
+    return _ticket_secrets()[0]
 
 
 def _sign_ticket(payload: dict) -> str:
@@ -1638,9 +1765,14 @@ def _decode_ticket(ticket: str) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid launch ticket") from exc
 
-    expected = hmac.new(_ticket_secret(), body.encode("utf-8"), hashlib.sha256).digest()
-    expected_sig = base64.urlsafe_b64encode(expected).decode("utf-8").rstrip("=")
-    if not hmac.compare_digest(sig, expected_sig):
+    valid = False
+    for key in _ticket_secrets():  # SEC-020 (round 10): current key, then the old one
+        expected = hmac.new(key, body.encode("utf-8"), hashlib.sha256).digest()
+        expected_sig = base64.urlsafe_b64encode(expected).decode("utf-8").rstrip("=")
+        if equal_secret(sig, expected_sig):  # round 9 (BUG-B3-03): no 500 on non-ASCII
+            valid = True
+            break
+    if not valid:
         raise HTTPException(status_code=400, detail="Invalid launch ticket")
 
     padded_body = body + ("=" * (-len(body) % 4))
@@ -1651,12 +1783,37 @@ def _decode_ticket(ticket: str) -> dict:
 
     if int(payload.get("exp") or 0) < int(time.time()):
         raise HTTPException(status_code=410, detail="Launch ticket expired")
+    max_ttl = _TICKET_MAX_TTL_SEC.get(str(payload.get("kind") or ""), _TICKET_DEFAULT_MAX_TTL_SEC)
+    if int(payload.get("exp") or 0) > int(time.time()) + max_ttl + _TICKET_TTL_SLACK_SEC:
+        raise HTTPException(status_code=400, detail="Invalid launch ticket")  # round 11: never issued this long
     return payload
 
 
 def _automation_launch_url(request: Request, ticket: str) -> str:
     base = str(request.base_url).rstrip("/")
     return f"{base}/api/it-tools/launch/{ticket}"
+
+
+def require_extension_caller(request: Request) -> None:
+    """Secret-returning extension endpoints (credential, TOTP, OTP, auth link)
+    answer only the RMW extension, never a web page (SEC-014).
+
+    Browsers always attach Origin to these POSTs: the extension's service
+    worker sends "chrome-extension://<id>", while the dashboard page, its
+    devtools console or any XSS sends the dashboard origin - so a page can no
+    longer swap the launch response's extensionTicket for the password and
+    backup codes. A request without Origin is not from a web page (tests,
+    tooling) and still has to pass the session + launch-ticket checks.
+    EXTENSION_ALLOWED_IDS (comma-separated extension ids) pins the id(s).
+    """
+    origin = (request.headers.get("origin") or "").strip().lower().rstrip("/")
+    if not origin:
+        return
+    if origin.startswith("chrome-extension://"):
+        allowed = {x.strip().lower() for x in (os.getenv("EXTENSION_ALLOWED_IDS") or "").split(",") if x.strip()}
+        if not allowed or origin[len("chrome-extension://"):] in allowed:
+            return
+    raise HTTPException(status_code=403, detail="Tool credentials are only handed to the RMW extension")
 
 
 def _extension_ticket_error() -> HTTPException:
@@ -1681,25 +1838,10 @@ OTP_HIGGSFIELD_MAX_WAIT_SEC = 60
 OTP_EMAIL_MAX_AGE_SEC = 120
 OTP_EMAIL_SCAN_LIMIT = 75
 OTP_TICKET_TTL_SEC = 600
-_otp_consumed_tickets: dict[str, float] = {}
 AUTH_LINK_MAX_WAIT_SEC = 60
 AUTH_LINK_EMAIL_MAX_AGE_SEC = 300
-_auth_link_consumed_tickets: dict[str, float] = {}
 USAGE_TRACKING_TICKET_TTL_SEC = 24 * 60 * 60
-
-
-def _cleanup_otp_tickets() -> None:
-    cutoff = time.monotonic() - OTP_TICKET_TTL_SEC
-    stale_tickets = [ticket for ticket, consumed_at in _otp_consumed_tickets.items() if consumed_at < cutoff]
-    for ticket in stale_tickets:
-        del _otp_consumed_tickets[ticket]
-
-
-def _cleanup_auth_link_tickets() -> None:
-    cutoff = time.monotonic() - OTP_TICKET_TTL_SEC
-    stale_tickets = [ticket for ticket, consumed_at in _auth_link_consumed_tickets.items() if consumed_at < cutoff]
-    for ticket in stale_tickets:
-        del _auth_link_consumed_tickets[ticket]
+# One-time OTP / auth-link use per launch ticket: utils/ticket_claims (BUG-010, round 10).
 
 
 # What a tool's OTP email looks like, for mailbox entries an admin left on the
@@ -1735,6 +1877,18 @@ def _apply_otp_tool_defaults(mailbox_entry: dict, canonical_tool_slug: str, cred
     return entry
 
 
+def _ensure_seat_and_assignment(db: Session, tool: ITPortalTool, user: User) -> None:
+    """Round 9 (SEC-B3-01): the same gate /extension/credential applies (SEC-003 /
+    SEC-009), for every sign-in factor. The OTP, magic-link and TOTP routes only
+    checked the launch ticket, so for up to its 20 minutes a user whose single
+    seat was force-released, or who was unassigned, still got a fresh login code."""
+    seat_holder_id = _single_seat_lock_holder_id(tool)
+    if seat_holder_id and seat_holder_id != user.id:
+        raise HTTPException(status_code=409, detail=f"{tool.name} is currently in use by someone else. Launch it again from the dashboard when it's free.")
+    if not _resolve_tool_credential(db, tool.id, user.id):
+        raise HTTPException(status_code=403, detail="You are not assigned to this tool.")
+
+
 def _resolve_extension_otp_mailbox(
     db: Session,
     payload: OtpRequestPayload,
@@ -1757,6 +1911,7 @@ def _resolve_extension_otp_mailbox(
         raise _extension_ticket_error()
     if int(ticket_payload.get("toolId") or 0) != tool.id:
         raise _extension_ticket_error()
+    _ensure_seat_and_assignment(db, tool, current_user)  # round 9 (SEC-B3-01)
 
     credential = _resolve_tool_credential(db, tool.id, current_user.id)
     effective_credential = _effective_credential_for_mailbox_lookup(
@@ -1778,7 +1933,9 @@ def _render_auto_login_page(tool: ITPortalTool, credential: ITPortalToolCredenti
     if not action_url:
         raise HTTPException(status_code=400, detail="Tool does not have an auto-login URL")
 
-    method = _validate_auto_login_method(auto_login.get("method"))
+    method = "POST"  # round 9 (SEC-B3-04): even a GET stored before this change submits by POST
+    if not action_url.lower().startswith("https://"):
+        raise HTTPException(status_code=400, detail="This tool's auto-login address is not https - ask an admin to update it")
     username_field = _validate_field_name(auto_login.get("usernameField"), "email", "auto_login_username_field")
     password_field = _validate_field_name(auto_login.get("passwordField"), "password", "auto_login_password_field")
     login_identifier = decrypt_secret(credential.login_identifier_encrypted) or ""
@@ -2138,6 +2295,35 @@ def _safe_credits_burned_value(
     return None
 
 
+_IST_OFFSET = timedelta(minutes=330)  # Asia/Kolkata, UTC+5:30 (no DST)
+
+
+def _ist_date(utc_naive: datetime) -> date:
+    """BUG-008 (round 10): the India-time calendar day of a naive-UTC timestamp."""
+    return (utc_naive + _IST_OFFSET).date()
+
+
+def _kling_history_owner(db: Session, *, tool_id: int, credential_id: Optional[int], at: datetime) -> tuple:
+    """BUG-007 (round 10) / round 11: (owner or None, reason) for a history-scan-only Kling job -
+    utils/credit_report/dedupe.history_job_owner, the same rule the Credit Report uses (test &
+    admin accounts don't count as starters; credited history jobs are capped)."""
+    from utils.credit_report.dedupe import history_job_owner
+
+    return history_job_owner(db, tool_id=tool_id, credential_id=credential_id, at=at)
+
+
+def _not_expected_lock_click():
+    """Usage-report filter: every event except an expected_credit_lock generate_click.
+
+    BUG-009 (round 10): written as ~and_(event_type == 'generate_click', source == ...),
+    a NULL source made the whole NOT(...) NULL in SQL, so every generate_click (and
+    any event) with no source vanished from the usage reports. Coalesce both sides."""
+    return ~and_(
+        func.coalesce(ITPortalToolUsageEvent.event_type, "") == "generate_click",
+        func.coalesce(ITPortalToolUsageEvent.source, "") == "expected_credit_lock",
+    )
+
+
 def _is_unconfirmed_expected_lock_event(event: ITPortalToolUsageEvent) -> bool:
     metadata = event.metadata_json if isinstance(event.metadata_json, dict) else {}
     return (
@@ -2151,43 +2337,10 @@ def _is_unconfirmed_expected_lock_event(event: ITPortalToolUsageEvent) -> bool:
 
 
 def _safe_usage_credits_expression():
-    return case(
-        (
-            and_(
-                ITPortalToolUsageEvent.credits_burned >= 0,
-                ITPortalToolUsageEvent.credits_burned <= MAX_REASONABLE_KLING_CREDIT_BURN,
-                or_(
-                    ITPortalToolUsageEvent.source.is_(None),
-                    ITPortalToolUsageEvent.source != "dom_balance_fallback",
-                    ITPortalToolUsageEvent.expected_credits >= 1,
-                ),
-                or_(
-                    ITPortalToolUsageEvent.source.is_(None),
-                    ITPortalToolUsageEvent.source != "expected_credit_lock",
-                    ITPortalToolUsageEvent.credits_burned <= MAX_EXPECTED_LOCK_AUTO_BURN,
-                ),
-            ),
-            ITPortalToolUsageEvent.credits_burned,
-        ),
-        (
-            and_(
-                ITPortalToolUsageEvent.expected_credits > 0,
-                ITPortalToolUsageEvent.expected_credits <= MAX_EXPECTED_LOCK_AUTO_BURN,
-                ITPortalToolUsageEvent.credits_burned > MAX_REASONABLE_KLING_CREDIT_BURN,
-            ),
-            ITPortalToolUsageEvent.expected_credits,
-        ),
-        (
-            and_(
-                ITPortalToolUsageEvent.source == "generate_intent",
-                ITPortalToolUsageEvent.expected_credits > 0,
-                ITPortalToolUsageEvent.expected_credits <= MAX_EXPECTED_LOCK_AUTO_BURN,
-                ITPortalToolUsageEvent.credits_burned.is_(None),
-            ),
-            ITPortalToolUsageEvent.expected_credits,
-        ),
-        else_=0,
-    )
+    # Round 11 (ARCH-R11-05): the shared rule - every report now counts Kling credits this way.
+    from utils.kling_metrics import safe_credits_expr
+
+    return safe_credits_expr(ITPortalToolUsageEvent)
 
 
 def _usage_event_to_safe_dict(event: ITPortalToolUsageEvent) -> dict:
@@ -2599,8 +2752,11 @@ def _normalize_usage_stage(value: Optional[str]) -> str:
 
 def _normalize_lifecycle_timestamp(value) -> Optional[int]:
     try:
-        timestamp = int(float(value))
-    except (TypeError, ValueError):
+        number = float(value)
+        if not math.isfinite(number):  # round 9 (BUG-B3-07): 'Infinity' -> OverflowError
+            return None
+        timestamp = int(number)
+    except (TypeError, ValueError, OverflowError):
         return None
     if timestamp <= 0:
         return None
@@ -2684,9 +2840,41 @@ def _is_internal_kling_preview_asset(item: dict) -> bool:
     return bool(re.search(r"(omni-stream-loading|stream-loading|loading|placeholder|empty|default|sample|example)", url, flags=re.IGNORECASE))
 
 
+MAX_MERGED_MEDIA_ASSETS = 12
+
+
+def _media_asset_keep_rank(item: dict) -> tuple:
+    """Lower = more worth keeping: outputs before inputs, Kling's own history
+    rows and API responses before things read off the page, videos first."""
+    from utils.generation_backfill import _asset_source_tier
+
+    role = f"{item.get('assetRole') or ''}".strip().lower()
+    url = f"{item.get('url') or ''}".lower()
+    asset_type = f"{item.get('assetType') or ''}".strip().lower()
+    is_video = asset_type == "video" or bool(re.search(r"\.(mp4|webm|mov|m4v)(?:[?#]|$)", url))
+    return (1 if role == "input" else 0, _asset_source_tier(item.get("source")), 0 if is_video else 1)
+
+
+def _clean_lifecycle_event(item) -> Optional[dict]:
+    """Round 9 (BUG-B3-07): lifecycle entries arrive from the client - a list as
+    capturedAt or 'Infinity' made every later merge for the job raise (500)."""
+    if not isinstance(item, dict):
+        return None
+    cleaned = dict(item)
+    for field in ("stage", "source", "transport"):
+        value = item.get(field)
+        cleaned[field] = str(value)[:64] if isinstance(value, (str, int, float)) and not isinstance(value, bool) else None
+    cleaned["capturedAt"] = _normalize_lifecycle_timestamp(item.get("capturedAt"))
+    return cleaned
+
+
 def _merge_usage_metadata(existing: Optional[dict], incoming: Optional[dict]) -> dict:
     merged = dict(existing or {})
-    existing_lifecycle_events = list(merged.get("lifecycleEvents") or [])
+    raw_events = merged.get("lifecycleEvents")
+    existing_lifecycle_events = [
+        event for event in (_clean_lifecycle_event(item) for item in (raw_events if isinstance(raw_events, list) else []))
+        if event is not None
+    ]
     incoming_lifecycle_event = None
     existing_media_assets = [
         item for item in (merged.get("mediaAssets") if isinstance(merged.get("mediaAssets"), list) else [])
@@ -2719,7 +2907,14 @@ def _merge_usage_metadata(existing: Optional[dict], incoming: Optional[dict]) ->
                 assets_by_key[key] = replacement
 
         assets = [assets_by_key[key] for key in order if key in assets_by_key]
-        return assets[:12]
+        if len(assets) <= MAX_MERGED_MEDIA_ASSETS:
+            return assets
+        # Over the cap, keep the most useful ones, not merely the first to
+        # arrive: a card that had already collected page images (thumbnails,
+        # cover frames) used to drop the job's real video when Kling's
+        # history row finally reported it. Kept in arrival order.
+        keep = set(sorted(range(len(assets)), key=lambda i: (_media_asset_keep_rank(assets[i]), i))[:MAX_MERGED_MEDIA_ASSETS])
+        return [asset for i, asset in enumerate(assets) if i in keep]
 
     for key, value in (incoming or {}).items():
         # A history row that only knows a job's work id sends klingTaskId ""
@@ -2728,8 +2923,10 @@ def _merge_usage_metadata(existing: Optional[dict], incoming: Optional[dict]) ->
         if (value is None or value == "" or value == [] or value == {}) and merged.get(key) not in (None, "", [], {}):
             continue
         if key == "lifecycleEvent" and isinstance(value, dict):
-            incoming_lifecycle_event = value
+            incoming_lifecycle_event = _clean_lifecycle_event(value)
             continue
+        if key in ("lifecycleEvents", "lifecycleTimings"):
+            continue  # round 9 (BUG-B3-07): server-built from lifecycleEvent - never copied from the client
         if key == "mediaAssets":
             if isinstance(value, list) and value:
                 merged_media_assets = merge_media_assets(value)
@@ -2770,7 +2967,8 @@ def _merge_usage_metadata(existing: Optional[dict], incoming: Optional[dict]) ->
 
 def _resolve_usage_event_user_by_id(db: Session, user_id: int) -> User:
     user = db.query(User).filter(User.id == int(user_id)).first()
-    if not user or user.is_deleted:
+    # Round 9 (SEC-B3-06): a deactivated person's still-valid tickets stop working too.
+    if not user or user.is_deleted or not user.is_active:
         raise _usage_tracking_ticket_error()
     return user
 
@@ -2832,6 +3030,10 @@ def _resolve_user_from_extension_ticket(
     return user, ticket_payload
 
 
+# Round 11 (BUG-R11-B3-05): a Kling history timestamp older than 2015 is not a real generation time.
+_KLING_OCCURRED_AT_MIN_MS = 1420070400000
+
+
 def _resolve_usage_event_actor(
     *,
     request: Request,
@@ -2864,6 +3066,12 @@ def _resolve_usage_event_actor(
         return ticket_user
 
     if session_user:
+        # Round 11 (SEC-R11-B4-08): the session alone used to be enough, so any employee could
+        # file capture events (generations, credits, task / client links) for a tool they are
+        # not assigned to. Tickets are only issued at launch to assigned users
+        # (_resolve_tool_credential); the session path now needs the same assignment - or admin.
+        if not getattr(session_user, "is_admin", False) and _resolve_tool_credential(db, tool.id, session_user.id) is None:
+            raise HTTPException(status_code=403, detail="You are not assigned to this tool.")
         return session_user
 
     raise _usage_tracking_ticket_error()
@@ -2945,7 +3153,7 @@ def list_single_seat_status(
     holder_ids = {_single_seat_lock_holder_id(tool) for tool in tools} - {None}
     holders_by_id = {}
     if holder_ids:
-        holders_by_id = {u.id: u for u in db.query(User).filter(User.id.in_(holder_ids)).all()}
+        holders_by_id = {u.id: u for u in db.query(User).options(defer(User.avatar)).filter(User.id.in_(holder_ids)).all()}
 
     statuses = []
     for tool in tools:
@@ -3079,7 +3287,34 @@ def delete_tool(
     return {"success": True}
 
 
-@router.post("/extension/credential")
+class ExtensionTicketVerifyPayload(BaseModel):
+    extension_ticket: str = Field(..., min_length=10, max_length=4000)
+    tool_slug: Optional[str] = Field(None, max_length=140)
+
+
+@router.post("/extension/ticket/verify", dependencies=[Depends(require_extension_caller)])
+def verify_extension_ticket(payload: ExtensionTicketVerifyPayload, db: Session = Depends(get_operational_db)):
+    """Round 11 (SEC-R11-E-01): the extension asks this BEFORE it activates a launch from a
+    ticket it found in a tool URL (and wipes the Google / tool sessions for it). Locally it can
+    only decode the payload - any website could forge one and trigger that wipe. Here the
+    signature, the server-clock expiry, the kind and the tool are checked. Returns no secret."""
+    ticket_payload = _decode_ticket(payload.extension_ticket)          # 400 forged / 410 expired
+    if ticket_payload.get("kind") != "extension_autofill":
+        raise _extension_ticket_error()
+    tool = (db.query(ITPortalTool)
+            .filter(ITPortalTool.id == int(ticket_payload.get("toolId") or 0), ITPortalTool.is_active == True)  # noqa: E712
+            .first())
+    if tool is None:
+        raise _extension_ticket_error()
+    requested = _canonical_tool_slug(payload.tool_slug or "")
+    tool_slug = _canonical_tool_slug_for_tool(tool)
+    if requested and requested != "tool" and requested != tool_slug:
+        raise _extension_ticket_error()
+    return {"success": True, "valid": True, "toolSlug": tool_slug, "exp": int(ticket_payload.get("exp") or 0),
+            "iat": int(ticket_payload.get("iat") or 0)}
+
+
+@router.post("/extension/credential", dependencies=[Depends(require_extension_caller)])
 def get_extension_credential(
     payload: ExtensionCredentialPayload,
     current_user: User = Depends(get_current_user_with_workplace_tools_access),
@@ -3091,23 +3326,40 @@ def get_extension_credential(
     if not _tool_uses_extension_autofill(tool, allow_automation=True):
         raise HTTPException(status_code=400, detail="Tool is not configured for extension auto-fill")
 
-    if payload.extension_ticket:
-        ticket_payload = _decode_ticket(payload.extension_ticket)
-        if ticket_payload.get("kind") != "extension_autofill":
-            raise _extension_ticket_error()
-        if int(ticket_payload.get("userId") or 0) != current_user.id:
-            raise _extension_ticket_error()
-        if int(ticket_payload.get("toolId") or 0) != tool.id:
-            raise _extension_ticket_error()
+    # The launch ticket is mandatory (SEC-003): without it any assigned user
+    # could pull the decrypted password + backup codes straight from this
+    # endpoint, skipping the dashboard launch and the single-seat lock. The
+    # extension already refuses to ask without one (background-main.js).
+    if not payload.extension_ticket:
+        raise _extension_ticket_error()
+    ticket_payload = _decode_ticket(payload.extension_ticket)
+    if ticket_payload.get("kind") != "extension_autofill":
+        raise _extension_ticket_error()
+    if int(ticket_payload.get("userId") or 0) != current_user.id:
+        raise _extension_ticket_error()
+    if int(ticket_payload.get("toolId") or 0) != tool.id:
+        raise _extension_ticket_error()
 
-    credential = _resolve_usage_event_credential(
-        db,
-        tool_id=tool.id,
-        user_id=current_user.id,
-        explicit_credential_id=payload.credential_id,
-    )
+    # SEC-003: a single-seat tool's password goes only to the person holding
+    # the seat now (the dashboard launch takes it). Before, a valid ticket from
+    # an earlier launch still fetched it while someone else held the seat.
+    seat_holder_id = _single_seat_lock_holder_id(tool)
+    if seat_holder_id and seat_holder_id != current_user.id:
+        raise HTTPException(status_code=409, detail=f"{tool.name} is currently in use by someone else. Launch it again from the dashboard when it's free.")
+
+    # Only ever the credential assigned to THIS user (SEC-009). A
+    # client-supplied credential_id is accepted only when it names that same
+    # credential (continuation launches send it); any other id is refused
+    # instead of being decrypted.
+    credential = _resolve_tool_credential(db, tool.id, current_user.id)
     if not credential:
         raise HTTPException(status_code=403, detail="You are not assigned to this tool.")
+    explicit_credential_id = int(payload.credential_id or 0)
+    if explicit_credential_id > 0:
+        own_record = _latest_user_credential_record(db, tool.id, current_user.id)
+        allowed_ids = {credential.id, credential.linked_credential_id, own_record.id if own_record else None}
+        if explicit_credential_id not in allowed_ids:
+            raise HTTPException(status_code=403, detail="This credential is not assigned to you.")
 
     canonical_tool_slug = _canonical_tool_slug_for_tool(tool)
     login_method = _normalize_credential_login_method(canonical_tool_slug, credential.login_method)
@@ -3403,6 +3655,33 @@ class KlingTradeCreditsPayload(ExtensionCredentialPayload):
     rows: List[KlingTradeRowPayload] = Field(default_factory=list, max_length=200)
 
 
+def _kling_ledger_permission(db: Session, tool, user):
+    """Round 9 (SEC-B3-08): Kling's Credit Details ledger belongs to the Kling
+    account the browser is signed in to. Any workplace-tools user could post
+    made-up rows and rewrite (and lock as "ledger confirmed") the credits of any
+    Kling generation in the company. Now a generation is only corrected when its
+    account is one this person may update (launched from the dashboard in the
+    last 24 h / same login / admin - tool_subscription_router._may_update), or,
+    with no account recorded, when it is their own generation."""
+    from routers.tool_subscription_router import _may_update  # lazy: that module imports this one
+
+    if has_any_role(user, {"admin"}):
+        return None  # admins: every generation
+    decided: dict = {}
+
+    def allowed(record, event) -> bool:
+        credential_id = getattr(event, "credential_id", None)
+        if not credential_id:
+            owner = getattr(record, "owner_user_id", None) or getattr(event, "user_id", None)
+            return owner == user.id
+        if credential_id not in decided:
+            credential = db.get(ITPortalToolCredential, credential_id)
+            decided[credential_id] = bool(credential) and _may_update(db, user=user, tool_id=tool.id, credential=credential)
+        return decided[credential_id]
+
+    return allowed
+
+
 @router.post("/extension/kling/trade-credits")
 def sync_kling_trade_credits(
     payload: KlingTradeCreditsPayload,
@@ -3428,24 +3707,47 @@ def sync_kling_trade_credits(
     enforce_workplace_tools_access(current_user, db)
     summary = apply_kling_trade_rows(
         db, [row.model_dump() for row in payload.rows], actor_id=current_user.id, tool_id=tool.id,
+        may_update=_kling_ledger_permission(db, tool, current_user),
     )
     db.commit()
     return {"success": True, **summary}
 
 
 def _store_reported_balance(db: Session, *, tool: ITPortalTool, user: User, explicit_credential_id,
-                            parsed: dict, scope: str) -> dict:
+                            parsed: dict, scope: str, server_matched: bool = False) -> dict:
     """Store a tool's own reported balance against the right company account
     (one tool has many accounts) - see utils/tool_balance.resolve_balance_account
-    for the order - and answer the extension."""
+    for the order - and answer the extension.
+
+    server_matched=True: explicit_credential_id is the company account the
+    server itself matched from the signed-in login (Flow / Epidemic Sound /
+    Suno), so it is used as is. A client-sent credential_id is only ever
+    honoured when it is the caller's own credential (FIX1-02)."""
     from utils.tool_balance import record_tool_balance, resolve_balance_account, serialize_snapshot
+
+    trusted_id = int(explicit_credential_id or 0) if server_matched else 0
+
+    def _lookup(credential_id):
+        if trusted_id and int(credential_id or 0) == trusted_id:
+            return _credential_for_tool_by_id(db, tool.id, trusted_id)
+        return _resolve_usage_event_credential(db, tool_id=tool.id, user_id=user.id, explicit_credential_id=credential_id)
 
     credential, resolution = resolve_balance_account(
         db, tool_id=tool.id, user_id=user.id, explicit_credential_id=explicit_credential_id,
         external_account_id=parsed.get("externalAccountId"),
-        fallback=lambda credential_id: _resolve_usage_event_credential(
-            db, tool_id=tool.id, user_id=user.id, explicit_credential_id=credential_id),
+        fallback=_lookup,
     )
+    # Fix-check (round 9, SEC-B3-02): an account found from the client-sent
+    # provider account id (Suno user id, Freepik wallet, HeyGen workspace ...) is
+    # a second way to name any company account - same rule as the login path.
+    # Allowed only under the same rule as a client-sent credential_id (SEC-062):
+    # the caller's own credential (or the company account it is linked to), or
+    # one they launched from the dashboard in the last 24 h.
+    if credential is not None and resolution == "account" and not trusted_id:
+        own = _resolve_usage_event_credential(db, tool_id=tool.id, user_id=user.id, explicit_credential_id=credential.id)
+        own_ids = {getattr(own, "id", None), getattr(own, "linked_credential_id", None)} - {None}
+        if credential.id not in own_ids:
+            return {"success": True, "changed": False, "skipped": BALANCE_ACCOUNT_SKIPPED}
     snapshot, changed = record_tool_balance(
         db, tool_id=tool.id, credential=credential, resolution=resolution,
         scope=scope, parsed=parsed, user_id=user.id,
@@ -3504,15 +3806,69 @@ class FlowBalancePayload(ExtensionCredentialPayload):
 
 
 def _flow_account_for_login(db: Session, tool_id: int, login: str) -> Optional[ITPortalToolCredential]:
-    """The company Flow account whose stored Google login is `login`."""
-    for credential in _list_active_company_credential_records(db, tool_id):
+    """The company account (Flow / Suno / Epidemic Sound / subscriptions) whose stored
+    login is `login`.
+
+    PERF-008 (round 10): found by the indexed keyed login hash, confirmed with ONE decrypt.
+    It used to decrypt every company credential of the tool on every page load. Rows with
+    no hash yet (made before round 10) or one from an older key are decrypted once here
+    and their hash is filled in, so the slow path disappears as the data heals."""
+    from utils.login_hash import current_kid, login_hash
+
+    wanted = login_hash(login)
+    kid = current_kid()
+    candidates = _list_active_company_credential_records(db, tool_id)
+    for credential in candidates:
+        if wanted and credential.login_hash == wanted and credential.login_hash_kid == kid:
+            try:
+                stored = decrypt_secret(credential.login_identifier_encrypted)
+            except RuntimeError:
+                continue
+            if stored and _normalize_login_identifier(stored) == login:
+                return credential
+    for credential in candidates:
+        if credential.login_hash and credential.login_hash_kid == kid:
+            continue  # hashed with the current key and not a match - no decrypt needed
         try:
             stored = decrypt_secret(credential.login_identifier_encrypted)
         except RuntimeError:
             continue
+        # Round 11 (BUG-R11-B3-02): written with a plain UPDATE that keeps updated_at - setting the
+        # attributes let the ORM's onupdate stamp "now" on every repaired credential, reordering
+        # the "latest" credential lists and showing a false "updated" time.
+        new_hash = login_hash(stored)
+        new_kid = kid if new_hash else None
+        db.query(ITPortalToolCredential).filter(ITPortalToolCredential.id == credential.id).update(
+            {ITPortalToolCredential.login_hash: new_hash, ITPortalToolCredential.login_hash_kid: new_kid,
+             ITPortalToolCredential.updated_at: ITPortalToolCredential.updated_at},
+            synchronize_session=False,
+        )
+        set_committed_value(credential, "login_hash", new_hash)
+        set_committed_value(credential, "login_hash_kid", new_kid)
         if stored and _normalize_login_identifier(stored) == login:
             return credential
     return None
+
+
+# Round 9 (SEC-B3-02): one answer for "not a company account" and "not an account
+# you are using" - the old distinct reply told any employee which emails are
+# company accounts.
+BALANCE_ACCOUNT_SKIPPED = "Signed-in login is not a company account you launched from the dashboard"
+
+
+def _balance_account_for_login(db: Session, tool, user, login: str) -> Optional[ITPortalToolCredential]:
+    """Round 9 (SEC-B3-02, finishes SEC-025): the company account whose login the
+    browser reports may only have its balance written by someone actually using
+    it - launched from the dashboard in the last 24 h (or sharing that login) -
+    or an admin. Any workplace-tools user could overwrite any company account's
+    Flow / Suno / Epidemic Sound balance by naming its login email. Same rule as
+    the subscription routes (tool_subscription_router._may_update)."""
+    matched = _flow_account_for_login(db, tool.id, login)
+    if matched is None:
+        return None
+    from routers.tool_subscription_router import _may_update  # lazy: that module imports this one
+
+    return matched if _may_update(db, user=user, tool_id=tool.id, credential=matched) else None
 
 
 @router.post("/extension/flow/balance")
@@ -3551,12 +3907,12 @@ def report_flow_balance(
     # account launched from the dashboard: Flow can be switched to another
     # Google profile after launch.
     if login:
-        matched = _flow_account_for_login(db, tool.id, login)
+        matched = _balance_account_for_login(db, tool, current_user, login)
         if matched is None:
-            return {"success": True, "changed": False, "skipped": "Signed-in Google account is not a company Flow account"}
+            return {"success": True, "changed": False, "skipped": BALANCE_ACCOUNT_SKIPPED}
         explicit_credential_id = matched.id
     return _store_reported_balance(db, tool=tool, user=current_user, explicit_credential_id=explicit_credential_id,
-                                   parsed=parsed, scope="ACCOUNT")
+                                   parsed=parsed, scope="ACCOUNT", server_matched=bool(login))
 
 
 ELEVENLABS_TOOL_SLUGS = {"elevenlabs", "eleven-labs", "eleven-lab"}
@@ -3805,10 +4161,10 @@ def report_extension_usage_event(
             occurred_at_ms = float(raw_occurred_at)
         except (TypeError, ValueError):
             occurred_at_ms = 0
-        if occurred_at_ms > 0:
-            candidate_dt = datetime.utcfromtimestamp(occurred_at_ms / 1000)
-            if datetime(2015, 1, 1) <= candidate_dt <= datetime.utcnow():
-                historical_occurred_at = candidate_dt
+        # Round 11 (BUG-R11-B3-05): range-check the NUMBER first - 'Infinity' / 1e20 / 1e300 made
+        # utcfromtimestamp raise (OverflowError / OSError) before the date check -> 500.
+        if math.isfinite(occurred_at_ms) and _KLING_OCCURRED_AT_MIN_MS <= occurred_at_ms <= time.time() * 1000:
+            historical_occurred_at = datetime.utcfromtimestamp(occurred_at_ms / 1000)
     if (
         normalized_event_type == "generate_click"
         and f"{source or ''}".strip().lower() == "generate_intent"
@@ -3905,6 +4261,16 @@ def report_extension_usage_event(
             raise HTTPException(status_code=404, detail="Usage event not found")
         dedupe_match_reason = "explicit_event_id"
     else:
+        # BUG-001: the lookup below and the insert further down were a plain
+        # check-then-insert, so two concurrent or retried POSTs for the same
+        # job both inserted (double-counted credits; the root cause behind
+        # merge_duplicate_kling_usage_events.py). Serialize them per
+        # (tool, account, job) for the rest of this transaction.
+        xact_lock(
+            db, "usage-event", tool.id,
+            credential.id if credential else f"user-{current_user.id}",
+            generation_id or external_event_id or request_id or fingerprint or "",
+        )
         stable_dedupe_filters = []
         if generation_id:
             stable_dedupe_filters.append(ITPortalToolUsageEvent.generation_id == generation_id)
@@ -4037,7 +4403,98 @@ def report_extension_usage_event(
             if usage_event:
                 dedupe_match_reason = "generate_click_time_window"
 
-    if usage_event:
+    # Round 9 (SEC-B3-05): a match on the provider's ids alone could belong to
+    # ANOTHER person - e.g. a replayed colleague's generation id - and the report
+    # then overwrote that event's prompt, labels, task/client link and credential,
+    # and could take its ownership. For another person's event:
+    #   * reporter on the event's account, or the event has no account yet (a
+    #     history scan recorded it first): the normal merge + ownership rules;
+    #   * reporter on a DIFFERENT account: only recorded as a duplicate reporter;
+    #   * reporter with no account (e.g. a history scan): only the lifecycle -
+    #     status, an earlier event date, credits by the usual source ranking -
+    #     never prompt, labels, task/client link, account or owner.
+    other_persons_event = bool(usage_event) and usage_event.user_id != current_user.id
+    full_merge_allowed = credential is not None and (
+        usage_event is None or usage_event.credential_id is None or usage_event.credential_id == credential.id
+    )
+    foreign_match = other_persons_event and not full_merge_allowed and credential is not None
+    lifecycle_only = other_persons_event and credential is None
+    if usage_event and foreign_match:
+        foreign_meta = dict(usage_event.metadata_json) if isinstance(usage_event.metadata_json, dict) else {}
+        reporters = [item for item in list(foreign_meta.get("duplicateReporters") or []) if isinstance(item, dict)]
+        reporter = {
+            "userId": current_user.id,
+            "credentialId": credential.id if credential else None,
+            "reportedAt": _serialize_utc_datetime(datetime.utcnow()),
+            "source": source,
+            "generationId": generation_id,
+            "requestId": request_id,
+            "externalEventId": external_event_id,
+            "foreignAccount": True,
+        }
+        key = (current_user.id, generation_id, request_id, external_event_id)
+        if key not in {(i.get("userId"), i.get("generationId"), i.get("requestId"), i.get("externalEventId")) for i in reporters}:
+            reporters.append(reporter)
+        foreign_meta["duplicateReporters"] = reporters[-20:]
+        foreign_meta["duplicateReporterCount"] = len(foreign_meta["duplicateReporters"])
+        foreign_meta["lastDedupeDecision"] = {
+            "decision": "ignored_foreign_reporter",
+            "reason": dedupe_match_reason,
+            "reporterUserId": current_user.id,
+            "updatedAt": _serialize_utc_datetime(datetime.utcnow()),
+        }
+        usage_event.metadata_json = foreign_meta
+        action_name = "tool_usage_duplicate_ignored"
+    elif usage_event and lifecycle_only:
+        lifecycle_meta = dict(usage_event.metadata_json) if isinstance(usage_event.metadata_json, dict) else {}
+        reporters = [item for item in list(lifecycle_meta.get("duplicateReporters") or []) if isinstance(item, dict)]
+        key = (current_user.id, generation_id, request_id, external_event_id)
+        if key not in {(i.get("userId"), i.get("generationId"), i.get("requestId"), i.get("externalEventId")) for i in reporters}:
+            reporters.append({
+                "userId": current_user.id,
+                "credentialId": None,
+                "reportedAt": _serialize_utc_datetime(datetime.utcnow()),
+                "source": source,
+                "generationId": generation_id,
+                "requestId": request_id,
+                "externalEventId": external_event_id,
+                "lifecycleOnly": True,
+            })
+        lifecycle_meta["duplicateReporters"] = reporters[-20:]
+        lifecycle_meta["duplicateReporterCount"] = len(lifecycle_meta["duplicateReporters"])
+        lifecycle_meta["crossUserDuplicate"] = True
+        existing_credit_source = lifecycle_meta.get(KLING_BILLED_METADATA_KEY) or usage_event.source
+        final_status = _choose_usage_status(usage_event.status, normalized_status)
+        final_credits_burned = _choose_usage_credits_burned(
+            usage_event.credits_burned, credits_burned, existing_credit_source, source,
+            usage_event.confidence, confidence,
+        )
+        if is_ledger_confirmed(usage_event) and usage_event.credits_burned is not None:
+            final_credits_burned = usage_event.credits_burned
+        normalized_incoming_source = f"{source or ''}".strip().lower()
+        if (
+            normalized_incoming_source in KLING_BILLED_CREDIT_SOURCES
+            and credits_burned is not None
+            and final_credits_burned == credits_burned
+        ):
+            lifecycle_meta[KLING_BILLED_METADATA_KEY] = normalized_incoming_source
+        # BUG-008 (round 10): the India-time day - a UTC .date() put 00:00-05:30 IST
+        # generations on the previous day, and being "earlier" it overwrote the
+        # extension's correct IST event_date.
+        incoming_event_date = _ist_date(historical_occurred_at) if historical_occurred_at else parsed_event_date
+        if incoming_event_date and (usage_event.event_date is None or incoming_event_date < usage_event.event_date):
+            usage_event.event_date = incoming_event_date
+        usage_event.status = final_status
+        usage_event.credits_burned = final_credits_burned
+        lifecycle_meta["lastDedupeDecision"] = {
+            "decision": "lifecycle_only",
+            "reason": dedupe_match_reason,
+            "reporterUserId": current_user.id,
+            "updatedAt": _serialize_utc_datetime(datetime.utcnow()),
+        }
+        usage_event.metadata_json = lifecycle_meta
+        action_name = "tool_usage_updated"
+    elif usage_event:
         if usage_event.user_id != current_user.id:
             existing_metadata = usage_event.metadata_json if isinstance(usage_event.metadata_json, dict) else {}
             duplicate_reporters = [
@@ -4148,7 +4605,10 @@ def report_extension_usage_event(
         # -- doing so is exactly what made July-16 generations leak into a July-22
         # export and inflate that day's credits. historical_occurred_at, when
         # present, is the true generation time and always wins.
-        incoming_event_date = historical_occurred_at.date() if historical_occurred_at else parsed_event_date
+        # BUG-008 (round 10): the India-time day - a UTC .date() put 00:00-05:30 IST
+        # generations on the previous day, and being "earlier" it overwrote the
+        # extension's correct IST event_date.
+        incoming_event_date = _ist_date(historical_occurred_at) if historical_occurred_at else parsed_event_date
         if incoming_event_date and (usage_event.event_date is None or incoming_event_date < usage_event.event_date):
             usage_event.event_date = incoming_event_date
         usage_event.model_label = (payload.model_label or "").strip() or usage_event.model_label
@@ -4185,7 +4645,7 @@ def report_extension_usage_event(
             # would silently keep the original (wrong) discovery-time stamp.
             usage_event.created_at = historical_occurred_at
             # (event_date was already anchored to the earliest occurrence above,
-            # with historical_occurred_at.date() taking precedence.)
+            # with the IST day of historical_occurred_at taking precedence.)
         usage_event.metadata_json = _merge_usage_metadata(usage_event.metadata_json, merged_metadata)
         usage_event.metadata_json["lastDedupeDecision"] = {
             "decision": "update",
@@ -4209,17 +4669,34 @@ def report_extension_usage_event(
             "internalGenerationId": internal_generation_id,
             "createdAt": _serialize_utc_datetime(datetime.utcnow()),
         }
+        event_owner_id = current_user.id
+        if source == KLING_HISTORY_DISCOVERY_SOURCE and (tool.slug or "").strip().lower() in {"kling", "kling-ai", "klingai"}:
+            # BUG-007 (round 10): a job seen only by a history scan was credited to whoever's
+            # browser listed it. Credit the one person who starts jobs on this account (the
+            # Credit Report's rule); otherwise keep the scanner but say the owner is unknown.
+            # A later click for the same job still takes it over (the dedupe path above).
+            starter, owner_reason = _kling_history_owner(
+                db, tool_id=tool.id, credential_id=credential.id if credential else None,
+                at=historical_occurred_at or datetime.utcnow())
+            merged_metadata["discoveredByUserId"] = current_user.id
+            if starter is not None:
+                event_owner_id = starter
+                merged_metadata["ownerSource"] = "sole_account_starter"
+            else:
+                merged_metadata["ownerUncertain"] = True
+                merged_metadata["ownerUncertainReason"] = owner_reason  # round 11 (e.g. history_cap)
         usage_event = ITPortalToolUsageEvent(
             tool_id=tool.id,
             credential_id=credential.id if credential else None,
-            user_id=current_user.id,
+            user_id=event_owner_id,
             event_type=normalized_event_type,
             # For history-discovered events, key event_date off the real
             # generation time (historical_occurred_at) so it matches created_at;
             # otherwise the discovery day would misattribute credits to the wrong
             # date in the usage-report export and daily aggregates.
+            # BUG-008 (round 10): India-time days, like the extension's own event_date.
             event_date=parsed_event_date
-            or (historical_occurred_at.date() if historical_occurred_at else datetime.utcnow().date()),
+            or _ist_date(historical_occurred_at or datetime.utcnow()),
             status=normalized_status,
             model_label=(payload.model_label or "").strip() or None,
             duration_label=(payload.duration_label or "").strip() or None,
@@ -4271,7 +4748,7 @@ def report_extension_usage_event(
             "requestId": request_id,
             "fingerprint": fingerprint,
             "eventId": usage_event.id,
-            "decision": "update" if action_name == "tool_usage_updated" else "create",
+            "decision": {"tool_usage_updated": "update", "tool_usage_duplicate_ignored": "duplicate_ignored"}.get(action_name, "create"),
             "dedupeMatchReason": dedupe_match_reason,
             "internalGenerationId": internal_generation_id,
             "generationRecordSync": generation_record_sync.to_dict() if generation_record_sync else None,
@@ -4280,11 +4757,18 @@ def report_extension_usage_event(
     db.commit()
     db.refresh(usage_event)
 
+    decision = {"tool_usage_updated": "update", "tool_usage_duplicate_ignored": "duplicate_ignored"}.get(action_name, "create")
+    if action_name == "tool_usage_duplicate_ignored":
+        # Another person's event on another account: the reporter only gets its id.
+        event_out = {"id": usage_event.id, "toolId": usage_event.tool_id, "eventType": usage_event.event_type,
+                     "status": usage_event.status}
+    else:
+        event_out = _usage_event_to_safe_dict(usage_event)
     return {
         "success": True,
-        "event": _usage_event_to_safe_dict(usage_event),
+        "event": event_out,
         "dedupeDecision": {
-            "decision": "update" if action_name == "tool_usage_updated" else "create",
+            "decision": decision,
             "reason": dedupe_match_reason,
             "eventId": usage_event.id,
             "internalGenerationId": internal_generation_id,
@@ -4292,13 +4776,14 @@ def report_extension_usage_event(
     }
 
 
-@router.post("/extension/otp-baseline")
+@router.post("/extension/otp-baseline", dependencies=[Depends(require_extension_caller)])
 async def get_extension_otp_baseline(
     payload: OtpRequestPayload,
     current_user: User = Depends(get_current_user_with_workplace_tools_access),
     db: Session = Depends(get_operational_db),
 ):
-    _tool, mailbox_entry = _resolve_extension_otp_mailbox(db, payload, current_user)
+    # DB work runs in the threadpool, never on the event loop (BUG-003 / CHK-004).
+    _tool, mailbox_entry = await run_in_threadpool(_resolve_extension_otp_mailbox, db, payload, current_user)
 
     app_password = decrypt_secret(mailbox_entry.get("app_password_encrypted"))
     if not app_password:
@@ -4315,7 +4800,7 @@ async def get_extension_otp_baseline(
     db.close()
 
     try:
-        latest_uid = await asyncio.to_thread(
+        latest_uid = await run_imap(
             latest_otp_uid_from_gmail,
             mailbox_entry["email_address"],
             app_password,
@@ -4323,7 +4808,11 @@ async def get_extension_otp_baseline(
             mailbox_entry.get("otp_subject_pattern"),
             OTP_EMAIL_MAX_AGE_SEC,
         )
+    except MailboxBusy as exc:
+        raise _mailbox_busy() from exc
     except imaplib.IMAP4.error as exc:
+        if is_too_many_connections(exc):
+            raise _mailbox_busy() from exc
         raise HTTPException(
             status_code=502,
             detail=f"Mailbox login failed for {mailbox_entry['email_address']}. Update the Gmail app password or enable IMAP. ({exc})",
@@ -4334,17 +4823,26 @@ async def get_extension_otp_baseline(
     return {"success": True, "latestUid": latest_uid}
 
 
-@router.post("/extension/otp")
+def _mailbox_busy() -> HTTPException:
+    """Round 11 (CHK-R11-A-01): too many sign-ins on this mailbox at once (ours or Gmail's own
+    limit) - a retry, not 'update the app password'."""
+    return HTTPException(status_code=503, detail="The sign-in mailbox is busy with other launches. Try again in a few seconds.",
+                         headers={"Retry-After": "5"})
+
+
+@router.post("/extension/otp", dependencies=[Depends(require_extension_caller)])
 async def get_extension_otp(
     payload: OtpRequestPayload,
     current_user: User = Depends(get_current_user_with_workplace_tools_access),
     db: Session = Depends(get_operational_db),
 ):
     extension_ticket = (payload.extension_ticket or "").strip()
-    tool, mailbox_entry = _resolve_extension_otp_mailbox(db, payload, current_user)
+    # DB work runs in the threadpool, never on the event loop (BUG-003 / CHK-004).
+    tool, mailbox_entry = await run_in_threadpool(_resolve_extension_otp_mailbox, db, payload, current_user)
 
-    _cleanup_otp_tickets()
-    if extension_ticket in _otp_consumed_tickets:
+    # BUG-010 (round 10): the one-time guard lives in the database (all workers, survives
+    # restarts). Quick check here; the atomic claim happens once the code is found.
+    if await run_in_threadpool(ticket_used, db, "otp", extension_ticket):
         raise HTTPException(
             status_code=409,
             detail="OTP already fetched for this launch session. Launch the tool again from the dashboard.",
@@ -4375,7 +4873,10 @@ async def get_extension_otp(
     # floor a tool whose script sends no start time (ChatGPT) took the newest
     # code in the inbox - on a shared login, often an earlier person's
     # already-used one. The ticket's iat is server time; 10s of slack.
-    launch_iat = int(_decode_ticket(extension_ticket).get("iat") or 0)
+    # Round 11 (BUG-R11-B3-07): the ticket is decoded ONCE, before the poll - re-decoding it after
+    # an up-to-60 s poll turned a ticket that expired meanwhile into a 410 and threw the found code away.
+    launch_ticket = _decode_ticket(extension_ticket)
+    launch_iat = int(launch_ticket.get("iat") or 0)
     if launch_iat:
         launch_floor_dt = datetime.fromtimestamp(max(0, launch_iat - 10), tz=timezone.utc)
         otp_not_before_dt = max(otp_not_before_dt, launch_floor_dt) if otp_not_before_dt else launch_floor_dt
@@ -4394,7 +4895,7 @@ async def get_extension_otp(
     db.close()
 
     try:
-        otp = await asyncio.to_thread(
+        otp = await run_imap(
             fetch_otp_from_gmail,
             mailbox_entry["email_address"],
             app_password,
@@ -4410,7 +4911,11 @@ async def get_extension_otp(
             otp_recipient=mailbox_entry.get("otp_recipient"),
         )
         last_fetch_error = None
+    except MailboxBusy as exc:
+        raise _mailbox_busy() from exc
     except imaplib.IMAP4.error as exc:
+        if is_too_many_connections(exc):
+            raise _mailbox_busy() from exc
         raise HTTPException(
             status_code=502,
             detail=f"Mailbox login failed for {mailbox_entry['email_address']}. Update the Gmail app password or enable IMAP. ({exc})",
@@ -4435,31 +4940,42 @@ async def get_extension_otp(
             ),
         )
 
-    _otp_consumed_tickets[extension_ticket] = time.monotonic()
-    _add_audit(
-        db,
-        actor_id=current_user.id,
-        # Captured before db.close() above - `tool` is detached by now, so read
-        # the plain int rather than touching the instance again.
-        tool_id=tool_id,
-        action="extension_otp_fetched",
-        details={
-            "hostname": _normalize_hostname(payload.hostname or payload.page_url),
-            "mailbox": mailbox_entry["email_address"],
-        },
-    )
-    db.commit()
+    otp_exp = int(launch_ticket.get("exp") or 0) or None
+    if not await run_in_threadpool(claim_ticket, db, "otp", extension_ticket, user_id=current_user.id, exp_epoch=otp_exp):
+        # Another request with this ticket (any worker) got the code first.
+        raise HTTPException(
+            status_code=409,
+            detail="OTP already fetched for this launch session. Launch the tool again from the dashboard.",
+        )
+
+    def _record_otp_audit():
+        _add_audit(
+            db,
+            actor_id=current_user.id,
+            # Captured before db.close() above - `tool` is detached by now, so read
+            # the plain int rather than touching the instance again.
+            tool_id=tool_id,
+            action="extension_otp_fetched",
+            details={
+                "hostname": _normalize_hostname(payload.hostname or payload.page_url),
+                "mailbox": mailbox_entry["email_address"],
+            },
+        )
+        db.commit()
+
+    await run_in_threadpool(_record_otp_audit)
 
     return {"success": True, "otp": otp}
 
 
-@router.post("/extension/auth-link")
+@router.post("/extension/auth-link", dependencies=[Depends(require_extension_caller)])
 async def get_extension_auth_link(
     payload: OtpRequestPayload,
     current_user: User = Depends(get_current_user_with_workplace_tools_access),
     db: Session = Depends(get_operational_db),
 ):
-    tool = _find_extension_tool(db, payload)
+    # DB work runs in the threadpool, never on the event loop (BUG-003 / CHK-004).
+    tool = await run_in_threadpool(_find_extension_tool, db, payload)
     if not tool:
         raise HTTPException(status_code=404, detail="No matching tool found for this page")
     if not _tool_uses_extension_autofill(tool):
@@ -4477,35 +4993,42 @@ async def get_extension_auth_link(
     if int(ticket_payload.get("toolId") or 0) != tool.id:
         raise _extension_ticket_error()
 
-    _cleanup_auth_link_tickets()
-    if extension_ticket in _auth_link_consumed_tickets:
+    if await run_in_threadpool(ticket_used, db, "auth_link", extension_ticket):  # BUG-010 (round 10)
         raise HTTPException(
             status_code=409,
             detail="Auth link already fetched for this launch session. Launch the tool again from the dashboard.",
         )
 
-    credential = _resolve_tool_credential(db, tool.id, current_user.id)
-    effective_credential = _effective_credential_for_mailbox_lookup(
-        db,
-        credential,
-        canonical_tool_slug=_canonical_tool_slug_for_tool(tool),
-    )
-    credential_email = decrypt_secret(effective_credential.login_identifier_encrypted) if effective_credential else ""
-    mailbox = db.query(ITPortalToolMailbox).filter(ITPortalToolMailbox.tool_id == tool.id).first()
+    def _load_auth_link_mailbox():
+        _ensure_seat_and_assignment(db, tool, current_user)  # round 9 (SEC-B3-01)
+        credential = _resolve_tool_credential(db, tool.id, current_user.id)
+        effective_credential = _effective_credential_for_mailbox_lookup(
+            db,
+            credential,
+            canonical_tool_slug=_canonical_tool_slug_for_tool(tool),
+        )
+        email = decrypt_secret(effective_credential.login_identifier_encrypted) if effective_credential else ""
+        return email, db.query(ITPortalToolMailbox).filter(ITPortalToolMailbox.tool_id == tool.id).first()
+
+    credential_email, mailbox = await run_in_threadpool(_load_auth_link_mailbox)
     mailbox_entry = _select_matching_mailbox_entry(tool, mailbox, credential_email=credential_email)
+    # Round 9 (SEC-B1-06): match the recipient the way the OTP fetch does (only for
+    # tools whose defaults ask for it) and only accept mail sent after this launch.
+    auth_link_recipient = _apply_otp_tool_defaults(
+        mailbox_entry, _canonical_tool_slug_for_tool(tool), credential_email).get("otp_recipient")
+    launch_iat = int(ticket_payload.get("iat") or 0)
+    auth_link_not_before = datetime.fromtimestamp(launch_iat - 10, tz=timezone.utc) if launch_iat else None
 
     app_password = decrypt_secret(mailbox_entry.get("app_password_encrypted"))
     if not app_password:
         raise HTTPException(status_code=500, detail="Mailbox app password could not be decrypted")
 
-    attempts = max(1, AUTH_LINK_MAX_WAIT_SEC // OTP_POLL_INTERVAL_SEC)
     auth_link = None
     last_fetch_error = None
     # Release the connection for the length of the auth-link poll, same as the
-    # OTP endpoints above. This loop is the longest hold in the router:
-    # AUTH_LINK_MAX_WAIT_SEC // OTP_POLL_INTERVAL_SEC attempts, each an IMAP
-    # round-trip plus an OTP_POLL_INTERVAL_SEC sleep, so a single call can park
-    # a session for the better part of a minute while doing no SQL at all.
+    # OTP endpoints above: the poll waits up to AUTH_LINK_MAX_WAIT_SEC for the email,
+    # so a single call could park a session for the better part of a minute while
+    # doing no SQL at all.
     # Under NullPool (the hosted pooler path, see database_config.py) that is a
     # real Postgres connection per in-flight launch, and the extension fires
     # this for every employee starting a tool - enough concurrent launches and
@@ -4514,33 +5037,36 @@ async def get_extension_auth_link(
     # transaction the next time the Session is touched.
     tool_id = tool.id
     db.close()
-    for attempt_index in range(attempts):
-        try:
-            auth_link = await asyncio.to_thread(
-                fetch_auth_link_from_gmail,
-                mailbox_entry["email_address"],
-                app_password,
-                mailbox_entry.get("auth_link_pattern"),
-                mailbox_entry.get("auth_link_host"),
-                mailbox_entry.get("otp_sender_filter"),
-                mailbox_entry.get("otp_subject_pattern"),
-                AUTH_LINK_EMAIL_MAX_AGE_SEC,
-            )
-            last_fetch_error = None
-        except imaplib.IMAP4.error as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Mailbox login failed for {mailbox_entry['email_address']}. Update the Gmail app password or enable IMAP. ({exc})",
-            ) from exc
-        except Exception as exc:
-            last_fetch_error = exc
-            auth_link = None
-
-        if auth_link:
-            break
-
-        if attempt_index < attempts - 1:
-            await asyncio.sleep(OTP_POLL_INTERVAL_SEC)
+    # Round 11 (SEC-R11-B1-05): ONE mailbox session polls for the whole wait (it used to log in
+    # again on each of up to 12 attempts and download every email since yesterday each time).
+    try:
+        auth_link = await run_imap(
+            fetch_auth_link_from_gmail,
+            mailbox_entry["email_address"],
+            app_password,
+            mailbox_entry.get("auth_link_pattern"),
+            mailbox_entry.get("auth_link_host"),
+            mailbox_entry.get("otp_sender_filter"),
+            mailbox_entry.get("otp_subject_pattern"),
+            AUTH_LINK_EMAIL_MAX_AGE_SEC,
+            auth_link_recipient,
+            auth_link_not_before,
+            poll_timeout_seconds=max(0, AUTH_LINK_MAX_WAIT_SEC - OTP_POLL_INTERVAL_SEC),
+            poll_interval_seconds=OTP_POLL_INTERVAL_SEC,
+        )
+        last_fetch_error = None
+    except MailboxBusy as exc:
+        raise _mailbox_busy() from exc
+    except imaplib.IMAP4.error as exc:
+        if is_too_many_connections(exc):
+            raise _mailbox_busy() from exc
+        raise HTTPException(
+            status_code=502,
+            detail=f"Mailbox login failed for {mailbox_entry['email_address']}. Update the Gmail app password or enable IMAP. ({exc})",
+        ) from exc
+    except Exception as exc:
+        last_fetch_error = exc
+        auth_link = None
 
     if not auth_link:
         if last_fetch_error is not None:
@@ -4553,25 +5079,35 @@ async def get_extension_auth_link(
             detail="Auth link email did not arrive within the timeout window. Check the mailbox filters and try again.",
         )
 
-    _auth_link_consumed_tickets[extension_ticket] = time.monotonic()
-    _add_audit(
-        db,
-        actor_id=current_user.id,
-        action="extension_auth_link_fetched",
-        # Captured before db.close() above - `tool` is detached by now, so read
-        # the plain int rather than touching the instance again.
-        tool_id=tool_id,
-        details={
-            "hostname": _normalize_hostname(payload.hostname or payload.page_url),
-            "mailbox": mailbox_entry["email_address"],
-        },
-    )
-    db.commit()
+    link_exp = int(ticket_payload.get("exp") or 0) or None
+    if not await run_in_threadpool(claim_ticket, db, "auth_link", extension_ticket,
+                                   user_id=current_user.id, exp_epoch=link_exp):
+        raise HTTPException(
+            status_code=409,
+            detail="Auth link already fetched for this launch session. Launch the tool again from the dashboard.",
+        )
+
+    def _record_auth_link_audit():
+        _add_audit(
+            db,
+            actor_id=current_user.id,
+            action="extension_auth_link_fetched",
+            # Captured before db.close() above - `tool` is detached by now, so read
+            # the plain int rather than touching the instance again.
+            tool_id=tool_id,
+            details={
+                "hostname": _normalize_hostname(payload.hostname or payload.page_url),
+                "mailbox": mailbox_entry["email_address"],
+            },
+        )
+        db.commit()
+
+    await run_in_threadpool(_record_auth_link_audit)
 
     return {"success": True, "authLink": auth_link}
 
 
-@router.post("/extension/totp")
+@router.post("/extension/totp", dependencies=[Depends(require_extension_caller)])
 def get_extension_totp(
     payload: OtpRequestPayload,
     current_user: User = Depends(get_current_user_with_workplace_tools_access),
@@ -4598,6 +5134,7 @@ def get_extension_totp(
     credential = _resolve_tool_credential(db, tool.id, current_user.id)
     if not credential:
         raise HTTPException(status_code=403, detail="You are not assigned to this tool.")
+    _ensure_seat_and_assignment(db, tool, current_user)  # round 9 (SEC-B3-01): seat holder too
 
     totp_tool = tool
     totp_credential = credential
@@ -4684,7 +5221,7 @@ def list_credentials(
         if assigned_user_ids:
             users_by_id = {
                 user.id: user
-                for user in db.query(User)
+                for user in db.query(User).options(defer(User.avatar))
                 .filter(User.id.in_(assigned_user_ids), User.is_deleted == False)
                 .all()
             }
@@ -5048,12 +5585,22 @@ def launch_tool(
     # instant must not both win the lock - the second request's SELECT blocks
     # here until the first request's transaction commits (or rolls back),
     # then re-reads the now-updated row.
+    # PERF-007 (round 10): only single-seat tools need that lock. Every other launch
+    # held a FOR UPDATE on the tool row through decryption and the audit insert, so
+    # simultaneous launches of a shared tool queued behind each other.
     tool = (
         db.query(ITPortalTool)
         .filter(ITPortalTool.id == tool_id, ITPortalTool.is_active == True)
-        .with_for_update()
         .first()
     )
+    if tool and tool.single_seat:
+        tool = (
+            db.query(ITPortalTool)
+            .filter(ITPortalTool.id == tool_id, ITPortalTool.is_active == True)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
     if not tool:
         raise HTTPException(status_code=404, detail="Tool not found")
 
@@ -5083,14 +5630,17 @@ def launch_tool(
     force_extension_autofill_launch = _tool_uses_extension_autofill(tool) and tool.launch_mode != "extension_autofill"
     effective_extension_autofill = _tool_uses_extension_autofill(tool)
     revealed_login_method = _normalize_credential_login_method(canonical_tool_slug, credential.login_method)
+    # The dashboard only shows "Copy username / Copy password" for manual
+    # launches (Tools.jsx credential-panel). Automation and extension
+    # auto-fill tools get no secrets here at all: the extension fetches them
+    # from /extension/credential with its launch ticket. Backup codes, API
+    # keys and notes are never sent to the web page (SEC-014).
+    reveal_secrets_to_dashboard = tool.launch_mode != "automation" and not effective_extension_autofill
     revealed = {
         "scope": credential.scope,
         "loginMethod": revealed_login_method,
-        "loginIdentifier": decrypt_secret(credential.login_identifier_encrypted),
-        "password": None if tool.launch_mode == "automation" or effective_extension_autofill else decrypt_secret(credential.password_encrypted),
-        "backupCodes": _decode_backup_codes(credential),
-        "apiKey": decrypt_secret(credential.api_key_encrypted),
-        "notes": credential.notes,
+        "loginIdentifier": decrypt_secret(credential.login_identifier_encrypted) if reveal_secrets_to_dashboard else None,
+        "password": decrypt_secret(credential.password_encrypted) if reveal_secrets_to_dashboard else None,
     }
 
     launch_url = tool.login_url or tool.website_url
@@ -5261,10 +5811,7 @@ def get_tool_usage_report(
         )
         .join(User, User.id == ITPortalToolUsageEvent.user_id)
         .join(ITPortalTool, ITPortalTool.id == ITPortalToolUsageEvent.tool_id)
-        .filter(~and_(
-            ITPortalToolUsageEvent.event_type == "generate_click",
-            ITPortalToolUsageEvent.source == "expected_credit_lock",
-        ))
+        .filter(_not_expected_lock_click())
     )
     if normalized_tool_slug and normalized_tool_slug != "tool":
         aggregate_rows = aggregate_rows.filter(ITPortalTool.slug.in_({
@@ -5308,10 +5855,7 @@ def get_tool_usage_report(
             func.coalesce(func.sum(ITPortalToolUsageEvent.expected_credits), 0).label("total_expected_credits"),
         )
         .join(ITPortalTool, ITPortalTool.id == ITPortalToolUsageEvent.tool_id)
-        .filter(~and_(
-            ITPortalToolUsageEvent.event_type == "generate_click",
-            ITPortalToolUsageEvent.source == "expected_credit_lock",
-        ))
+        .filter(_not_expected_lock_click())
     )
     if normalized_tool_slug and normalized_tool_slug != "tool":
         summary_row = summary_row.filter(ITPortalTool.slug.in_({
@@ -5452,6 +5996,33 @@ def get_tool_usage_report(
     }
 
 
+def _kling_export_window(date_from, date_to):
+    """Round 9 (PERF-B3-06): the Kling usage exports loaded every matching event
+    (with the whole User row, avatar included) with no required range and no
+    cap. No dates -> the last 366 days; a longer range is refused."""
+    max_days = max(1, int(os.getenv("KLING_EXPORT_MAX_DAYS") or 366))
+    if not date_to:
+        # Open-ended "from X" keeps meaning "X up to today" (as on screen); +1 day
+        # so an India-time event dated "today" is never cut before 05:30 IST.
+        date_to = (datetime.utcnow() + timedelta(days=1)).date()
+    if not date_from:
+        date_from = date_to - timedelta(days=max_days - 1)
+    if (date_to - date_from).days + 1 > max_days:
+        raise HTTPException(status_code=400, detail=f"Pick a period of at most {max_days} days for this export")
+    return date_from, date_to
+
+
+def _kling_export_max_rows() -> int:
+    return max(1, int(os.getenv("KLING_EXPORT_MAX_ROWS") or 200_000))
+
+
+def _refuse_cut_kling_export(rows) -> None:
+    """A billing export is never silently cut: over the cap -> ask for a shorter period."""
+    cap = _kling_export_max_rows()
+    if len(rows) > cap:
+        raise HTTPException(status_code=400, detail=f"More than {cap:,} events in this period - pick a shorter period")
+
+
 @router.get("/usage-report/kling/export")
 def export_kling_usage_report(
     selected_date: Optional[str] = None,
@@ -5474,17 +6045,16 @@ def export_kling_usage_report(
         parsed_date_to = parsed_selected_date
     if parsed_date_from and parsed_date_to and parsed_date_from > parsed_date_to:
         raise HTTPException(status_code=400, detail="date_from cannot be later than date_to")
+    parsed_date_from, parsed_date_to = _kling_export_window(parsed_date_from, parsed_date_to)  # round 9 (PERF-B3-06)
 
     kling_slugs = {"kling", "kling-ai", "klingai"}
     query = (
         db.query(ITPortalToolUsageEvent, User, ITPortalTool)
+        .options(defer(User.avatar))  # round 9 (PERF-B3-06): never the base64 avatar per event
         .join(User, User.id == ITPortalToolUsageEvent.user_id)
         .join(ITPortalTool, ITPortalTool.id == ITPortalToolUsageEvent.tool_id)
         .filter(ITPortalTool.slug.in_(kling_slugs))
-        .filter(~and_(
-            ITPortalToolUsageEvent.event_type == "generate_click",
-            ITPortalToolUsageEvent.source == "expected_credit_lock",
-        ))
+        .filter(_not_expected_lock_click())
     )
     if parsed_date_from:
         query = query.filter(ITPortalToolUsageEvent.event_date >= parsed_date_from)
@@ -5501,8 +6071,10 @@ def export_kling_usage_report(
     event_rows = (
         query
         .order_by(ITPortalToolUsageEvent.created_at.asc(), ITPortalToolUsageEvent.id.asc())
+        .limit(_kling_export_max_rows() + 1)
         .all()
     )
+    _refuse_cut_kling_export(event_rows)
     deduped_event_ids = {
         event.id
         for event in _dedupe_usage_events([
@@ -5604,7 +6176,7 @@ def export_kling_usage_report(
     return StreamingResponse(
         io.BytesIO(workbook),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition(filename)},
     )
 
 
@@ -5630,10 +6202,12 @@ def export_kling_raw_usage_report(
         parsed_date_to = parsed_selected_date
     if parsed_date_from and parsed_date_to and parsed_date_from > parsed_date_to:
         raise HTTPException(status_code=400, detail="date_from cannot be later than date_to")
+    parsed_date_from, parsed_date_to = _kling_export_window(parsed_date_from, parsed_date_to)  # round 9 (PERF-B3-06)
 
     kling_slugs = {"kling", "kling-ai", "klingai"}
     query = (
         db.query(ITPortalToolUsageEvent, User, ITPortalTool)
+        .options(defer(User.avatar))  # round 9 (PERF-B3-06): never the base64 avatar per event
         .join(User, User.id == ITPortalToolUsageEvent.user_id)
         .join(ITPortalTool, ITPortalTool.id == ITPortalToolUsageEvent.tool_id)
         .filter(ITPortalTool.slug.in_(kling_slugs))
@@ -5653,8 +6227,10 @@ def export_kling_raw_usage_report(
     event_rows = (
         query
         .order_by(ITPortalToolUsageEvent.created_at.asc(), ITPortalToolUsageEvent.id.asc())
+        .limit(_kling_export_max_rows() + 1)
         .all()
     )
+    _refuse_cut_kling_export(event_rows)
 
     credential_ids = {int(event.credential_id) for event, _, _ in event_rows if event.credential_id}
     credential_map = {}
@@ -5767,7 +6343,7 @@ def export_kling_raw_usage_report(
     return StreamingResponse(
         io.BytesIO(workbook),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition(filename)},
     )
 
 
@@ -5930,6 +6506,7 @@ def get_tool_launch_history(
 def launch_with_ticket(
     ticket: str,
     db: Session = Depends(get_operational_db),
+    session_user: Optional[User] = Depends(get_optional_session_user),
 ):
     payload = _decode_ticket(ticket)
     tool_id = int(payload.get("toolId") or 0)
@@ -5938,8 +6515,16 @@ def launch_with_ticket(
         raise HTTPException(status_code=400, detail="Invalid launch ticket")
     if payload.get("kind") != "automation_launch":
         raise HTTPException(status_code=400, detail="Invalid launch ticket")
+    # SEC-048 (round 10): the page renders the plaintext password, so the link is no
+    # longer a bearer token. It opens only in the browser of the person it was made for
+    # (their dashboard session cookie travels with the dashboard's own navigation), and
+    # only once - a copied / logged / forwarded URL is refused.
+    if session_user is None or session_user.id != user_id:
+        raise HTTPException(status_code=403, detail="Open the tool from the dashboard while signed in as yourself.")
+    if not claim_ticket(db, "launch", ticket, user_id=user_id, exp_epoch=int(payload.get("exp") or 0) or None):
+        raise HTTPException(status_code=410, detail="This launch link was already used. Launch the tool again from the dashboard.")
     launch_user = db.query(User).filter(User.id == user_id).first()
-    if not launch_user:
+    if not launch_user or not launch_user.is_active or launch_user.is_deleted:  # round 9 (SEC-B3-06)
         raise HTTPException(status_code=400, detail="Invalid launch ticket")
     enforce_workplace_tools_access(launch_user, db)
 

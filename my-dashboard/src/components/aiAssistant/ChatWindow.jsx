@@ -46,9 +46,14 @@ const ChatWindow = ({ onClose, avatarPosition }) => {
     if (question === '' || isTyping) return;
 
     const userMessage = { id: `u-${Date.now()}`, type: 'user', text: question, timestamp: new Date() };
+    // Round 9 (SEC-B6-24): only the last 20 turns - all the server uses - so a long
+    // chat never sends megabytes of old answers (the request is now size-capped).
     const history = [...messages, userMessage]
-      .filter((m) => !m.isError)
-      .map((m) => ({ role: m.type === 'user' ? 'user' : 'assistant', content: m.text }));
+      .filter((m) => !m.isError && !m.notSent)
+      // An answer over the server's 40,000-character turn limit made every later
+      // question a 422 (verifier, 2026-11-30) - send old answers cut to fit.
+      .map((m) => ({ role: m.type === 'user' ? 'user' : 'assistant', content: String(m.text || '').slice(0, 40000) }))
+      .slice(-20);
 
     setMessages((prev) => [...prev, userMessage]);
     setInputValue('');
@@ -70,8 +75,11 @@ const ChatWindow = ({ onClose, avatarPosition }) => {
       ]);
     } catch (error) {
       const detail = error?.response?.data?.detail;
+      // Round 9 (BUG-F4-05): the question that failed (e.g. too long -> 400) stays on
+      // screen but is never re-sent - it used to ride along in every later request,
+      // so every new question failed too.
       setMessages((prev) => [
-        ...prev,
+        ...prev.map((m) => (m.id === userMessage.id ? { ...m, notSent: true } : m)),
         {
           id: `e-${Date.now()}`,
           type: 'bot',
@@ -237,6 +245,7 @@ const ChatWindow = ({ onClose, avatarPosition }) => {
             value={inputValue}
             onChange={(e) => setInputValue(e.target.value)}
             onKeyPress={handleKeyPress}
+            maxLength={4000} /* round 9 (BUG-F4-05): the server limit (MAX_MESSAGE_CHARS) */
           />
           <button
             type="button"

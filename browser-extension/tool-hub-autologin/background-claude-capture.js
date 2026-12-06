@@ -191,6 +191,10 @@ function armClaudeCaptureFlushBackstop() {
 async function getClaudeCaptureUploadSettings(apiBase) {
   const settings = await getSettings();
   if (!apiBase || apiBase === settings.apiBase) return settings;
+  // SEC-063 (round 10): an event pinned to a server that is not on the allow-list (a
+  // poisoned apiBase from before the SEC-001 fix, still in the persisted queue) goes to
+  // the current trusted server instead - never to the foreign one with the user's token.
+  if (typeof isAllowedApiBase === 'function' && !isAllowedApiBase(apiBase)) return settings;
   const stored = await chrome.storage.local.get(['sessionTokenByApiBase']);
   return {
     apiBase,

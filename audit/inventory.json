@@ -1,0 +1,194 @@
+[
+ {
+  "component": "Auth & Sessions",
+  "layer": "backend",
+  "criticality": "high",
+  "loc": 3137
+ },
+ {
+  "component": "Direct Sign-in",
+  "layer": "backend",
+  "criticality": "high",
+  "loc": 379
+ },
+ {
+  "component": "IT Tools Vault & Extension Sessions",
+  "layer": "backend",
+  "criticality": "high",
+  "loc": 7308
+ },
+ {
+  "component": "Extension Release",
+  "layer": "backend",
+  "criticality": "high",
+  "loc": 864
+ },
+ {
+  "component": "File Upload & Storage",
+  "layer": "backend",
+  "criticality": "high",
+  "loc": 1595
+ },
+ {
+  "component": "Admin & Roles",
+  "layer": "backend",
+  "criticality": "high",
+  "loc": 3099
+ },
+ {
+  "component": "Provider Capture APIs",
+  "layer": "backend",
+  "criticality": "high",
+  "loc": 39064
+ },
+ {
+  "component": "Generation Records, AI Library & Data Export",
+  "layer": "backend",
+  "criticality": "high",
+  "loc": 8361
+ },
+ {
+  "component": "Tasks API",
+  "layer": "backend",
+  "criticality": "high",
+  "loc": 10610
+ },
+ {
+  "component": "Messaging & Notifications",
+  "layer": "backend",
+  "criticality": "medium",
+  "loc": 5635
+ },
+ {
+  "component": "Reports & Credit Reports",
+  "layer": "backend",
+  "criticality": "medium",
+  "loc": 30015
+ },
+ {
+  "component": "Sheets & Sheet Activity",
+  "layer": "backend",
+  "criticality": "medium",
+  "loc": 4079
+ },
+ {
+  "component": "AI Assistant",
+  "layer": "backend",
+  "criticality": "medium",
+  "loc": 1332
+ },
+ {
+  "component": "Data Layer & Migrations",
+  "layer": "backend",
+  "criticality": "medium",
+  "loc": 6427
+ },
+ {
+  "component": "One-off Repair Scripts",
+  "layer": "backend",
+  "criticality": "low",
+  "loc": 2789
+ },
+ {
+  "component": "App Core & Background Jobs",
+  "layer": "backend",
+  "criticality": "medium",
+  "loc": 4333
+ },
+ {
+  "component": "Frontend Auth & API Client",
+  "layer": "frontend",
+  "criticality": "high",
+  "loc": 4922
+ },
+ {
+  "component": "Workspace Tools Launcher",
+  "layer": "frontend",
+  "criticality": "high",
+  "loc": 32521
+ },
+ {
+  "component": "Admin Queue UI",
+  "layer": "frontend",
+  "criticality": "high",
+  "loc": 7713
+ },
+ {
+  "component": "Messaging UI",
+  "layer": "frontend",
+  "criticality": "medium",
+  "loc": 11481
+ },
+ {
+  "component": "Tasks UI",
+  "layer": "frontend",
+  "criticality": "medium",
+  "loc": 12595
+ },
+ {
+  "component": "Reports UI",
+  "layer": "frontend",
+  "criticality": "medium",
+  "loc": 18312
+ },
+ {
+  "component": "AI Library, Sheets & Settings UI",
+  "layer": "frontend",
+  "criticality": "medium",
+  "loc": 6563
+ },
+ {
+  "component": "Realtime, Push & Activity Hooks",
+  "layer": "frontend",
+  "criticality": "medium",
+  "loc": 1752
+ },
+ {
+  "component": "Frontend Shell & Shared UI",
+  "layer": "frontend",
+  "criticality": "low",
+  "loc": 4980
+ },
+ {
+  "component": "Extension Background & Credentials",
+  "layer": "frontend",
+  "criticality": "high",
+  "loc": 13505
+ },
+ {
+  "component": "Extension Capture Scripts",
+  "layer": "frontend",
+  "criticality": "medium",
+  "loc": 23357
+ },
+ {
+  "component": "Extension Auto-login Scripts",
+  "layer": "frontend",
+  "criticality": "high",
+  "loc": 49073
+ },
+ {
+  "component": "Extension Other",
+  "layer": "frontend",
+  "criticality": "low",
+  "loc": 644
+ },
+ {
+  "component": "Cursor Extension",
+  "layer": "frontend",
+  "criticality": "low",
+  "loc": 1032
+ },
+ {
+  "component": "Edge Worker",
+  "layer": "infra",
+  "criticality": "medium",
+  "loc": 372
+ },
+ {
+  "component": "Deploy & Config",
+  "layer": "infra",
+  "criticality": "medium",
+  "loc": 285
+ }
+]

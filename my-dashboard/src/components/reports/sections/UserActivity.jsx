@@ -11,7 +11,7 @@ import KpiCard from '../primitives/KpiCard';
 import { ToCanvasButton, DrillableKpi } from './ExecutiveDashboard';
 import InsightBanner from '../primitives/InsightBanner';
 import ChartFrame, { ChartTooltip } from '../primitives/ChartFrame';
-import { formatNumber, formatFull, formatDayLabel } from '../utils/format';
+import { formatNumber, formatFull, formatDayLabel, toISODate } from '../utils/format';
 import { chartClick as rawChartClick } from '../utils/chartClick';
 
 const STATUS_COLORS = (theme) => ({ active: theme.success, idle: theme.warning, away: theme.info, offline: theme.axis });
@@ -44,7 +44,7 @@ const UserActivity = ({ filters, onDrill, onAddToCanvas }) => {
     if (!periodEnd) return undefined;
     const d = new Date(`${periodEnd}T00:00:00`);
     d.setDate(d.getDate() - days);
-    return d.toISOString().slice(0, 10);
+    return toISODate(d); // round 9 (BUG-F5-03): local date, same window as the KPI card
   };
   const win = (days) => (periodEnd ? { start: back(days), end: periodEnd } : {});
 

@@ -1,3 +1,4 @@
+import { safeHref } from '../../../utils/safeUrl';
 import { useCallback, useEffect, useState } from 'react';
 import api, { API_URL } from '../../../services/api';
 import { detectExtension } from '../../../utils/extensionPresence';
@@ -186,7 +187,8 @@ export default function ExtensionInstallPanel({ isOpen, onClose }) {
                     <div className="eip-result" role="status">
                       <strong>
                         {installResult.mode === 'repair'
-                          ? `Updated the files in “${installResult.folderLabel}” to version ${installResult.version}.`
+                          ? `Updated “${installResult.folderLabel}” to version ${installResult.version}`
+                            + ` (${installResult.writtenCount || 0} of ${installResult.fileCount} files changed).`
                           : `Installed version ${installResult.version} into “${installResult.folderLabel}”.`}
                       </strong>
                       <span>
@@ -236,7 +238,7 @@ export default function ExtensionInstallPanel({ isOpen, onClose }) {
                 <summary>Prefer to download the zip yourself?</summary>
                 <a
                   className={`eip-download eip-download--secondary${latestVersion ? '' : ' is-disabled'}`}
-                  href={latestVersion ? downloadUrl : undefined}
+                  href={safeHref(latestVersion ? downloadUrl : undefined)}
                   aria-disabled={!latestVersion}
                 >
                   {latestVersion

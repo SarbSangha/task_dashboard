@@ -9,7 +9,7 @@ user came back in the list and was refused. This frees both.
 
 from datetime import datetime
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import defer, Session
 
 from models_new import ITPortalTool, ITPortalToolAudit, ITPortalToolCredential, User
 
@@ -68,6 +68,6 @@ def release_deleted_users_tool_access(db: Session) -> int:
     )
     user_ids = {uid for (uid,) in seat_holders.union(lock_holders).all() if uid}
     closed = 0
-    for user in db.query(User).filter(User.id.in_(user_ids)).all() if user_ids else []:
+    for user in db.query(User).options(defer(User.avatar)).filter(User.id.in_(user_ids)).all() if user_ids else []:
         closed += release_tool_access(db, user.id, user.deleted_by or user.id)
     return closed

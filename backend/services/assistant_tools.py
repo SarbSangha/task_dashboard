@@ -19,7 +19,7 @@ from typing import Callable, Optional
 from urllib.parse import quote
 
 from sqlalchemy import or_
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import defer, load_only
 
 from database_config import OperationalSessionLocal
 from models_new import ITPortalTool, ITPortalToolCredential, ParticipantRole, Task, TaskParticipant
@@ -259,13 +259,22 @@ def _match_person(db, text: str) -> list:
     from models_new import User
 
     needle = text.strip().lower()
-    rows = (db.query(User).options(load_only(User.id, User.name, User.email, User.employee_id, User.is_active))
-            .filter(or_(User.name.ilike(f"%{needle}%"), User.email.ilike(f"%{needle}%"),
-                        User.employee_id.ilike(f"%{needle}%")))
+    # Round 9 (SEC-B6-28): % and _ were wildcards ('%' matched everyone and listed
+    # names + emails); they are literal now, and at least 2 real characters are needed.
+    if len(needle.replace("%", "").replace("_", "").strip()) < 2:
+        return []
+    pattern = f"%{_like_literal(needle)}%"
+    rows = (db.query(User).options(defer(User.avatar)).options(load_only(User.id, User.name, User.email, User.employee_id, User.is_active))
+            .filter(or_(User.name.ilike(pattern, escape="\\"), User.email.ilike(pattern, escape="\\"),
+                        User.employee_id.ilike(pattern, escape="\\")))
             .limit(20).all())
     rows = [u for u in rows if u.is_active] or rows
     exact = [u for u in rows if needle in {(u.name or "").lower(), (u.email or "").lower(), (u.employee_id or "").lower()}]
     return exact or rows
+
+
+def _like_literal(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _match_client(db, text: str) -> list:
@@ -276,7 +285,8 @@ def _match_client(db, text: str) -> list:
     needle = text.strip().lower()
     if needle in {"none", "no client", "without client", "unmapped"}:
         return [NO_CLIENT]
-    names = [n for (n,) in db.query(GenerationClient.name).filter(GenerationClient.name.ilike(f"%{needle}%")).limit(20).all()]
+    names = [n for (n,) in db.query(GenerationClient.name)
+             .filter(GenerationClient.name.ilike(f"%{_like_literal(needle)}%", escape="\\")).limit(20).all()]
     exact = [n for n in names if n.lower() == needle]
     return exact or names
 

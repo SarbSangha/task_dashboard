@@ -1,0 +1,10 @@
+## Extension Core & Sync | layer=frontend | criticality=high
+browser-extension/tool-hub-autologin-updater-test/manifest.json
+browser-extension/tool-hub-autologin-updater-test/background-main.js
+browser-extension/tool-hub-autologin-updater-test/background-updater.js
+browser-extension/tool-hub-autologin-updater-test/content-dashboard.js
+
+## Cursor / Claude Code Extension | layer=frontend | criticality=medium
+cursor-extension/extension.js
+cursor-extension/lib/claudeSetup.js
+cursor-extension/lib/collector.js

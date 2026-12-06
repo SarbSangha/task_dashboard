@@ -31,6 +31,9 @@ from typing import Any, Optional, Union
 from sqlalchemy.orm import Session
 
 from models_new import GenerationRecord
+from providers.normalize_retry import normalize_with_race_retry
+from providers.owner_guard import apply_attribution, guarded_merge, is_other_owners_row  # round 11 (SEC-R11-B4-01)
+from providers.safe_values import finite_float, finite_int  # round 11 (BUG-R11-B4-03)
 from providers.envato.constants import (
     EVENT_TYPE_DOWNLOAD_CLICK,
     GENERATION_SOURCE_LIVE_CAPTURE,
@@ -47,6 +50,12 @@ from providers.envato.models import EnvatoCaptureEvent, EnvatoDownload, EnvatoGe
 logger = logging.getLogger("envato_normalization")
 
 
+
+def _already_projected(db: Session, model, event):
+    """The row an earlier run already projected from this capture event (round 11, BUG-R11-B4-07)."""
+    return (db.query(model).filter(model.source_capture_event_id == event.id)
+            .order_by(model.id.asc()).first())
+
 def _s(value: Any, max_length: Optional[int] = None) -> Optional[str]:
     if value is None:
         return None
@@ -57,17 +66,12 @@ def _s(value: Any, max_length: Optional[int] = None) -> Optional[str]:
 
 
 def _f(value: Any) -> Optional[float]:
-    try:
-        return float(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    # Round 11 (BUG-R11-B4-03): NaN / Infinity / absurd numbers -> None, never into Money columns.
+    return finite_float(value)
 
 
 def _i(value: Any) -> Optional[int]:
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    return finite_int(value)  # round 11 (BUG-R11-B4-03): int(inf) raised OverflowError
 
 
 def _b(value: Any) -> Optional[bool]:
@@ -214,6 +218,11 @@ def _normalize_download_click_event(db: Session, event: EnvatoCaptureEvent) -> E
     system every other capture in this codebase trusts) is always
     trustworthy here - same reasoning as Freepik's
     _normalize_download_click_event."""
+    # Round 11 (BUG-R11-B4-07): one row per capture event - a replay (backfill_all, the retry
+    # sweep) returns the row already projected instead of inserting a duplicate.
+    existing = _already_projected(db, EnvatoDownload, event)
+    if existing is not None:
+        return existing
     payload = event.payload_json or {}
     row = EnvatoDownload(
         provider=PROVIDER,
@@ -267,19 +276,12 @@ def normalize_capture_event(db: Session, event: EnvatoCaptureEvent) -> Optional[
     # never overwrites a value already stored, same "never clobber with
     # emptier data" rule Freepik's blind-overwrite guard encodes, just
     # without the extra older-snapshot check that rule needs.
-    for field_name, value in fields.items():
-        if is_new or value is not None:
-            setattr(generation, field_name, value)
+    # Round 11 (SEC-R11-B4-01): someone else's item seen by a teammate - providers/owner_guard.py.
+    other_owners_row = is_other_owners_row(generation, event, is_new=is_new)
+    guarded_merge(generation, fields, is_new=is_new, other_owners_row=other_owners_row, own_metadata="replace")
 
     generation.source_capture_event_id = event.id
-    generation.tool_id = event.tool_id
-    generation.credential_id = event.credential_id
-    if event.linked_task_id is not None:
-        generation.linked_task_id = event.linked_task_id
-        generation.linked_task_name = event.linked_task_name
-    if event.linked_client_id is not None:
-        generation.linked_client_id = event.linked_client_id
-        generation.linked_client_name = event.linked_client_name
+    apply_attribution(generation, event, other_owners_row=other_owners_row)  # round 11 (SEC-R11-B4-01)
     generation.generation_method = "history_scan" if is_reconciliation else "network_intercept"
     generation.generation_source = GENERATION_SOURCE_RECONCILIATION if is_reconciliation else GENERATION_SOURCE_LIVE_CAPTURE
 
@@ -393,13 +395,11 @@ def normalize_capture_events_batch(db: Session, events: list[EnvatoCaptureEvent]
         return stats
     pending_since_commit = 0
     for event in events:
-        savepoint = db.begin_nested()
         try:
-            generation = normalize_capture_event(db, event)
-            savepoint.commit()
+            # BUG-014 (round 10): one retry after a lost insert race (providers/normalize_retry.py).
+            generation = normalize_with_race_retry(db, normalize_capture_event, event)
             stats["normalized" if generation is not None else "skipped"] += 1
         except Exception:
-            savepoint.rollback()
             stats["errors"] += 1
             logger.exception(
                 "envato normalization failed for capture_event_id=%s - skipped this cycle, "

@@ -1,5 +1,6 @@
+import { safeHref } from '../../../../../../utils/safeUrl';
 import { useState } from 'react';
-import { buildFileThumbnailUrl, buildFileDownloadUrl } from '../../../../../../utils/fileLinks';
+import { buildFileThumbnailUrl, buildFileDownloadUrl, retryThumbnailOnError } from '../../../../../../utils/fileLinks';
 import { isVideo, displayName, formatLabel, toFile } from './mediaHelpers';
 
 // Presentational media tile shared by the timeline + gallery views. Lazy
@@ -22,7 +23,7 @@ export default function MediaTile({ asset, onOpen, subtitle, badge, caption }) {
         ) : failed || !thumbUrl ? (
           <span className="cgpt-media-thumb-fallback" aria-hidden="true">🖼</span>
         ) : (
-          <img src={thumbUrl} alt={name} loading="lazy" decoding="async" onError={() => setFailed(true)} />
+          <img src={thumbUrl} alt={name} loading="lazy" decoding="async" onError={(event) => { if (!retryThumbnailOnError(event)) setFailed(true); }} />
         )}
         <span className="cgpt-media-type-badge">{video ? 'Video' : formatLabel(asset)}</span>
         {badge ? <span className="cgpt-gen-tile-badge">{badge}</span> : null}
@@ -33,7 +34,7 @@ export default function MediaTile({ asset, onOpen, subtitle, badge, caption }) {
         {caption ? <span className="cgpt-gen-tile-caption">{caption}</span> : null}
         <div className="cgpt-gen-tile-actions">
           <button type="button" className="cgpt-media-action" onClick={() => onOpen(asset)}>Preview</button>
-          {downloadUrl ? <a className="cgpt-media-action" href={downloadUrl} target="_blank" rel="noreferrer">Download</a> : null}
+          {downloadUrl ? <a className="cgpt-media-action" href={safeHref(downloadUrl)} target="_blank" rel="noreferrer">Download</a> : null}
         </div>
       </div>
     </div>

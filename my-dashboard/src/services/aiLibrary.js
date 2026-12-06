@@ -24,6 +24,33 @@ export const aiLibraryAPI = {
   failUpload: async (uploadId, error) =>
     (await api.post(`/api/ai-library/uploads/${uploadId}/fail`, { error }, { timeout: TIMEOUT_MS })).data,
 
+  // Short-lived signed link for viewing one upload inside the dashboard
+  // (the bytes stream from Drive through the backend; see AiLibraryPreview).
+  previewLink: async (uploadId) =>
+    (await api.get(`/api/ai-library/uploads/${uploadId}/preview-link`, { timeout: TIMEOUT_MS })).data,
+
+  // File manager: scope 'mine' (your uploads; all, for an admin) or 'shared'
+  // (files other people shared with you, one by one).
+  files: async (scope = 'mine') =>
+    (await api.get('/api/ai-library/files', { params: { scope }, timeout: 60000 })).data,
+  // Sharing one file with chosen people (owner or admin only).
+  shareTargets: async () => (await api.get('/api/ai-library/share-targets', { timeout: TIMEOUT_MS })).data,
+  getShares: async (uploadId) =>
+    (await api.get(`/api/ai-library/uploads/${uploadId}/shares`, { timeout: TIMEOUT_MS })).data,
+  setShares: async (uploadId, userIds) =>
+    (await api.put(`/api/ai-library/uploads/${uploadId}/shares`, { userIds }, { timeout: TIMEOUT_MS })).data,
+  // Sharing a whole folder (everything in and below it, incl. files added later).
+  getFolderShares: async (path) =>
+    (await api.get('/api/ai-library/folder-shares', { params: { path }, timeout: TIMEOUT_MS })).data,
+  setFolderShares: async (path, userIds) =>
+    (await api.put('/api/ai-library/folder-shares', { path, userIds }, { timeout: TIMEOUT_MS })).data,
+  // Signed link that downloads one file through the dashboard (recorded).
+  downloadLink: async (uploadId) =>
+    (await api.get(`/api/ai-library/uploads/${uploadId}/download-link`, { timeout: TIMEOUT_MS })).data,
+  // Admin record: shares, un-shares, downloads, previews.
+  activity: async (params = {}) =>
+    (await api.get('/api/ai-library/activity', { params: clean(params), timeout: TIMEOUT_MS })).data,
+
   list: async (params = {}) =>
     (await api.get('/api/ai-library/uploads', { params: clean(params), timeout: TIMEOUT_MS })).data,
   options: async () => (await api.get('/api/ai-library/uploads/options', { timeout: TIMEOUT_MS })).data,

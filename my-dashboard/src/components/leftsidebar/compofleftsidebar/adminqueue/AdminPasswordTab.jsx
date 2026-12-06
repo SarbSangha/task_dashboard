@@ -66,10 +66,11 @@ export default function AdminPasswordTab({
   // ── Handlers ──────────────────────────────────────────────────────────────
 
   const handleReviewRequest = async (requestId, approve, userName) => {
-    const notes = (await showPrompt(
+    const notes = await showPrompt(
       approve ? 'Approval note (optional):' : 'Rejection reason (required):',
       { title: approve ? 'Approve Password Request' : 'Reject Password Request', defaultValue: '' },
-    )) ?? '';
+    );
+    if (notes === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
     if (!approve && !notes.trim()) { addToast('Rejection reason is required.', 'error'); return; }
     try {
       await authAPI.reviewAdminRequest(requestId, approve, notes);

@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Optional
 
-from sqlalchemy import and_, case, cast, distinct, func, or_
+from sqlalchemy import and_, case, cast, distinct, func, or_, text
 from sqlalchemy.orm import Query, Session
 from sqlalchemy.types import Text
 
@@ -46,7 +46,7 @@ from providers.chatgpt.models import (
     ConversationResponse,
 )
 from models_new import User
-from utils.avatar_urls import avatar_url
+from utils.avatar_urls import avatar_url, user_avatar_url
 from utils.datetime_utils import serialize_utc_datetime
 
 # Event types that make up a conversation's chat flow (as opposed to lifecycle
@@ -109,6 +109,13 @@ class EventFilters:
     user_id: Optional[int] = None
 
 
+def _like_escape(text: str) -> str:
+    """Round 9 (PERF-B4-05 fix-check): % and _ typed in a search are literal
+    (every .ilike(needle, ...) here uses escape="\\")."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+
 def _apply_event_filters(query: Query, filters: EventFilters) -> Query:
     query = query.filter(ConversationCaptureEvent.provider == PROVIDER)
     if filters.user_id is not None:
@@ -128,12 +135,12 @@ def _apply_event_filters(query: Query, filters: EventFilters) -> Query:
     if filters.date_to:
         query = query.filter(ConversationCaptureEvent.event_date <= filters.date_to)
     if filters.q:
-        needle = f"%{filters.q.strip()}%"
+        needle = f"%{_like_escape(filters.q.strip())}%"
         query = query.filter(
             or_(
-                ConversationCaptureEvent.provider_conversation_id.ilike(needle),
-                ConversationCaptureEvent.client_event_id.ilike(needle),
-                ConversationCaptureEvent.provider_message_id.ilike(needle),
+                ConversationCaptureEvent.provider_conversation_id.ilike(needle, escape="\\"),
+                ConversationCaptureEvent.client_event_id.ilike(needle, escape="\\"),
+                ConversationCaptureEvent.provider_message_id.ilike(needle, escape="\\"),
             )
         )
     return query
@@ -160,32 +167,58 @@ def get_event(db: Session, event_id: int) -> Optional[ConversationCaptureEvent]:
 
 
 def _search_matching_conversation_ids(db: Session, q: str) -> set[str]:
-    """Search-by-text needs to match what a person actually typed - a
-    conversation's title or something said in it - not just internal id
-    fields (the only thing _apply_event_filters' q clause matches, which is
-    fine for the Raw Event Inspector's developer-facing lookup but not for a
-    "Search conversations..." box a real user types into). Rather than
-    tracking which JSON key holds the title vs. message text per event type,
-    this casts the whole payload to text and substring-matches against that -
-    broad, but simple and portable across Postgres/SQLite instead of relying
-    on a dialect-specific JSON operator."""
-    needle = f"%{q.strip()}%"
-    rows = (
+    """Conversations whose title, a prompt or an answer contains `q` - what a
+    person types into "Search conversations..." - plus exact-ish id matches.
+
+    Round 9 (PERF-B4-05): this used to cast EVERY raw capture payload ever stored
+    to text and leading-wildcard ILIKE it, with no date window and no statement
+    timeout - each admin keystroke search scanned the whole raw table and could
+    tie up pooled connections. Now it searches the normalized title / prompt /
+    answer text (far less data), caps each part at SEARCH_MATCH_CAP matches and,
+    on Postgres, gives the search a statement timeout."""
+    term = (q or "").strip()
+    if len(term) < 2:
+        return set()
+    # Round 9 (PERF-B4-05 fix-check): % and _ in the search are literal, not wildcards.
+    needle = f"%{_like_escape(term)}%"
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(text("SET LOCAL statement_timeout = 8000"))
+    found: set[str] = set()
+
+    def _add(query):
+        found.update(row[0] for row in query.distinct().limit(SEARCH_MATCH_CAP).all() if row[0])
+
+    _add(
         db.query(ConversationCaptureEvent.provider_conversation_id)
         .filter(
             ConversationCaptureEvent.provider == PROVIDER,
             ConversationCaptureEvent.provider_conversation_id.isnot(None),
             or_(
-                cast(ConversationCaptureEvent.payload_json, Text).ilike(needle),
-                ConversationCaptureEvent.provider_conversation_id.ilike(needle),
-                ConversationCaptureEvent.client_event_id.ilike(needle),
-                ConversationCaptureEvent.provider_message_id.ilike(needle),
+                ConversationCaptureEvent.provider_conversation_id.ilike(needle, escape="\\"),
+                ConversationCaptureEvent.client_event_id.ilike(needle, escape="\\"),
+                ConversationCaptureEvent.provider_message_id.ilike(needle, escape="\\"),
             ),
         )
-        .distinct()
-        .all()
     )
-    return {row[0] for row in rows}
+    _add(
+        db.query(ConversationRecord.provider_conversation_id)
+        .filter(ConversationRecord.provider == PROVIDER,
+                or_(ConversationRecord.title.ilike(needle, escape="\\"), ConversationRecord.provider_conversation_id.ilike(needle, escape="\\")))
+    )
+    _add(
+        db.query(ConversationRecord.provider_conversation_id)
+        .join(ConversationPrompt, ConversationPrompt.conversation_id == ConversationRecord.id)
+        .filter(ConversationRecord.provider == PROVIDER, ConversationPrompt.prompt_text.ilike(needle, escape="\\"))
+    )
+    _add(
+        db.query(ConversationRecord.provider_conversation_id)
+        .join(ConversationResponse, ConversationResponse.conversation_id == ConversationRecord.id)
+        .filter(ConversationRecord.provider == PROVIDER, ConversationResponse.response_text.ilike(needle, escape="\\"))
+    )
+    return found
+
+
+SEARCH_MATCH_CAP = 500
 
 
 def list_conversations(db: Session, *, filters: EventFilters, limit: int, offset: int) -> tuple[list[dict], int]:
@@ -447,10 +480,10 @@ def _search_matching_user_ids(db: Session, q: str) -> set[int]:
     """Mirrors _search_matching_conversation_ids but one level up: matches
     what an admin would actually type into the Users search box - a name,
     email, or department - not an internal id."""
-    needle = f"%{q.strip()}%"
+    needle = f"%{_like_escape(q.strip())}%"
     rows = (
         db.query(User.id)
-        .filter(or_(User.name.ilike(needle), User.email.ilike(needle), User.department.ilike(needle)))
+        .filter(or_(User.name.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\"), User.department.ilike(needle, escape="\\")))
         .all()
     )
     return {row[0] for row in rows}
@@ -680,7 +713,7 @@ def list_users(
                 "name": user.name if user else f"User #{row.user_id}",
                 "email": user.email if user else None,
                 "department": user.department if user else None,
-                "avatar": avatar_url(user.avatar) if user else None,
+                "avatar": user_avatar_url(user) if user else None,
                 "conversationsCount": row.conversation_count,
                 "eventCount": row.event_count,
                 "messagesCount": prompts + responses,
@@ -767,7 +800,7 @@ def get_user_detail(db: Session, user_id: int) -> Optional[dict]:
         "name": user.name,
         "email": user.email,
         "department": user.department,
-        "avatar": avatar_url(user.avatar),
+        "avatar": user_avatar_url(user),
         "conversationsCount": len(conv_map),
         "messagesCount": prompts_total + responses_total,
         "promptsCount": prompts_total,

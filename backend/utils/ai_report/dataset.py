@@ -69,7 +69,7 @@ FREEPIK_VIDEO_TOOL = "video-generator"
 # tool" log), NOT GenerationRecord (a deduplicated asset table that undercounts
 # because many events are still reconciling). Mirrors reports_router.
 KLING_TOOL_SLUGS = ("kling", "kling-ai", "klingai")
-MAX_SANE_KLING_CREDITS = 3000   # clamp garbage credit values (matches router)
+from utils.kling_metrics import MAX_SANE_KLING_CREDITS  # noqa: E402  round 11: the shared Kling rule
 
 # Timestamps are stored UTC; the team works in IST (+05:30). Kling usage events
 # already carry an IST ``event_date``; ChatGPT is bucketed by shifting UTC.
@@ -757,12 +757,10 @@ def _kling_tool_ids(db: Session) -> list[int]:
 
 
 def _sane_credits():
-    """Credit value clamped to a sane range; garbage becomes 0 (matches router)."""
-    return case(
-        (ITPortalToolUsageEvent.credits_burned.between(0, MAX_SANE_KLING_CREDITS),
-         ITPortalToolUsageEvent.credits_burned),
-        else_=0.0,
-    )
+    """Round 11 (ARCH-R11-05): the shared Kling credit rule (utils/kling_metrics.py)."""
+    from utils.kling_metrics import safe_credits_expr
+
+    return safe_credits_expr(ITPortalToolUsageEvent)
 
 
 def _apply_chatgpt_aggregates(db, s, e, by_uid: dict[int, Employee]) -> None:
@@ -1087,7 +1085,7 @@ def _load_kling_events(
             scope.owner(), UE.event_date, UE.prompt_text, UE.model_label,
             UE.duration_label, UE.resolution_label, UE.credits_burned,
             UE.generation_id, UE.external_event_id, UE.event_type, UE.status,
-            UE.linked_client_name, UE.linked_task_name,
+            UE.linked_client_name, UE.linked_task_name, UE.expected_credits, UE.source,
         )
         .filter(
             UE.tool_id.in_(tool_ids),
@@ -1102,13 +1100,16 @@ def _load_kling_events(
     truncated = len(rows) > RAW_ROW_CAP
     rows = rows[:RAW_ROW_CAP]
     out = []
+    from utils.kling_metrics import safe_credits_value
+
     for (user_id, event_date, prompt_text, model_label, duration_label,
          resolution_label, credits_burned, generation_id, external_event_id,
-         event_type, status, linked_client_name, linked_task_name) in rows:
+         event_type, status, linked_client_name, linked_task_name, expected_credits, source) in rows:
         emp = by_uid.get(user_id)
-        credits = credits_burned
-        if credits is not None and not (0 <= credits <= MAX_SANE_KLING_CREDITS):
-            credits = None  # garbage -> blank rather than a misleading number
+        # Round 11 (ARCH-R11-05): the shared credit rule; garbage -> blank rather than a misleading 0
+        credits = safe_credits_value(credits_burned, expected_credits, source)
+        if not credits and not (credits_burned == 0):
+            credits = None
         out.append(
             KlingEvent(
                 when=_as_date(event_date),

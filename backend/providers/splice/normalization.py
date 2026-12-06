@@ -33,6 +33,7 @@ from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
+from providers.normalize_retry import normalize_with_race_retry
 from providers.splice.constants import OWNERSHIP_STATUS_RESOLVED, PROVIDER
 from providers.splice.models import SpliceCaptureEvent, SpliceDownload
 
@@ -47,6 +48,12 @@ logger = logging.getLogger("splice_normalization")
 # needing a separate strip step.
 _SAMPLE_HASH_RE = re.compile(r"audio_samples/([0-9a-f]{20,})")
 
+
+
+def _already_projected(db: Session, model, event):
+    """The row an earlier run already projected from this capture event (round 11, BUG-R11-B4-07)."""
+    return (db.query(model).filter(model.source_capture_event_id == event.id)
+            .order_by(model.id.asc()).first())
 
 def _s(value: Any, max_length: Optional[int] = None) -> Optional[str]:
     if value is None:
@@ -107,6 +114,11 @@ def _normalize_download_click_event(db: Session, event: SpliceCaptureEvent) -> S
     ticket system every other capture in this codebase trusts) is always
     trustworthy here - same reasoning as Epidemic Sound's/Envato's
     _normalize_download_click_event."""
+    # Round 11 (BUG-R11-B4-07): one row per capture event - a replay (backfill_all, the retry
+    # sweep) returns the row already projected instead of inserting a duplicate.
+    existing = _already_projected(db, SpliceDownload, event)
+    if existing is not None:
+        return existing
     payload = event.payload_json or {}
 
     # Candidate keys per the coordination contract's primary names, with
@@ -163,13 +175,11 @@ def normalize_capture_events_batch(db: Session, events: list[SpliceCaptureEvent]
         return stats
     pending_since_commit = 0
     for event in events:
-        savepoint = db.begin_nested()
         try:
-            normalized = normalize_capture_event(db, event)
-            savepoint.commit()
+            # BUG-014 (round 10): one retry after a lost insert race (providers/normalize_retry.py).
+            normalized = normalize_with_race_retry(db, normalize_capture_event, event)
             stats["normalized" if normalized is not None else "skipped"] += 1
         except Exception:
-            savepoint.rollback()
             stats["errors"] += 1
             logger.exception(
                 "splice normalization failed for capture_event_id=%s - skipped this cycle",

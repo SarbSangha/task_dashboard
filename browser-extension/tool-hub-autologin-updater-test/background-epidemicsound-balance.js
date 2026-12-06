@@ -11,7 +11,7 @@ async function handleEpidemicSoundBalanceMessage(message, senderTabId = 0, opene
     return { ok: false, error: 'Invalid credits payload' };
   }
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'epidemic-sound');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'epidemic-sound');
   const activeLaunch = directLaunch || inheritedLaunch;

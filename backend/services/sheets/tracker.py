@@ -167,16 +167,24 @@ def _find_human_edit(db: Session, sheet: TrackedSheet, tab: str, row_number: int
     Apps Script captured it."""
     if not row_number or not column_number:
         return None
-    candidates = (
-        db.query(SheetActivity)
-        .filter(SheetActivity.spreadsheet_id == sheet.spreadsheet_id,
-                SheetActivity.sheet_name == tab,
-                SheetActivity.change_type == "EDIT",
-                SheetActivity.timestamp >= now - MATCH_WINDOW)
-        .order_by(SheetActivity.timestamp.desc())
-        .limit(200)
-        .all()
-    )
+    # Round 11 (PERF-R11-B6-07): one load per (sheet, tab) per sync - it used to run once per
+    # changed cell. Kept on the session (a sync uses one session and one `now`).
+    cache = db.info.setdefault("sheets_human_edit_rows", {})
+    key = (sheet.spreadsheet_id, tab, now)
+    candidates = cache.get(key)
+    if candidates is None:
+        if len(cache) > 64:
+            cache.clear()
+        candidates = cache[key] = (
+            db.query(SheetActivity)
+            .filter(SheetActivity.spreadsheet_id == sheet.spreadsheet_id,
+                    SheetActivity.sheet_name == tab,
+                    SheetActivity.change_type == "EDIT",
+                    SheetActivity.timestamp >= now - MATCH_WINDOW)
+            .order_by(SheetActivity.timestamp.desc())
+            .limit(200)
+            .all()
+        )
     for ev in candidates:
         r0, c0 = ev.row or 0, ev.column or 0
         r1, c1 = r0 + max(1, ev.num_rows or 1) - 1, c0 + max(1, ev.num_columns or 1) - 1

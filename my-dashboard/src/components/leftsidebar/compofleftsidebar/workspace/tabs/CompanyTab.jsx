@@ -31,6 +31,7 @@ export default function CompanyTab() {
     departments,
     selectedDepartment,
     members,
+    membersError,
     activityByUser,
     cacheStatus,
     selectDepartment,
@@ -183,7 +184,7 @@ export default function CompanyTab() {
       <div className="workspace-company-member-grid">
         {members.length === 0 && (
           <div className="workspace-company-empty workspace-company-empty-members">
-            No members found in selected department.
+            {membersError || 'No members found in selected department.'}
           </div>
         )}
         {members.map((member) => (

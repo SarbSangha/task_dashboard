@@ -1,3 +1,4 @@
+import { safeHref } from '../../../../utils/safeUrl';
 import React, { useState } from 'react';
 import ChatAttachmentGallery from '../../../common/chat/ChatAttachmentGallery';
 import {
@@ -29,7 +30,7 @@ const renderLinkedText = (text, keyPrefix) =>
       <a
         key={`${keyPrefix}-${index}`}
         className="msg-link"
-        href={segment.href}
+        href={safeHref(segment.href)}
         target="_blank"
         rel="noopener noreferrer"
         onClick={(event) => event.stopPropagation()}

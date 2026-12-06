@@ -10,6 +10,7 @@ import csv
 import io
 import re
 
+from utils.xlsx_safe import xlsx_safe, xlsx_safe_row  # SEC-031
 from utils.report_render import build_html
 
 MIMES = {
@@ -170,7 +171,7 @@ def _write_table_sheet(wb, table, used_titles, hdr_font, hdr_fill):
             value = r[ci] if ci < len(r) else ""
             if n is None:
                 number, fmt = _as_number(_cell_text(value))
-                cell = ws.cell(row=out_row, column=c_idx, value=_cell_text(value) if number is None else number)
+                cell = ws.cell(row=out_row, column=c_idx, value=xlsx_safe(_cell_text(value)) if number is None else number)
                 if fmt:
                     cell.number_format = fmt
                 cell.alignment = Alignment(wrap_text=True, vertical="top")
@@ -205,12 +206,21 @@ def _report_title(definition):
 
 
 # ---- exporters ----
+def _csv_safe(value) -> str:
+    """SEC-031: neutralise spreadsheet formulas in CSV cells (mirrors
+    services/sheets/queries._csv_safe), including after leading whitespace."""
+    text = "" if value is None else str(value)
+    if text.lstrip()[:1] in ("=", "+", "-", "@") or text[:1] in ("\t", "\r"):
+        return "'" + text
+    return text
+
+
 def _csv_bytes(definition):
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["Section", "Field", "Value"])
     for section, field, value in _flatten(definition):
-        w.writerow([section, field, value])
+        w.writerow([_csv_safe(section), _csv_safe(field), _csv_safe(value)])
     return buf.getvalue().encode("utf-8-sig")
 
 
@@ -237,7 +247,7 @@ def _xlsx_bytes(definition):
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = hdr_fill
     for section, field, value in _flatten(definition, table_rows=False):
-        ws.append([section, field, value])
+        ws.append(xlsx_safe_row([section, field, value]))  # SEC-031
     ws.column_dimensions["A"].width = 46
     ws.column_dimensions["B"].width = 18
     ws.column_dimensions["C"].width = 60
@@ -250,6 +260,8 @@ def _xlsx_bytes(definition):
     from utils.xlsx_compat import excel_safe
 
     out = io.BytesIO()
+    from utils.xlsx_safe import neutralize_formulas  # SEC-031: no live formulas from data
+    neutralize_formulas(wb)
     wb.save(out)
     return excel_safe(out.getvalue())
 
@@ -333,7 +345,19 @@ def _pdf_bytes(definition, html_snapshot=None):
             "Server-side PDF requires 'weasyprint'. Use the browser 'Print / Save as PDF' in the Report Builder, or install weasyprint on the server."
         ) from exc
     html = html_snapshot or build_html(definition)
-    return HTML(string=html).write_pdf()
+    return HTML(string=html, url_fetcher=_pdf_url_fetcher).write_pdf()
+
+
+def _pdf_url_fetcher(url: str, *args, **kwargs):
+    """SEC-052: the report HTML can come from a client snapshot, and WeasyPrint's
+    default fetcher follows any URL - including file:// paths on the server and
+    internal http hosts. Only inline data: assets are loaded; everything else
+    renders as missing."""
+    from weasyprint import default_url_fetcher
+
+    if (url or "").lower().startswith("data:"):
+        return default_url_fetcher(url, *args, **kwargs)
+    raise ValueError(f"blocked external resource in report PDF: {url[:80]}")
 
 
 def export_report(definition, fmt, html_snapshot=None):

@@ -43,6 +43,8 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from models_new import GenerationRecord
+from providers.normalize_retry import normalize_with_race_retry
+from providers.safe_values import finite_float, finite_int  # round 11 (BUG-R11-B4-03)
 from providers.heygen.constants import (
     GENERATION_SOURCE_LIVE_CAPTURE,
     GENERATION_SOURCE_RECONCILIATION,
@@ -61,6 +63,8 @@ from providers.heygen.constants import (
     PROVIDER,
 )
 from providers.heygen.models import HeygenCaptureEvent, HeygenGeneration
+
+from providers.owner_guard import is_other_owners_row, may_write, merge_metadata  # round 10 (SEC-B4-07) / round 11
 
 logger = logging.getLogger("heygen_normalization")
 
@@ -89,17 +93,12 @@ def _s(value: Any, max_length: Optional[int] = None) -> Optional[str]:
 
 
 def _i(value: Any) -> Optional[int]:
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    return finite_int(value)  # round 11 (BUG-R11-B4-03): int(inf) raised OverflowError
 
 
 def _f(value: Any) -> Optional[float]:
-    try:
-        return float(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    # Round 11 (BUG-R11-B4-03): NaN / Infinity / absurd numbers -> None, never into Money columns.
+    return finite_float(value)
 
 
 def _parse_dt(value: Any) -> Optional[datetime]:
@@ -382,6 +381,9 @@ def _extract_fields(payload: dict) -> dict:
 
 
 _OUTPUT_URL_FIELDS = ("video_url", "download_url", "preview_url")
+# Round 10 (SEC-B4-07): the owner's content a teammate's event may not replace.
+_OWNER_PROMPT_FIELDS = ("script_text", "prompt_length")
+_OWNER_URL_FIELDS = ("video_url", "thumbnail_url", "download_url", "preview_url", "share_url", "storage_url")
 _VIDEO_FILE_ID_RE = re.compile(r"/([0-9a-f]{32})\.(?:mp4|webm|mov)(?:[?#]|$)", re.IGNORECASE)
 
 
@@ -528,6 +530,8 @@ def normalize_capture_event(db: Session, event: HeygenCaptureEvent) -> Optional[
     is_new = existing is None
 
     is_stale_snapshot = (not is_new) and _is_stale_snapshot(generation, fields)
+    # Round 9/10 (SEC-B4-07): someone else's generation seen by a teammate - see providers/owner_guard.py.
+    other_owners_row = is_other_owners_row(generation, event, is_new=is_new)
     if is_stale_snapshot:
         logger.info(
             "heygen normalization: keeping stored columns for video_id=%s - "
@@ -557,27 +561,30 @@ def normalize_capture_event(db: Session, event: HeygenCaptureEvent) -> Optional[
                     field_name, event.id, known_video_id,
                 )
                 continue
-            if is_new or value is not None:
+            if (is_new or value is not None) and may_write(
+                generation, field_name, value, other_owners_row=other_owners_row,
+                prompt_fields=_OWNER_PROMPT_FIELDS, url_fields=_OWNER_URL_FIELDS,
+            ):
                 setattr(generation, field_name, value)
 
         for field_name in ("metadata_json", "source_metadata_json"):
-            incoming = fields[field_name]
-            stored = getattr(generation, field_name)
-            if is_new or not stored:
-                setattr(generation, field_name, incoming)
-            elif incoming:
-                merged = dict(stored)
-                merged.update(incoming)
-                setattr(generation, field_name, merged)
+            # Round 11 (BUG-R11-B4-02): on someone else's video a teammate's snapshot only adds keys.
+            merge_metadata(generation, field_name, fields[field_name], is_new=is_new,
+                           other_owners_row=other_owners_row)
 
     if not is_stale_snapshot:
         generation.source_capture_event_id = event.id
+    # Round 9 (SEC-B4-07): a teammate on the shared account seeing someone else's
+    # (already owned) generation must not re-attribute it - their event may refresh
+    # provider state, but the task / client link and the account are only filled in
+    # when empty, never replaced.
     generation.tool_id = event.tool_id
-    generation.credential_id = event.credential_id
-    if event.linked_task_id is not None:
+    if not other_owners_row or generation.credential_id is None:
+        generation.credential_id = event.credential_id
+    if event.linked_task_id is not None and (not other_owners_row or generation.linked_task_id is None):
         generation.linked_task_id = event.linked_task_id
         generation.linked_task_name = event.linked_task_name
-    if event.linked_client_id is not None:
+    if event.linked_client_id is not None and (not other_owners_row or generation.linked_client_id is None):
         generation.linked_client_id = event.linked_client_id
         generation.linked_client_name = event.linked_client_name
     if is_new:
@@ -745,13 +752,11 @@ def normalize_capture_events_batch(db: Session, events: list[HeygenCaptureEvent]
         return stats
     pending_since_commit = 0
     for event in events:
-        savepoint = db.begin_nested()
         try:
-            generation = normalize_capture_event(db, event)
-            savepoint.commit()
+            # BUG-014 (round 10): one retry after a lost insert race (providers/normalize_retry.py).
+            generation = normalize_with_race_retry(db, normalize_capture_event, event)
             stats["normalized" if generation is not None else "skipped"] += 1
         except Exception:
-            savepoint.rollback()
             stats["errors"] += 1
             logger.exception(
                 "heygen normalization failed for capture_event_id=%s - skipped this cycle, "

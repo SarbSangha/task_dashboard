@@ -17,6 +17,7 @@ import { useAuth } from '../../../../context/AuthContext';
 import { useDebouncedValue } from '../../../../hooks/useDebouncedValue';
 import { localDateToUtcRange } from '../../../../utils/dateTime';
 import { doesTaskMatchDate, getTaskSearchText } from '../../../../utils/taskListFilters';
+import { WITHDRAW_IMPROVEMENT_ACTION, confirmAndWithdrawImprovement } from '../../../../utils/withdrawImprovement';
 
 const OUTBOX_PAGE_STEP = 50;
 
@@ -196,10 +197,11 @@ const OutboxModal = ({ isOpen, onClose, onEditTask, onMinimizedChange, onActivat
       );
       if (holdUntilText === null) return;
 
-      const comments = (await showPrompt('Optional reason for holding this task:', {
+      const comments = await showPrompt('Optional reason for holding this task:', {
         title: 'Hold Reason',
         defaultValue: '',
-      })) ?? '';
+      });
+      if (comments === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
 
       try {
         await taskAPI.holdTask(task.id, {
@@ -220,10 +222,11 @@ const OutboxModal = ({ isOpen, onClose, onEditTask, onMinimizedChange, onActivat
         { title: 'Unhold Task' }
       );
       if (!confirmed) return;
-      const comments = (await showPrompt('Optional note for resuming this task:', {
+      const comments = await showPrompt('Optional note for resuming this task:', {
         title: 'Unhold Note',
         defaultValue: '',
-      })) ?? '';
+      });
+      if (comments === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
       try {
         await taskAPI.unholdTask(task.id, comments.trim());
         invalidateOutboxCache();
@@ -234,16 +237,31 @@ const OutboxModal = ({ isOpen, onClose, onEditTask, onMinimizedChange, onActivat
       return;
     }
 
+    if (action === WITHDRAW_IMPROVEMENT_ACTION) {
+      try {
+        const withdrawn = await confirmAndWithdrawImprovement(task, showPrompt);
+        if (!withdrawn) return;
+        invalidateOutboxCache();
+        await refetch();
+      } catch (error) {
+        await showAlert(error?.response?.data?.detail || 'Failed to withdraw the improvement request', {
+          title: 'Withdraw Failed',
+        });
+      }
+      return;
+    }
+
     if (action === 'revoke_task') {
       const confirmed = await showConfirm(
         'Revoke this task? This will mark it as revoked (regularised) for receivers.',
         { title: 'Revoke Task' }
       );
       if (!confirmed) return;
-      const comments = (await showPrompt('Optional reason for revoking this task:', {
+      const comments = await showPrompt('Optional reason for revoking this task:', {
         title: 'Revoke Reason',
         defaultValue: '',
-      })) ?? '';
+      });
+      if (comments === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
       try {
         await taskAPI.revokeTask(task.id, comments.trim());
         invalidateOutboxCache();

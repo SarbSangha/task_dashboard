@@ -1,0 +1,1118 @@
+{
+  "overall": {
+    "score": 93,
+    "grade": "C",
+    "basis": "weighted by lines of code across the inventory"
+  },
+  "open_by_severity": {
+    "critical": 0,
+    "high": 1,
+    "medium": 14,
+    "low": 29,
+    "info": 0
+  },
+  "by_status": {
+    "fixed": 84,
+    "accepted": 2,
+    "dismissed": 18,
+    "open": 44
+  },
+  "components": [
+    {
+      "layer": "backend",
+      "component": "IT Tools Vault & Extension Sessions",
+      "criticality": "high",
+      "loc": 7308,
+      "score": 77,
+      "grade": "B",
+      "subscores": {
+        "security": 9.5,
+        "leaks": 10,
+        "bugs": 6.6,
+        "perf_scale": 9.0,
+        "design": 8.5
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 8,
+      "critical": 0,
+      "high": 0,
+      "rank": 1
+    },
+    {
+      "layer": "backend",
+      "component": "Provider Capture APIs",
+      "criticality": "high",
+      "loc": 39064,
+      "score": 84,
+      "grade": "B",
+      "subscores": {
+        "security": 8.0,
+        "leaks": 10,
+        "bugs": 8.9,
+        "perf_scale": 10,
+        "design": 8.5
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 5,
+      "critical": 0,
+      "high": 0,
+      "rank": 2
+    },
+    {
+      "layer": "backend",
+      "component": "Sheets & Sheet Activity",
+      "criticality": "medium",
+      "loc": 4079,
+      "score": 92,
+      "grade": "A",
+      "subscores": {
+        "security": 7.5,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 2,
+      "critical": 0,
+      "high": 0,
+      "rank": 3
+    },
+    {
+      "layer": "backend",
+      "component": "Reports & Credit Reports",
+      "criticality": "medium",
+      "loc": 30015,
+      "score": 94,
+      "grade": "A",
+      "subscores": {
+        "security": 8.8,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 9.5
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 3,
+      "critical": 0,
+      "high": 0,
+      "rank": 4
+    },
+    {
+      "layer": "backend",
+      "component": "Generation Records, AI Library & Data Export",
+      "criticality": "high",
+      "loc": 8361,
+      "score": 95,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 9.5,
+        "bugs": 9.2,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 3,
+      "critical": 0,
+      "high": 0,
+      "rank": 5
+    },
+    {
+      "layer": "backend",
+      "component": "Tasks API",
+      "criticality": "high",
+      "loc": 10610,
+      "score": 95,
+      "grade": "A",
+      "subscores": {
+        "security": 8.5,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 6
+    },
+    {
+      "layer": "backend",
+      "component": "Data Layer & Migrations",
+      "criticality": "medium",
+      "loc": 6427,
+      "score": 95,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 8.5
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 7
+    },
+    {
+      "layer": "backend",
+      "component": "Extension Release",
+      "criticality": "high",
+      "loc": 864,
+      "score": 96,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 9.5,
+        "bugs": 10,
+        "perf_scale": 9.5,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 2,
+      "critical": 0,
+      "high": 0,
+      "rank": 8
+    },
+    {
+      "layer": "backend",
+      "component": "Auth & Sessions",
+      "criticality": "high",
+      "loc": 3137,
+      "score": 98,
+      "grade": "A",
+      "subscores": {
+        "security": 9.5,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 9
+    },
+    {
+      "layer": "backend",
+      "component": "File Upload & Storage",
+      "criticality": "high",
+      "loc": 1595,
+      "score": 98,
+      "grade": "A",
+      "subscores": {
+        "security": 9.5,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 10
+    },
+    {
+      "layer": "backend",
+      "component": "Claude Code tracking",
+      "criticality": null,
+      "loc": null,
+      "score": 98,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 9.5,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 11
+    },
+    {
+      "layer": "backend",
+      "component": "Admin & Roles",
+      "criticality": "high",
+      "loc": 3099,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 12
+    },
+    {
+      "layer": "backend",
+      "component": "Direct Sign-in",
+      "criticality": "high",
+      "loc": 379,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 13
+    },
+    {
+      "layer": "backend",
+      "component": "AI Assistant",
+      "criticality": "medium",
+      "loc": 1332,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 14
+    },
+    {
+      "layer": "backend",
+      "component": "App Core & Background Jobs",
+      "criticality": "medium",
+      "loc": 4333,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 15
+    },
+    {
+      "layer": "backend",
+      "component": "Messaging & Notifications",
+      "criticality": "medium",
+      "loc": 5635,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 16
+    },
+    {
+      "layer": "backend",
+      "component": "One-off Repair Scripts",
+      "criticality": "low",
+      "loc": 2789,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 17
+    },
+    {
+      "layer": "frontend",
+      "component": "Extension Background & Credentials",
+      "criticality": "high",
+      "loc": 13505,
+      "score": 82,
+      "grade": "C",
+      "subscores": {
+        "security": 6.0,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 9.5,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": true,
+      "findings": 4,
+      "critical": 0,
+      "high": 1,
+      "rank": 1
+    },
+    {
+      "layer": "frontend",
+      "component": "Extension Capture Scripts",
+      "criticality": "medium",
+      "loc": 23357,
+      "score": 83,
+      "grade": "B",
+      "subscores": {
+        "security": 8.5,
+        "leaks": 10,
+        "bugs": 8.5,
+        "perf_scale": 10,
+        "design": 8.0
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 4,
+      "critical": 0,
+      "high": 0,
+      "rank": 2
+    },
+    {
+      "layer": "frontend",
+      "component": "Workspace Tools Launcher",
+      "criticality": "high",
+      "loc": 32521,
+      "score": 92,
+      "grade": "A",
+      "subscores": {
+        "security": 9.5,
+        "leaks": 10,
+        "bugs": 9.5,
+        "perf_scale": 9.5,
+        "design": 9.5
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 4,
+      "critical": 0,
+      "high": 0,
+      "rank": 3
+    },
+    {
+      "layer": "frontend",
+      "component": "Cursor Extension",
+      "criticality": "low",
+      "loc": 1032,
+      "score": 97,
+      "grade": "A",
+      "subscores": {
+        "security": 9.7,
+        "leaks": 9.5,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 2,
+      "critical": 0,
+      "high": 0,
+      "rank": 4
+    },
+    {
+      "layer": "frontend",
+      "component": "Tasks UI",
+      "criticality": "medium",
+      "loc": 12595,
+      "score": 98,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 9.5,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 5
+    },
+    {
+      "layer": "frontend",
+      "component": "Extension Auto-login Scripts",
+      "criticality": "high",
+      "loc": 49073,
+      "score": 99,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 9.7,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 1,
+      "critical": 0,
+      "high": 0,
+      "rank": 6
+    },
+    {
+      "layer": "frontend",
+      "component": "Admin Queue UI",
+      "criticality": "high",
+      "loc": 7713,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 7
+    },
+    {
+      "layer": "frontend",
+      "component": "Frontend Auth & API Client",
+      "criticality": "high",
+      "loc": 4922,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 8
+    },
+    {
+      "layer": "frontend",
+      "component": "AI Library, Sheets & Settings UI",
+      "criticality": "medium",
+      "loc": 6563,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 9
+    },
+    {
+      "layer": "frontend",
+      "component": "Messaging UI",
+      "criticality": "medium",
+      "loc": 11481,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 10
+    },
+    {
+      "layer": "frontend",
+      "component": "Realtime, Push & Activity Hooks",
+      "criticality": "medium",
+      "loc": 1752,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 11
+    },
+    {
+      "layer": "frontend",
+      "component": "Reports UI",
+      "criticality": "medium",
+      "loc": 18312,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 12
+    },
+    {
+      "layer": "frontend",
+      "component": "Extension Other",
+      "criticality": "low",
+      "loc": 644,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 13
+    },
+    {
+      "layer": "frontend",
+      "component": "Frontend Shell & Shared UI",
+      "criticality": "low",
+      "loc": 4980,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 14
+    },
+    {
+      "layer": "infra",
+      "component": "Deploy & Config",
+      "criticality": "medium",
+      "loc": 285,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 1
+    },
+    {
+      "layer": "infra",
+      "component": "Edge Worker",
+      "criticality": "medium",
+      "loc": 372,
+      "score": 100,
+      "grade": "A",
+      "subscores": {
+        "security": 10,
+        "leaks": 10,
+        "bugs": 10,
+        "perf_scale": 10,
+        "design": 10
+      },
+      "confirmed_critical": false,
+      "confirmed_high": false,
+      "findings": 0,
+      "critical": 0,
+      "high": 0,
+      "rank": 2
+    }
+  ],
+  "fix_plan": [
+    {
+      "rank": 1,
+      "id": "SEC-061",
+      "title": "SEC-001 fix is not released: manifest version unchanged (0.1.103) and the signed release-output/extension.zip still contains the *.workers.dev / *.onrender.com trust",
+      "component": "Extension Background & Credentials",
+      "severity": "high",
+      "effort": "S",
+      "priority": 18.0
+    },
+    {
+      "rank": 2,
+      "id": "SEC-027",
+      "title": "Flow asset upload lets any ticketed user overwrite any generation mirrored video or image",
+      "component": "Provider Capture APIs",
+      "severity": "medium",
+      "effort": "S",
+      "priority": 6.0
+    },
+    {
+      "rank": 3,
+      "id": "SEC-060",
+      "title": "Sheet Activity scope ignores the per-sheet open permission, and an Add Sheets grantee can register any spreadsheet id to read its full edit history",
+      "component": "Sheets & Sheet Activity",
+      "severity": "medium",
+      "effort": "S",
+      "priority": 6.0
+    },
+    {
+      "rank": 4,
+      "id": "BUG-008",
+      "title": "Kling event_date is stored as a UTC date for history events and server fallbacks, and the 'earliest wins' rule overwrites the extension's IST date",
+      "component": "IT Tools Vault & Extension Sessions",
+      "severity": "medium",
+      "effort": "S",
+      "priority": 6.0
+    },
+    {
+      "rank": 5,
+      "id": "BUG-005",
+      "title": "ChatGPT capture queue and usage-event retry queue use unlocked read-modify-write on chrome.storage - concurrent events are silently lost",
+      "component": "Extension Capture Scripts",
+      "severity": "medium",
+      "effort": "S",
+      "priority": 6.0
+    },
+    {
+      "rank": 6,
+      "id": "SEC-030",
+      "title": "Generation output URL/download endpoints only need require_user: any employee can enumerate record_id and fetch every other user AI output",
+      "component": "Reports & Credit Reports",
+      "severity": "medium",
+      "effort": "S",
+      "priority": 4.2
+    },
+    {
+      "rank": 7,
+      "id": "SEC-033",
+      "title": "Activity clock trusts client-reported active/idle seconds: an employee can post a full day of active time",
+      "component": "Tasks API",
+      "severity": "medium",
+      "effort": "M",
+      "priority": 3.0
+    },
+    {
+      "rank": 8,
+      "id": "SEC-046",
+      "title": "Open redirect on /api/files/open, /thumbnail and /download for any http(s) URL",
+      "component": "File Upload & Storage",
+      "severity": "low",
+      "effort": "S",
+      "priority": 3.0
+    },
+    {
+      "rank": 9,
+      "id": "SEC-048",
+      "title": "Auto-login URL /launch/TICKET is an unauthenticated, replayable bearer link that renders the plaintext password",
+      "component": "IT Tools Vault & Extension Sessions",
+      "severity": "low",
+      "effort": "S",
+      "priority": 3.0
+    },
+    {
+      "rank": 10,
+      "id": "SEC-050",
+      "title": "Unauthenticated /sync/cursor writes: anyone can overwrite reconciliation cursors for any credential_id",
+      "component": "Provider Capture APIs",
+      "severity": "low",
+      "effort": "S",
+      "priority": 3.0
+    },
+    {
+      "rank": 11,
+      "id": "SEC-063",
+      "title": "Startup clean-up misses the persisted Claude capture queue: events pinned to a foreign apiBase are still uploaded there after the fix",
+      "component": "Extension Background & Credentials",
+      "severity": "low",
+      "effort": "S",
+      "priority": 3.0
+    },
+    {
+      "rank": 12,
+      "id": "ARCH-006",
+      "title": "Per-process in-memory state breaks with 2 workers / 2 hosts: OTP single-use tickets, presence sockets, avatar cache, rate limits, realtime bus",
+      "component": "IT Tools Vault & Extension Sessions",
+      "severity": "medium",
+      "effort": "M",
+      "priority": 3.0
+    },
+    {
+      "rank": 13,
+      "id": "SEC-059",
+      "title": "Sheet Activity webhook secret lives in a container-bound Apps Script, so every spreadsheet editor can read it and forge audit history for any spreadsheet",
+      "component": "Sheets & Sheet Activity",
+      "severity": "medium",
+      "effort": "M",
+      "priority": 2.1
+    },
+    {
+      "rank": 14,
+      "id": "BUG-007",
+      "title": "Kling history-scan usage events are owned by whoever's browser listed the job, so usage reports credit the viewer",
+      "component": "IT Tools Vault & Extension Sessions",
+      "severity": "medium",
+      "effort": "M",
+      "priority": 2.1
+    },
+    {
+      "rank": 15,
+      "id": "SEC-057",
+      "title": "Extension and usage tickets are put in the third-party tool URL's query string",
+      "component": "Workspace Tools Launcher",
+      "severity": "low",
+      "effort": "S",
+      "priority": 2.0
+    },
+    {
+      "rank": 16,
+      "id": "SEC-022",
+      "title": "Usage, credit-ledger and balance telemetry is accepted from page-forgeable window.postMessage and uploaded with the user's session",
+      "component": "Extension Capture Scripts",
+      "severity": "medium",
+      "effort": "L",
+      "priority": 2.0
+    },
+    {
+      "rank": 17,
+      "id": "ARCH-007",
+      "title": "Ownership/identity resolution is copy-pasted into ~13 provider pipelines; this is the root cause behind the merge_duplicate_* / reset_misattributed_* repair scripts",
+      "component": "Provider Capture APIs",
+      "severity": "medium",
+      "effort": "L",
+      "priority": 2.0
+    },
+    {
+      "rank": 18,
+      "id": "BUG-010",
+      "title": "OTP / auth-link one-time ticket guard is racy, in-process, and purged before the ticket expires",
+      "component": "IT Tools Vault & Extension Sessions",
+      "severity": "low",
+      "effort": "S",
+      "priority": 2.0
+    },
+    {
+      "rank": 19,
+      "id": "BUG-013",
+      "title": "Capture-event idempotency key includes a nullable credential_id, so the unique index does not dedupe events whose credential could not be resolved (11 providers)",
+      "component": "Provider Capture APIs",
+      "severity": "low",
+      "effort": "S",
+      "priority": 2.0
+    },
+    {
+      "rank": 20,
+      "id": "LEAK-009",
+      "title": "24-hour usage/extension tickets sent in query strings to /api/clients/active",
+      "component": "Generation Records, AI Library & Data Export",
+      "severity": "low",
+      "effort": "S",
+      "priority": 2.0
+    },
+    {
+      "rank": 21,
+      "id": "PERF-005",
+      "title": "Dashboard tab polls the service worker twice (3s and 5s) and writes sessionTokenSyncedAt to storage on every tick",
+      "component": "Extension Background & Credentials",
+      "severity": "low",
+      "effort": "S",
+      "priority": 2.0
+    },
+    {
+      "rank": 22,
+      "id": "PERF-007",
+      "title": "Every tool launch takes a FOR UPDATE lock on the tool row, even for non-single-seat tools, held through decryption and audit insert",
+      "component": "IT Tools Vault & Extension Sessions",
+      "severity": "low",
+      "effort": "S",
+      "priority": 2.0
+    },
+    {
+      "rank": 23,
+      "id": "BUG-026",
+      "title": "Databank 'load more' response from an old filter is merged into the new filter's results",
+      "component": "Tasks UI",
+      "severity": "low",
+      "effort": "S",
+      "priority": 2.0
+    },
+    {
+      "rank": 24,
+      "id": "MNT-001",
+      "title": "ChatGPT MAIN-world raw-frame archive (3000 untruncated frames) and export/clear hooks are always on and exposed on window",
+      "component": "Extension Capture Scripts",
+      "severity": "low",
+      "effort": "S",
+      "priority": 2.0
+    },
+    {
+      "rank": 25,
+      "id": "REL-010",
+      "title": "OTLP gunzip silently accepts truncated/multi-member gzip, and the handler now holds a pooled DB connection while the body streams",
+      "component": "Claude Code tracking",
+      "severity": "low",
+      "effort": "S",
+      "priority": 2.0
+    },
+    {
+      "rank": 26,
+      "id": "BUG-009",
+      "title": "Kling usage-report excludes every generate_click with NULL source: NOT(a AND b) is NULL in SQL",
+      "component": "IT Tools Vault & Extension Sessions",
+      "severity": "low",
+      "effort": "S",
+      "priority": 1.4
+    },
+    {
+      "rank": 27,
+      "id": "BUG-022",
+      "title": "Generation claim is check-then-act without a row lock: two users can both 'win' a claim",
+      "component": "Generation Records, AI Library & Data Export",
+      "severity": "low",
+      "effort": "S",
+      "priority": 1.4
+    },
+    {
+      "rank": 28,
+      "id": "LEAK-006",
+      "title": "Auto-login MutationObservers on document.body subtree and 4s keep-alive intervals are never disconnected after login settles",
+      "component": "Extension Auto-login Scripts",
+      "severity": "low",
+      "effort": "S",
+      "priority": 1.4
+    },
+    {
+      "rank": 29,
+      "id": "BUG-014",
+      "title": "Normalization that loses a concurrent-insert race is dropped for good: the newer snapshot (completed status, credits) is never re-normalized",
+      "component": "Provider Capture APIs",
+      "severity": "medium",
+      "effort": "M",
+      "priority": 1.2
+    },
+    {
+      "rank": 30,
+      "id": "SEC-045",
+      "title": "Background trusts message.tabId over sender.tab.id for credential/OTP/TOTP/auth-link requests (confused deputy)",
+      "component": "Extension Background & Credentials",
+      "severity": "low",
+      "effort": "S",
+      "priority": 1.0
+    },
+    {
+      "rank": 31,
+      "id": "BUG-027",
+      "title": "Launch-history refresh in the usage poll is not aborted, so an old response can overwrite rows for new filters",
+      "component": "Workspace Tools Launcher",
+      "severity": "low",
+      "effort": "S",
+      "priority": 1.0
+    },
+    {
+      "rank": 32,
+      "id": "CHK-003",
+      "title": "Fleet-wide fixed-interval polling: every extension polls /installs/command every 60 s (~7 queries + 1 write) and every Tools tab polls single-seat status every 6 s",
+      "component": "Extension Release",
+      "severity": "low",
+      "effort": "M",
+      "priority": 1.0
+    },
+    {
+      "rank": 33,
+      "id": "LEAK-007",
+      "title": "Extension release signing key written to disk unencrypted",
+      "component": "Extension Release",
+      "severity": "low",
+      "effort": "S",
+      "priority": 1.0
+    },
+    {
+      "rank": 34,
+      "id": "PERF-008",
+      "title": "Flow/Suno balance POSTs decrypt every company credential on every page load to find the signed-in account",
+      "component": "IT Tools Vault & Extension Sessions",
+      "severity": "low",
+      "effort": "M",
+      "priority": 1.0
+    },
+    {
+      "rank": 35,
+      "id": "PERF-010",
+      "title": "Admin polling in Tools and capture centers keeps running in hidden tabs and minimized windows, with no in-flight guard",
+      "component": "Workspace Tools Launcher",
+      "severity": "low",
+      "effort": "S",
+      "priority": 1.0
+    },
+    {
+      "rank": 36,
+      "id": "REL-007",
+      "title": "Recovery import's failure handler commits without rolling back: the audit stays 'started' forever, or partial writes commit",
+      "component": "Generation Records, AI Library & Data Export",
+      "severity": "low",
+      "effort": "S",
+      "priority": 1.0
+    },
+    {
+      "rank": 37,
+      "id": "ARCH-003",
+      "title": "Schema is managed by four overlapping mechanisms with no version table; one 2.5k-line transaction issues 202 non-concurrent CREATE INDEX",
+      "component": "Data Layer & Migrations",
+      "severity": "medium",
+      "effort": "L",
+      "priority": 1.0
+    },
+    {
+      "rank": 38,
+      "id": "ARCH-005",
+      "title": "Duplicated client code: two ~87k-line extension trees and 11 near-identical task-modal content scripts",
+      "component": "Extension Capture Scripts",
+      "severity": "medium",
+      "effort": "L",
+      "priority": 1.0
+    },
+    {
+      "rank": 39,
+      "id": "LEAK-005",
+      "title": "Cursor extension leaves the Claude Code OTLP bearer token in ~/.claude/settings.json.bak after disconnect",
+      "component": "Cursor Extension",
+      "severity": "low",
+      "effort": "S",
+      "priority": 1.0
+    },
+    {
+      "rank": 40,
+      "id": "SEC-021",
+      "title": "Cursor extension: serverUrl/apiKey/databasePath/sendPromptText are workspace-overridable, so a repo's .vscode/settings.json can redirect prompt history",
+      "component": "Cursor Extension",
+      "severity": "low",
+      "effort": "S",
+      "priority": 0.7
+    },
+    {
+      "rank": 41,
+      "id": "SEC-020",
+      "title": "Vault encryption key, session signing and launch-ticket HMAC all derive from SECRET_KEY; hard-coded fallback has no production guard",
+      "component": "Auth & Sessions",
+      "severity": "low",
+      "effort": "M",
+      "priority": 0.5
+    },
+    {
+      "rank": 42,
+      "id": "SEC-051",
+      "title": "Output download proxy validates DNS then lets httpx resolve again (DNS-rebinding TOCTOU) on URLs from captured, extension-supplied data",
+      "component": "Reports & Credit Reports",
+      "severity": "low",
+      "effort": "M",
+      "priority": 0.4
+    },
+    {
+      "rank": 43,
+      "id": "MNT-005",
+      "title": "Tools.jsx is a 4,785-line component holding launch, credential admin, mailbox, usage and reporting state",
+      "component": "Workspace Tools Launcher",
+      "severity": "low",
+      "effort": "L",
+      "priority": 0.33
+    },
+    {
+      "rank": 44,
+      "id": "MNT-003",
+      "title": "Credits and rupee amounts are floats end to end (Float columns and Float rupee arithmetic in the cost SQL)",
+      "component": "Reports & Credit Reports",
+      "severity": "low",
+      "effort": "L",
+      "priority": 0.33
+    }
+  ],
+  "quick_wins": [
+    "SEC-061"
+  ],
+  "errors": [],
+  "warnings": []
+}

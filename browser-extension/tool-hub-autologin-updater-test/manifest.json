@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "RMW Tool Hub Auto Login (Updater test)",
   "description": "Auto-fills approved company tool credentials from the RMW Tool Hub.",
-  "version": "0.1.99",
+  "version": "0.1.113",
   "incognito": "split",
   "icons": {
     "16": "icons/icon16.png",
@@ -25,7 +25,6 @@
   "host_permissions": [
     "http://localhost/*",
     "http://127.0.0.1/*",
-    "http://192.168.1.15/*",
     "https://localhost/*",
     "https://127.0.0.1/*",
     "https://dashboard.ritzmediaworld.in/*",
@@ -36,7 +35,6 @@
     "http://dashboard.ritzmediaworld.com/*",
     "https://*.ritzmediaworld.com/*",
     "http://*.ritzmediaworld.com/*",
-    "https://192.168.1.15/*",
     "https://behance.net/*",
     "https://*.behance.net/*",
     "https://auth.services.adobe.com/*",
@@ -53,6 +51,7 @@
     "https://app.envato.com/*",
     "https://elements.envato.com/*",
     "https://market.envato.com/*",
+    "https://account.envato.com/*",
     "https://freepik.com/*",
     "https://*.freepik.com/*",
     "https://genspark.ai/*",
@@ -92,8 +91,8 @@
     "https://login.microsoftonline.com/*",
     "https://login.live.com/*",
     "https://login.microsoft.com/*",
-    "https://*.onrender.com/*",
-    "https://*.workers.dev/*"
+    "https://task-dashboard-fg5d.onrender.com/*",
+    "https://task-dashboard-1-um9m.onrender.com/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -102,21 +101,13 @@
     {
       "matches": [
         "https://dashboard.ritzmediaworld.in/*",
-        "http://dashboard.ritzmediaworld.in/*",
-        "https://*.ritzmediaworld.in/*",
-        "http://*.ritzmediaworld.in/*",
         "https://dashboard.ritzmediaworld.com/*",
-        "http://dashboard.ritzmediaworld.com/*",
-        "https://*.ritzmediaworld.com/*",
-        "http://*.ritzmediaworld.com/*",
-        "https://*.onrender.com/*",
-        "https://*.workers.dev/*",
+        "https://task-dashboard-fg5d.onrender.com/*",
+        "https://task-dashboard-1-um9m.onrender.com/*",
         "http://localhost/*",
         "http://127.0.0.1/*",
-        "http://192.168.1.15/*",
         "https://localhost/*",
-        "https://127.0.0.1/*",
-        "https://192.168.1.15/*"
+        "https://127.0.0.1/*"
       ],
       "js": [
         "content-dashboard.js"
@@ -181,6 +172,27 @@
     },
     {
       "matches": [
+        "https://claude.ai/*",
+        "https://*.claude.ai/*"
+      ],
+      "js": [
+        "content-claude-subscription-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://claude.ai/*",
+        "https://*.claude.ai/*"
+      ],
+      "js": [
+        "content-claude-subscription.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
         "https://enhancor.ai/*",
         "https://*.enhancor.ai/*"
       ],
@@ -195,6 +207,7 @@
         "https://chat.openai.com/*"
       ],
       "js": [
+        "chatgpt-stream-reducer.js",
         "content-chatgpt-network.js"
       ],
       "run_at": "document_start",
@@ -207,6 +220,7 @@
         "https://auth.openai.com/*"
       ],
       "js": [
+        "chatgpt-stream-reducer.js",
         "content-chatgpt-event-builder.js",
         "content-chatgpt-dom-observer.js",
         "content-chatgpt-attachment-capture.js",
@@ -216,6 +230,27 @@
       "run_at": "document_idle",
       "all_frames": true,
       "match_about_blank": true
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
+      "js": [
+        "content-chatgpt-subscription-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
+      "js": [
+        "content-chatgpt-subscription.js"
+      ],
+      "run_at": "document_start"
     },
     {
       "matches": [
@@ -359,6 +394,45 @@
         "content-figma-capture.js"
       ],
       "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.figma.com/*",
+        "https://figma.com/*"
+      ],
+      "js": [
+        "content-figma-subscription-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.figma.com/*",
+        "https://figma.com/*"
+      ],
+      "js": [
+        "content-figma-subscription.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://account.envato.com/*"
+      ],
+      "js": [
+        "content-envato-subscription.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://splice.com/*"
+      ],
+      "js": [
+        "content-splice-subscription.js"
+      ],
+      "run_at": "document_idle"
     },
     {
       "matches": [

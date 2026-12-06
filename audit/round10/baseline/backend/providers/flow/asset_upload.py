@@ -1,0 +1,159 @@
+# providers/flow/asset_upload.py
+"""Flow files uploaded by the browser extension.
+
+Since November 2026 Flow serves its files through signed-in addresses only:
+- a thumbnail at flow.google.com/asb/<token> (or lh3.googleusercontent.com/asb/<token>),
+- the video at .../asb/<token>=mm,18,15, which redirects to a
+  googlevideo.com/videoplayback link bound to the viewer's IP and expiring
+  within hours.
+Fetched from the server (no Google sign-in) every one of these answers an HTML
+sign-in page (checked 2026-11-11), so asset_mirror.py can't copy them. The
+extension downloads them in the signed-in browser instead and uploads the
+bytes here; they land in the same R2 keys the mirror uses
+(flow-mirror/<generation id>/...), so the dashboard shows them unchanged.
+
+POST /api/providers/flow/capture/assets/needed   which of these media ids still need files
+POST /api/providers/flow/capture/assets/{media_id} upload one file (kind: video | thumbnail | image)
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import List, Optional
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from pydantic import BaseModel, Field
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from database_config import get_operational_db
+from providers.flow.asset_mirror import MIRROR_KEY_PREFIX
+from providers.flow.capture import resolve_flow_actor, resolve_flow_tool
+from providers.flow.constants import PROVIDER
+from providers.flow.models import FlowGeneration
+from utils import r2_storage
+
+logger = logging.getLogger("flow_asset_upload")
+router = APIRouter()
+
+MAX_UPLOAD_BYTES = 150 * 1024 * 1024          # a long 1080p clip stays well under this
+MAX_MEDIA_IDS = 100
+KINDS = {"video": "video/", "thumbnail": "image/", "image": "image/"}
+EXTENSIONS = {"video/mp4": ".mp4", "video/webm": ".webm", "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+
+
+class AssetsNeededRequest(BaseModel):
+    media_ids: List[str] = Field(default_factory=list, max_length=MAX_MEDIA_IDS)
+    usage_ticket: Optional[str] = Field(None, max_length=4000)
+    extension_ticket: Optional[str] = Field(None, max_length=4000)
+
+
+def _broken_or_missing(key: Optional[str]) -> bool:
+    """No file yet, or the HTML page an earlier link-based copy stored (row 44)."""
+    return not key or key.lower().endswith((".html", ".htm", ".bin"))
+
+
+def _is_video(generation: FlowGeneration) -> bool:
+    settings = (generation.metadata_json or {}).get("rmwSettings") or {}
+    return (generation.media_type or "").lower() == "video" or (settings.get("type") or "").lower() == "video"
+
+
+def _actor(request: Request, db: Session, usage_ticket: Optional[str], extension_ticket: Optional[str]):
+    tool = resolve_flow_tool(db)
+    if not tool:
+        raise HTTPException(status_code=404, detail="Flow is not configured")
+    return resolve_flow_actor(request=request, db=db, tool=tool, usage_ticket=usage_ticket, extension_ticket=extension_ticket)
+
+
+@router.post("/capture/assets/needed")
+def assets_needed(payload: AssetsNeededRequest, request: Request, db: Session = Depends(get_operational_db)):
+    """Of the media ids visible in the signed-in Flow project, the captured
+    generations that still have no file (or a broken one), and what to send."""
+    _actor(request, db, payload.usage_ticket, payload.extension_ticket)
+    media_ids = sorted({f"{m}".strip()[:160] for m in payload.media_ids if f"{m}".strip()})
+    if not media_ids:
+        return {"success": True, "needed": []}
+    rows = (
+        db.query(FlowGeneration)
+        .filter(FlowGeneration.provider == PROVIDER, FlowGeneration.primary_media_id.in_(media_ids),
+                FlowGeneration.archived_at.is_(None),
+                or_(FlowGeneration.mirrored_asset_key.is_(None), FlowGeneration.mirrored_thumbnail_key.is_(None),
+                    FlowGeneration.mirrored_asset_key.ilike("%.html"), FlowGeneration.mirrored_asset_key.ilike("%.bin")))
+        .all()
+    )
+    needed = []
+    for row in rows:
+        video = _is_video(row)
+        kinds = []
+        if _broken_or_missing(row.mirrored_asset_key):
+            kinds.append("video" if video else "image")
+        if video and _broken_or_missing(row.mirrored_thumbnail_key):
+            kinds.append("thumbnail")
+        if kinds:
+            needed.append({"mediaId": row.primary_media_id, "generationId": row.id, "kinds": kinds})
+    return {"success": True, "needed": needed}
+
+
+@router.post("/capture/assets/{media_id}")
+def upload_asset(
+    media_id: str,
+    request: Request,
+    kind: str = Form(...),
+    file: UploadFile = File(...),
+    usage_ticket: Optional[str] = Form(None),
+    extension_ticket: Optional[str] = Form(None),
+    db: Session = Depends(get_operational_db),
+):
+    """One file for a captured Flow generation, downloaded by the extension in
+    the signed-in browser. Only an image or video is stored."""
+    _actor(request, db, usage_ticket, extension_ticket)
+    kind = (kind or "").strip().lower()
+    if kind not in KINDS:
+        raise HTTPException(status_code=400, detail="kind must be video, thumbnail or image")
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if not content_type.startswith(KINDS[kind]):
+        raise HTTPException(status_code=400, detail=f"A {kind} upload must be {KINDS[kind]}*, got {content_type or 'nothing'}")
+    generation = (
+        db.query(FlowGeneration)
+        .filter(FlowGeneration.provider == PROVIDER, FlowGeneration.primary_media_id == media_id[:160],
+                FlowGeneration.archived_at.is_(None))
+        .first()
+    )
+    if generation is None:
+        raise HTTPException(status_code=404, detail="No captured Flow generation with this media id")
+    if not r2_storage.is_configured():
+        raise HTTPException(status_code=503, detail="File storage isn't configured on the server")
+
+    data = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail="The file is empty")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="The file is too large")
+
+    suffix = "thumb" if kind == "thumbnail" else "asset"
+    key = f"{MIRROR_KEY_PREFIX}/{generation.id}/{uuid4().hex[:8]}-{suffix}{EXTENSIONS.get(content_type, '')}"
+    # Up to 150 MB to R2. A plain `def` handler runs in the thread pool, so the
+    # event loop keeps serving others; and the database connection goes back
+    # first - holding it idle in a transaction for the whole upload counted
+    # against the pool every other request needs. close() releases it (the
+    # rule tests/db_session_hold_smoke.py enforces); it also detaches
+    # `generation`, so the row is re-loaded by id before it is written to.
+    generation_id = generation.id
+    db.close()
+    r2_storage.put_object(key, data, content_type=content_type)
+    generation = db.get(FlowGeneration, generation_id)
+    if generation is None:
+        raise HTTPException(status_code=404, detail="The captured Flow generation was removed during the upload")
+    if kind == "thumbnail":
+        generation.mirrored_thumbnail_key = key
+    else:
+        generation.mirrored_asset_key = key
+        if kind == "video" and not generation.media_type:
+            generation.media_type = "video"
+    generation.asset_mirror_status = "mirrored"
+    generation.asset_mirror_attempted_at = datetime.utcnow()
+    generation.asset_mirror_error = None
+    db.commit()
+    logger.info("flow asset uploaded: generation=%s kind=%s bytes=%s", generation.id, kind, len(data))
+    return {"success": True, "generationId": generation.id, "kind": kind, "bytes": len(data)}

@@ -98,6 +98,8 @@ def _install_fakes(*, configured: bool = True):
     r2_storage.put_object = fake_put_object
     r2_storage.generate_presigned_url = fake_generate_presigned_url
     asset_mirror.httpx.Client = _FakeHttpClient
+    import _safe_fetch_test_adapter  # mirrors now stream via utils/safe_fetch (SEC-028 / LEAK-002)
+    _safe_fetch_test_adapter.install(_FakeHttpClient)
     return put_calls
 
 

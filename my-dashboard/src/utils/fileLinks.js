@@ -10,6 +10,9 @@ function appendFileParams(params, file) {
 
   if (file.url) params.set('url', file.url);
   if (file.path) params.set('path', file.path);
+  // Round 9 (SEC-B1-04): proof that this user uploaded it, so a just-uploaded
+  // file previews before it is attached to a task or message.
+  if (file.uploaderSig) params.set('sig', file.uploaderSig);
 }
 
 export function buildFileActionUrl(file, action = 'open', fallbackName) {
@@ -31,6 +34,27 @@ export function buildFileOpenUrl(file) {
 
 export function buildFileDownloadUrl(file, fallbackName) {
   return buildFileActionUrl(file, 'download', fallbackName);
+}
+
+// Round 9 (PERF-B1-03 fix-check): the server answers "busy, retry" (503) when
+// many new thumbnails are generated at once, and an <img> can't see the status.
+// Call from onError: retries a /api/files/thumbnail image (round 11, BUG-R11-B1-03: the
+// server now answers "busy" within ~1-2 s instead of holding a thread for up to 60 s, so the
+// browser waits instead - 5 tries, ~3 / 6 / 9 / 12 / 15 s apart, slightly randomised so a
+// gallery doesn't come back in one burst) and returns true while retrying; false means show
+// the fallback.
+export function retryThumbnailOnError(event, maxRetries = 5) {
+  const img = event?.currentTarget;
+  if (!img || !String(img.src || '').includes('/api/files/thumbnail')) return false;
+  const tries = Number(img.dataset.thumbRetries || 0);
+  if (tries >= maxRetries) return false;
+  img.dataset.thumbRetries = String(tries + 1);
+  const url = new URL(img.src, window.location.href);
+  url.searchParams.set('retry', String(tries + 1));
+  setTimeout(() => {
+    if (img.isConnected) img.src = url.toString();
+  }, 3000 * (tries + 1) + Math.floor(Math.random() * 1000));
+  return true;
 }
 
 export function buildFileThumbnailUrl(file, width = 360) {

@@ -1,0 +1,892 @@
+.kling-tab {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  padding: 0 20px 20px;
+}
+
+.kling-tab-subnav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 0;
+  flex: 0 0 auto;
+}
+
+.kling-subnav-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--color-text-secondary);
+  min-height: 30px;
+  border-radius: 8px;
+  padding: 6px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  transition: background-color var(--theme-transition-fast), color var(--theme-transition-fast),
+    border-color var(--theme-transition-fast);
+}
+
+.kling-subnav-tab:hover,
+.kling-subnav-tab:focus-visible {
+  color: var(--color-text);
+  background: var(--color-hover-surface);
+  outline: none;
+}
+
+.kling-subnav-tab.active {
+  color: var(--color-text);
+  background: var(--color-surface-muted);
+  border-color: var(--color-border-subtle);
+}
+
+.kling-filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--color-border-subtle);
+  flex: 0 0 auto;
+}
+
+.kling-filter-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.kling-search {
+  flex: 1 1 320px;
+  min-width: 220px;
+}
+
+.kling-active-project-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--color-border-subtle);
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+  border-radius: 999px;
+  padding: 4px 8px 4px 12px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.kling-active-project-chip button {
+  border: none;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px;
+}
+
+.kling-filter-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px 18px;
+  flex-wrap: wrap;
+}
+
+.kling-select-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  gap: 6px 10px;
+  flex: 1 1 520px;
+  min-width: 260px;
+}
+
+.kling-select-filters .trendings-filter-select-wrap {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-width: 0;
+}
+
+.kling-select-filters .trendings-filter-select-label {
+  font-size: 10px;
+}
+
+.kling-select-filters .trendings-filter-select {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.kling-tag-filter-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.kling-toggle-group {
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.kling-toggle-group .trendings-sort-btn {
+  min-height: 32px;
+  padding: 6px 12px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+@media (max-width: 900px) {
+  .kling-filter-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .kling-select-filters {
+    flex-basis: auto;
+    grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  }
+
+  .kling-toggle-group {
+    justify-content: flex-start;
+  }
+}
+
+.kling-results-area {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding-top: 14px;
+}
+
+.kling-state {
+  padding: 40px 16px;
+  text-align: center;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+}
+
+.kling-state-error {
+  color: var(--color-feedback-error-text);
+}
+
+/* Virtualized grid — mirrors .trendings-virtual-* structure */
+
+.kling-virtual-grid-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 360px;
+  width: 100%;
+}
+
+.kling-virtual-grid {
+  overflow-x: hidden !important;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-scrollbar-thumb) var(--color-scrollbar-track);
+  will-change: transform;
+}
+
+.kling-virtual-cell {
+  box-sizing: border-box;
+  padding: 0 12px 16px 0;
+}
+
+.kling-virtual-loading {
+  text-align: center;
+  padding: 10px;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.kling-virtual-loading-more {
+  padding: 4px 0 0;
+}
+
+/* Generation card */
+
+.kling-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: calc(100% - 16px);
+  border: 1px solid var(--color-border-subtle);
+  background: var(--color-surface);
+  border-radius: 14px;
+  padding: 12px;
+  overflow: hidden;
+  box-shadow: var(--shadow-soft);
+  transition: box-shadow var(--theme-transition-fast), transform var(--theme-transition-fast), border-color var(--theme-transition-fast);
+  will-change: transform;
+}
+
+.kling-card:hover {
+  box-shadow: var(--shadow-card);
+  transform: translateY(-2px) scale(1.008);
+}
+
+/* .kling-card's own height: calc(100% - 16px) above is tuned for Kling's
+   react-window virtualization, where the card sits inside a .kling-virtual-
+   cell that react-window gives an explicit fixed pixel height - the 16px
+   accounts for that cell's own bottom padding. HeyGen/Freepik's capture
+   grids (HeygenGenerationGrid.jsx/FreepikGenerationGrid.jsx) reuse this same
+   card CSS in a plain, non-virtualized CSS grid instead, where .kling-card
+   IS the grid item directly with no such fixed-height wrapper - cards whose
+   content is naturally taller (e.g. an extra linked-task/client tag row)
+   don't stretch to match their row's shorter siblings, so a row of cards
+   with different content lengths ends up with visibly uneven bottoms. Auto
+   height here lets the grid's default stretch alignment equalize every
+   card in a row to its tallest sibling instead. */
+.kling-plain-grid > .kling-card {
+  height: auto;
+}
+
+.kling-card.menu-open {
+  border-color: var(--color-border-strong);
+}
+
+/* Show the card's 3-dot trigger only on hover/focus for pointer devices;
+   touch devices (no real hover) always show it, since there's no hover
+   affordance to reveal it otherwise. */
+@media (hover: hover) and (pointer: fine) {
+  .kling-card-menu-trigger {
+    opacity: 0;
+    transition: opacity var(--theme-transition-fast);
+  }
+
+  .kling-card:hover .kling-card-menu-trigger,
+  .kling-card-menu-trigger:focus-visible,
+  .kling-card.menu-open .kling-card-menu-trigger {
+    opacity: 1;
+  }
+}
+
+/* Skeleton loading grid */
+
+.kling-skeleton-grid {
+  overflow: visible;
+}
+
+.kling-card-skeleton {
+  cursor: default;
+}
+
+.kling-card-skeleton:hover {
+  box-shadow: var(--shadow-soft);
+  transform: none;
+}
+
+.kling-card-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kling-card-skeleton-preview {
+  margin-bottom: 10px;
+}
+
+.kling-skeleton-grid-compact .kling-card-skeleton {
+  height: auto;
+  padding: 8px;
+}
+
+.kling-card-preview {
+  position: relative;
+  border-radius: 10px;
+  overflow: hidden;
+  cursor: pointer;
+  background: var(--color-surface-muted);
+  aspect-ratio: 4 / 3;
+  margin-bottom: 10px;
+}
+
+.kling-card-lazy-frame {
+  width: 100%;
+  height: 100%;
+}
+
+/* Small play mark on a video card's poster, so it isn't mistaken for an image */
+.kling-card-video-mark {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-left: 2px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  background: rgba(15, 23, 42, 0.68);
+  color: #ffffff;
+  font-size: 11px;
+  line-height: 1;
+  pointer-events: none;
+}
+
+.kling-card-image {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.kling-card-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.kling-card-favorite {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--color-border-subtle);
+  background: color-mix(in srgb, var(--color-surface-modal) 82%, transparent);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  transition: color var(--theme-transition-fast), background-color var(--theme-transition-fast);
+}
+
+.kling-card-favorite.active {
+  color: var(--color-feedback-warning-text);
+}
+
+.kling-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.kling-card-top-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.kling-card-menu-wrap {
+  position: relative;
+}
+
+.kling-card-prompt {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text);
+  line-height: 1.35;
+  cursor: pointer;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.kling-card-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.kling-card-owner-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.kling-card-meta {
+  margin: 0;
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.kling-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.kling-card-tag-chip {
+  border: 1px solid var(--color-border-subtle);
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.kling-card-tag-chip-overflow {
+  color: var(--color-text-secondary);
+}
+
+/* Projects explorer */
+
+.kling-projects-explorer {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding-top: 14px;
+  gap: 14px;
+}
+
+.kling-projects-toolbar {
+  display: flex;
+  gap: 10px;
+}
+
+.kling-projects-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 14px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding-bottom: 8px;
+}
+
+.kling-project-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  text-align: left;
+  border: 1px solid var(--color-border-subtle);
+  background: var(--color-surface);
+  border-radius: 14px;
+  padding: 0;
+  overflow: hidden;
+  cursor: pointer;
+  box-shadow: var(--shadow-soft);
+  transition: box-shadow var(--theme-transition-fast), transform var(--theme-transition-fast);
+}
+
+.kling-project-card:hover,
+.kling-project-card:focus-visible {
+  box-shadow: var(--shadow-card);
+  transform: translateY(-1px);
+  outline: none;
+}
+
+.kling-project-card-cover {
+  height: 64px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 24px;
+  font-weight: 700;
+  color: var(--color-button-primary-text);
+  background: linear-gradient(135deg, var(--color-primary) 0%, var(--color-primary-soft) 100%);
+}
+
+.kling-project-card-body {
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.kling-project-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--color-text);
+}
+
+.kling-project-card-description {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.kling-project-card-owner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+
+.kling-project-card-stats {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  margin-top: 4px;
+}
+
+.kling-projects-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  flex: 0 0 auto;
+}
+
+.kling-projects-pagination button {
+  border: 1px solid var(--color-border-subtle);
+  background: var(--color-surface-muted);
+  color: var(--color-text-secondary);
+  border-radius: 8px;
+  padding: 6px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.kling-projects-pagination button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.kling-collection-create-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  padding: 12px;
+  border: 1px solid var(--color-border-subtle);
+  background: var(--color-surface-muted);
+  border-radius: 12px;
+}
+
+.kling-collection-create-form input {
+  flex: 1 1 200px;
+}
+
+.kling-collection-card-cover {
+  background: linear-gradient(135deg, var(--color-feedback-warning-text) 0%, var(--color-primary) 100%);
+}
+
+/* User explorer cards */
+
+.kling-user-card-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 14px 0;
+}
+
+.kling-user-card-heading {
+  min-width: 0;
+}
+
+.kling-user-card-heading .kling-project-card-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kling-user-card-department {
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.kling-user-card-stats {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kling-user-card-stats div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: 1 1 0;
+}
+
+.kling-user-card-stats div span {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--color-text);
+}
+
+.kling-user-card-stats label {
+  font-size: 10px;
+  text-transform: uppercase;
+  color: var(--color-text-muted);
+}
+
+/* Unclaimed generations explorer */
+
+.kling-unclaimed-intro {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+
+.kling-unclaimed-card {
+  cursor: default;
+}
+
+.kling-unclaimed-card-body-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  text-align: left;
+  border: none;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  width: 100%;
+}
+
+.kling-unclaimed-claim-btn {
+  margin: 0 14px 14px;
+  border: 1px solid var(--color-primary);
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color var(--theme-transition-fast), color var(--theme-transition-fast);
+}
+
+.kling-unclaimed-claim-btn:hover:not(:disabled) {
+  background: var(--color-primary);
+  color: var(--color-button-primary-text);
+}
+
+.kling-unclaimed-claim-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* ── Shared Kling filter fields (tab bar + export popover) ───────────────── */
+
+.kff-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 10px 12px;
+  align-items: end;
+}
+
+.kff--stack .kff-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; }
+
+.kff-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.kff-field--wide { grid-column: span 2; }
+.kff--stack .kff-field--wide { grid-column: 1 / -1; }
+
+.kff-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+.kff-select {
+  width: 100%;
+  height: 34px;
+  min-width: 0;
+  padding: 0 10px;
+  box-sizing: border-box;
+  border: 1px solid var(--color-select-border, var(--color-border));
+  border-radius: 9px;
+  background: var(--color-select-bg, var(--color-surface));
+  color: var(--color-input-text, var(--color-text));
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  outline: none;
+  transition: border-color var(--theme-transition-fast), box-shadow var(--theme-transition-fast);
+}
+
+.kff-select:focus { border-color: var(--color-primary); box-shadow: var(--shadow-focus); }
+
+.kff-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+
+/* ── Filter bar toolbar: result summary, active chips, controls ──────────── */
+
+.kfb-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.kfb-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.kfb-count {
+  margin-right: 6px;
+  font-size: 13px;
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+}
+
+.kfb-count strong { color: var(--color-text); font-variant-numeric: tabular-nums; }
+.kfb-count--muted { color: var(--color-text-muted); }
+.kfb-dot { margin: 0 6px; color: var(--color-text-muted); }
+.kfb-invalid { font-size: 12.5px; font-weight: 600; color: var(--color-feedback-error-text); }
+
+.kfb-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 260px;
+  height: 26px;
+  padding: 0 4px 0 10px;
+  border: 1px solid color-mix(in srgb, var(--color-primary) 30%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-primary) 9%, var(--color-surface));
+  color: color-mix(in srgb, var(--color-primary) 80%, var(--color-text));
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kfb-chip--accent { border-style: dashed; }
+
+.kfb-chip button {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.kfb-chip button:hover { background: color-mix(in srgb, var(--color-primary) 18%, transparent); }
+
+.kfb-clear {
+  height: 26px;
+  padding: 0 8px;
+  border: none;
+  background: none;
+  color: var(--color-text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.kfb-clear:hover { color: var(--color-text); }
+
+.kfb-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.kfb-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 9px;
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.kfb-btn:hover { color: var(--color-text); border-color: var(--color-border); }
+.kfb-btn.is-open { color: var(--color-text); background: var(--color-surface-muted); }
+
+.kfb-btn.is-active {
+  border-color: color-mix(in srgb, #f59e0b 45%, transparent);
+  background: color-mix(in srgb, #f59e0b 12%, var(--color-surface));
+  color: color-mix(in srgb, #b45309 85%, var(--color-text));
+}
+
+.kfb-badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--color-primary);
+  color: var(--color-on-primary, #fff);
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 18px;
+  text-align: center;
+}
+
+.kfb-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-text-muted);
+}
+
+.kfb-sort select {
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 9px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.kling-state .kfb-clear { display: block; margin: 8px auto 0; }
+
+@media (max-width: 720px) {
+  .kff-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kfb-controls { width: 100%; justify-content: flex-start; flex-wrap: wrap; }
+}

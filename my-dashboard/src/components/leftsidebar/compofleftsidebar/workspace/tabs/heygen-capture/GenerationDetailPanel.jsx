@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useRef } from 'react';
 import { heygenCaptureAPI } from '../../../../../../services/api';
 import AdminCardActions from '../../../../../common/AdminCardActions';
 import { AdminMediaDrawerPreview } from '../../../../../common/AdminMediaPreview';
@@ -17,6 +17,7 @@ import {
 // two providers' detail views read as one system.
 import '../../../trending/kling/KlingGenerationDrawer.css';
 
+import { safeHref } from '../../../../../../utils/safeUrl';
 function MetaField({ label, value }) {
   if (value === null || value === undefined || value === '') return null;
   return (
@@ -33,29 +34,36 @@ export default function GenerationDetailPanel({ generationId, onGenerationUpdate
   const [error, setError] = useState('');
   const [owner, setOwner] = useState(null);
 
+  // Round 9 (BUG-F2-09): only the newest load (the generation now selected) may set state.
+  const loadTokenRef = useRef(0);
   const load = useCallback(async (id) => {
     if (!id) return;
+    const token = ++loadTokenRef.current;
     setLoading(true);
     setError('');
     setOwner(null);
     try {
       const response = await heygenCaptureAPI.getGeneration(id);
+      if (token !== loadTokenRef.current) return;
       setGeneration(response.data);
       if (response.data?.ownerUserId) {
         heygenCaptureAPI.getUser(response.data.ownerUserId)
-          .then((userResponse) => setOwner(userResponse.data))
-          .catch(() => setOwner(null));
+          .then((userResponse) => { if (token === loadTokenRef.current) setOwner(userResponse.data); })
+          .catch(() => { if (token === loadTokenRef.current) setOwner(null); });
       }
     } catch (fetchError) {
+      if (token !== loadTokenRef.current) return;
       setError(normalizeApiError(fetchError, 'Unable to load this generation.'));
     } finally {
-      setLoading(false);
+      if (token === loadTokenRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    // A's card (with its edit / delete actions) must not stay on screen while B loads
+    // (verifier, 2026-11-30).
+    setGeneration(null);
     if (generationId) load(generationId);
-    else setGeneration(null);
   }, [generationId, load]);
 
   if (loading && !generation) {
@@ -120,17 +128,17 @@ export default function GenerationDetailPanel({ generationId, onGenerationUpdate
 
       <div className="kling-drawer-actions">
         {primaryAssetUrl && (
-          <a href={primaryAssetUrl} target="_blank" rel="noreferrer" className="kling-drawer-action-btn">
+          <a href={safeHref(primaryAssetUrl)} target="_blank" rel="noreferrer" className="kling-drawer-action-btn">
             Open Original
           </a>
         )}
         {generation.shareUrl && (
-          <a href={generation.shareUrl} target="_blank" rel="noreferrer" className="kling-drawer-action-btn">
+          <a href={safeHref(generation.shareUrl)} target="_blank" rel="noreferrer" className="kling-drawer-action-btn">
             Open Share Link
           </a>
         )}
         {primaryDownloadUrl && (
-          <a href={primaryDownloadUrl} download className="kling-drawer-action-btn">
+          <a href={safeHref(primaryDownloadUrl)} download className="kling-drawer-action-btn">
             Download
           </a>
         )}

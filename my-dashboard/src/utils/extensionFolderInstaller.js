@@ -115,18 +115,67 @@ export async function chooseTarget(picked) {
   return { dir: sub, label: `${picked.name}\\${SUBFOLDER_NAME}`, mode: subManifest ? 'repair' : 'fresh', existingVersion: subManifest?.version };
 }
 
-async function writeAll(dir, { files, order }, onProgress) {
+// Each write costs Chrome a temp (.crswap) file, a safety scan and a move - a
+// few hundred ms on Windows - so writing ~130 files one by one took minutes.
+// Now: files whose bytes are already on disk are skipped (an update/repair
+// only writes what changed), the rest are written WRITE_CONCURRENCY at a time,
+// folder handles are created once, and manifest.json still goes last so Chrome
+// never loads a half-written extension.
+const WRITE_CONCURRENCY = 6;
+
+function sameBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+async function writeAll(dir, { files, order }, onProgress, { skipUnchanged = false } = {}) {
+  const dirs = new Map([['', Promise.resolve(dir)]]);
+  const folderFor = (path) => {
+    const parts = path.split('/').slice(0, -1);
+    let key = '';
+    for (const part of parts) {
+      const parentKey = key;
+      key = key ? `${key}/${part}` : part;
+      if (!dirs.has(key)) dirs.set(key, dirs.get(parentKey).then((parent) => parent.getDirectoryHandle(part, { create: true })));
+    }
+    return dirs.get(key);
+  };
+
   let done = 0;
-  for (const path of order) {
-    const parts = path.split('/');
-    let target = dir;
-    for (const part of parts.slice(0, -1)) target = await target.getDirectoryHandle(part, { create: true });
-    const writable = await (await target.getFileHandle(parts[parts.length - 1], { create: true })).createWritable();
-    await writable.write(files.get(path));
+  let written = 0;
+  const writeOne = async (path) => {
+    const folder = await folderFor(path);
+    const name = path.split('/').pop();
+    const data = files.get(path);
+    if (skipUnchanged) {
+      try {
+        const existing = await (await folder.getFileHandle(name)).getFile();
+        if (existing.size === data.length && sameBytes(new Uint8Array(await existing.arrayBuffer()), data)) {
+          done += 1;
+          onProgress?.(done, order.length);
+          return;
+        }
+      } catch {
+        // not there yet: write it
+      }
+    }
+    const writable = await (await folder.getFileHandle(name, { create: true })).createWritable();
+    await writable.write(data);
     await writable.close();
+    written += 1;
     done += 1;
     onProgress?.(done, order.length);
-  }
+  };
+
+  const last = order[order.length - 1];                 // manifest.json
+  const queue = order.slice(0, -1);
+  const workers = Array.from({ length: Math.min(WRITE_CONCURRENCY, queue.length) }, async () => {
+    while (queue.length) await writeOne(queue.shift());
+  });
+  await Promise.all(workers);
+  if (last) await writeOne(last);
+  return written;
 }
 
 // Download the current release, check it, unpack it into the picked folder.
@@ -143,7 +192,10 @@ export async function installIntoFolder(picked, { onStage, onProgress } = {}) {
   if (manifest.version !== info.version) throw new Error('The download does not match the published version.');
 
   const target = await chooseTarget(picked);
-  onStage?.(`Installing into ${target.label}…`);
-  await writeAll(target.dir, unpacked, onProgress);
-  return { version: info.version, folderLabel: target.label, mode: target.mode, previousVersion: target.existingVersion || null, fileCount: unpacked.order.length };
+  onStage?.(target.mode === 'repair' ? `Updating the changed files in ${target.label}…` : `Installing into ${target.label}…`);
+  const written = await writeAll(target.dir, unpacked, onProgress, { skipUnchanged: target.mode === 'repair' });
+  return {
+    version: info.version, folderLabel: target.label, mode: target.mode, previousVersion: target.existingVersion || null,
+    fileCount: unpacked.order.length, writtenCount: written,
+  };
 }

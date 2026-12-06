@@ -647,7 +647,7 @@ export default function AIHubHome({ pushMeta, pushDetail }) {
           <span className={`hub-status hub-status--${pushMeta.code}`}>
             <i /> Notifications: {pushMeta.label}
           </span>
-          {pushDetail && <span className="hub-dim">{pushDetail}</span>}
+          {typeof pushDetail === 'string' && pushDetail && <span className="hub-dim">{pushDetail}</span>}
         </footer>
       )}
     </div>

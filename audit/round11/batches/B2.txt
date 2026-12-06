@@ -1,0 +1,30 @@
+## Tasks API | layer=backend | criticality=high | loc=10756
+backend/archive_service.py
+backend/journey_helper.py
+backend/task_helpers.py
+backend/routers/activity_router.py
+backend/routers/approvals.py
+backend/routers/archive_router.py
+backend/routers/drafts_router.py
+backend/routers/tasks_router.py
+backend/routers/tasks/inbox_router.py
+backend/routers/tasks/outbox_router.py
+backend/routers/tasks/task_core_router.py
+backend/routers/tasks/tracking_router.py
+backend/routers/tasks/trendings_router.py
+backend/routers/tasks/workspace_router.py
+backend/routers/tasks/__init__.py
+
+## Messaging & Notifications | layer=backend | criticality=medium | loc=5661
+backend/utils/chat_forward.py
+backend/utils/chat_reactions.py
+backend/utils/chat_unread.py
+backend/routers/buffer_router.py
+backend/routers/direct_messages_router.py
+backend/routers/groups_router.py
+backend/routers/notification_sounds_router.py
+backend/routers/telegram_alerts_router.py
+backend/services/notification_outbox_service.py
+backend/services/telegram_alerts.py
+backend/utils/notification_bus.py
+

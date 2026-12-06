@@ -38,6 +38,9 @@ export default function BufferExplorerBody({ searchInput = '' }) {
   const [section, setSection] = useState('feed');
   const [items, setItems] = useState([]);
   const [total, setTotal] = useState(0);
+  // The server's hasMore (older rows can exist past what one fetch counted - total
+  // alone stopped paging there); falls back to items < total for an older backend.
+  const [serverHasMore, setServerHasMore] = useState(null);
   const [counts, setCounts] = useState({ all: 0, image: 0, video: 0, audio: 0, other: 0 });
   const [mediaTypeFilter, setMediaTypeFilter] = useState('all');
   const [loading, setLoading] = useState(false);
@@ -59,8 +62,13 @@ export default function BufferExplorerBody({ searchInput = '' }) {
           offset,
         });
         if (token !== requestTokenRef.current) return;
-        setItems((prev) => (append ? [...prev, ...(response.items || [])] : response.items || []));
+        setItems((prev) => {
+          if (!append) return response.items || [];
+          const seen = new Set(prev.map((item) => item?.id));
+          return [...prev, ...(response.items || []).filter((item) => !seen.has(item?.id))];
+        });
         setTotal(response.total || 0);
+        setServerHasMore(typeof response.hasMore === 'boolean' ? response.hasMore : null);
         if (response.counts) setCounts(response.counts);
       } catch (fetchError) {
         if (token !== requestTokenRef.current) return;
@@ -80,10 +88,11 @@ export default function BufferExplorerBody({ searchInput = '' }) {
     return () => window.clearTimeout(timer);
   }, [loadFeed]);
 
+  const hasMore = serverHasMore ?? items.length < total;
   const handleLoadMore = useCallback(() => {
-    if (loadingMore || items.length >= total) return;
+    if (loadingMore || !hasMore) return;
     loadFeed(items.length, { append: true });
-  }, [items.length, loadingMore, total, loadFeed]);
+  }, [items.length, loadingMore, hasMore, loadFeed]);
 
   return (
     <div>
@@ -144,7 +153,7 @@ export default function BufferExplorerBody({ searchInput = '' }) {
             items={items}
             loading={loading}
             loadingMore={loadingMore}
-            hasMore={items.length < total}
+            hasMore={hasMore}
             onLoadMore={handleLoadMore}
           />
         </>

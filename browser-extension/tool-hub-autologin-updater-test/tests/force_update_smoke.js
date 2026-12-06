@@ -98,7 +98,10 @@ const fireAlarm = async (name) => { listenersOf.alarm.at(-1)({ name }); await se
   await settle();
   listenersOf.startup.at(-1)();                                   // the updater's startup handler
   await settle();
-  check(alarms.rmwForceUpdatePoll?.periodInMinutes === 1, 'a 1-minute force-update poll is scheduled');
+  // CHK-003 (round 10): every 5 minutes, first check spread over 1-5 minutes.
+  const forcePoll = alarms.rmwForceUpdatePoll || {};
+  check(forcePoll.periodInMinutes === 5 && forcePoll.delayInMinutes >= 1 && forcePoll.delayInMinutes <= 5,
+    'a 5-minute force-update poll is scheduled, its first run spread out (no fleet-wide minute tick)');
 
   // ── nothing requested ──
   await fireAlarm('rmwForceUpdatePoll');

@@ -718,3 +718,17 @@ table.rpt-heatmap { border-collapse: separate; border-spacing: 3px; font-size: 1
 .ui-action h4 { margin: 0 0 4px; font-size: 13.5px; }
 .ui-action p { margin: 0; font-size: 12.5px; color: var(--color-text-secondary); }
 .ui-method { margin-top: 22px; font-size: 11.5px; color: var(--color-text-muted); max-width: 90ch; line-height: 1.5; }
+
+/* Round 11 (BUG-R11-F5-03): numbers of the previous selection are marked while the new ones load. */
+.ui-updating {
+  margin: 0 0 10px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: #eef4ff;
+  color: #1d4ea8;
+  font-size: 12.5px;
+}
+.rpt-kpi-grid.is-stale {
+  opacity: 0.45;
+  transition: opacity 0.15s ease;
+}

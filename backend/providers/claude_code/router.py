@@ -18,14 +18,15 @@ from there), which is why it is separate from the Cursor tracker token kept in
 the OS credential store, and why it can only add Claude Code events for its
 own person - it can't read anything.
 """
-import gzip
 import hashlib
+import zlib
 import json
 import logging
 import secrets
 from datetime import datetime, timezone
 from typing import Optional
 
+from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -129,23 +130,77 @@ def _resolve_claude_token(db: Session, authorization: Optional[str]) -> tuple[Cl
     return row, user
 
 
+def _gunzip_capped(raw: bytes, limit: int) -> bytes:
+    """Decompresses gzip but stops as soon as the output passes `limit`, so a
+    tiny "gzip bomb" can't expand to gigabytes in memory (SEC-010).
+
+    REL-010 (round 10): a truncated stream (no gzip trailer) is a 400 instead of being
+    parsed as whatever half arrived, and a multi-member body (valid gzip: several
+    members back to back) is read member by member under the same total cap - only the
+    first member was read before and the rest silently dropped.
+
+    Linear-time (recheck 2026-12-04): input is fed in fixed-size slices of a
+    memoryview and output chunks are joined once at the end, so a crafted
+    multi-member body can't make each member re-copy all remaining input/output."""
+    view = memoryview(raw)
+    pos = 0
+    total = 0
+    out_chunks: list[bytes] = []
+    leftover: bytes = b""  # unused_data after a member: at most one input slice
+    chunk_size = 65536
+    while True:
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        while not decompressor.eof:
+            if leftover:
+                data = leftover
+                leftover = b""
+            elif pos < len(raw):
+                data = view[pos:pos + chunk_size]
+                pos += len(data)
+            else:
+                raise HTTPException(status_code=400, detail="Body is truncated gzip")
+            try:
+                piece = decompressor.decompress(data, limit + 1 - total)
+            except zlib.error as error:
+                raise HTTPException(status_code=400, detail="Body is not valid gzip") from error
+            total += len(piece)
+            out_chunks.append(piece)
+            if total > limit or decompressor.unconsumed_tail:
+                raise HTTPException(status_code=413, detail="OTLP batch too large")
+        leftover = decompressor.unused_data
+        if not leftover.strip(b"\x00"):
+            # trailing zero padding is allowed by gzip tools
+            if raw.count(0, pos) == len(raw) - pos:
+                return b"".join(out_chunks)
+            if leftover:  # zeros before more data: invalid, as before
+                raise HTTPException(status_code=400, detail="Body is not valid gzip")
+
+
 async def _read_json_body(request: Request) -> dict:
     content_type = (request.headers.get("content-type") or "").lower()
     if "protobuf" in content_type:
         raise HTTPException(status_code=415, detail="Set OTEL_EXPORTER_OTLP_PROTOCOL=http/json")
-    raw = await request.body()
-    if len(raw) > MAX_OTLP_BODY_BYTES:
+    try:
+        declared = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        declared = 0
+    if declared > MAX_OTLP_BODY_BYTES:
         raise HTTPException(status_code=413, detail="OTLP batch too large")
-    if "gzip" in (request.headers.get("content-encoding") or "").lower():
-        try:
-            raw = gzip.decompress(raw)
-        except OSError as error:
-            raise HTTPException(status_code=400, detail="Body is not valid gzip") from error
-        if len(raw) > MAX_OTLP_BODY_BYTES:
+    # Read in chunks and stop at the limit (a chunked body has no length header).
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > MAX_OTLP_BODY_BYTES:
             raise HTTPException(status_code=413, detail="OTLP batch too large")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+    if "gzip" in (request.headers.get("content-encoding") or "").lower():
+        # Off the event loop (recheck 2026-12-04): decompressing up to the cap
+        # takes long enough to freeze every other request in the worker.
+        raw = await run_in_threadpool(_gunzip_capped, raw, MAX_OTLP_BODY_BYTES)
     try:
         body = json.loads(raw or b"{}")
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:  # round 9 (BUG-B4-03): deeply nested JSON
         raise HTTPException(status_code=400, detail="Body is not valid JSON") from error
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Expected an OTLP ExportLogsServiceRequest object")
@@ -200,8 +255,35 @@ async def receive_logs(
     authorization: Optional[str] = Header(default=None),
     db: Session = Depends(get_operational_db),
 ):
-    token_row, user = _resolve_claude_token(db, authorization)
-    batch = parse_logs(await _read_json_body(request))
+    # Only the body is read on the event loop. Every database step runs in the
+    # thread pool: this endpoint is hit every few seconds by each Claude Code
+    # session, and blocking database calls on the loop froze every other
+    # request in the worker for their duration.
+    # The token is checked BEFORE the body is read or decompressed, so an
+    # anonymous caller can't make the server unpack anything (SEC-010).
+    token = (authorization or "").removeprefix("Bearer ").strip()
+    if not token.startswith(TOKEN_PREFIX):
+        raise HTTPException(status_code=401, detail="Missing Claude Code token")
+    await run_in_threadpool(_check_token_then_release, db, authorization)
+    body = await _read_json_body(request)
+    # REL-010 (round 10): the token is looked up again for the write - the pooled
+    # connection is not held while a slow client streams up to MAX_OTLP_BODY_BYTES.
+    return await run_in_threadpool(_receive_logs_sync, db, authorization, body)
+
+
+def _check_token_then_release(db: Session, authorization: Optional[str]) -> None:
+    try:
+        _resolve_claude_token(db, authorization)
+    finally:
+        db.close()  # hand the connection back to the pool; the session reconnects on next use
+
+
+def _receive_logs_sync(db: Session, authorization: Optional[str], body, resolved=None) -> dict:
+    token_row, user = resolved or _resolve_claude_token(db, authorization)
+    try:
+        batch = parse_logs(body)
+    except RecursionError as error:  # round 9 (BUG-B4-03): absurdly nested attribute values
+        raise HTTPException(status_code=400, detail="OTLP batch is nested too deeply") from error
     if not batch.prompts and not batch.requests:
         return {}
 
@@ -229,7 +311,7 @@ async def receive_logs(
 
 @router.post("/otlp/v1/metrics")
 @router.post("/otlp/v1/traces")
-async def receive_unused_signal(
+def receive_unused_signal(
     authorization: Optional[str] = Header(default=None),
     db: Session = Depends(get_operational_db),
 ):

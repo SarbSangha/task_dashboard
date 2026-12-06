@@ -1,3 +1,4 @@
+import { safeHref } from '../../utils/safeUrl';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -31,7 +32,7 @@ function Links({ value }) {
   return (
     <span className="shs-links">
       {parts.map((p) => (isUrl(p)
-        ? <a key={p} href={p} target="_blank" rel="noopener noreferrer">{p.replace(/^https?:\/\//, '').slice(0, 60)}</a>
+        ? <a key={p} href={safeHref(p)} target="_blank" rel="noopener noreferrer">{p.replace(/^https?:\/\//, '').slice(0, 60)}</a>
         : <span key={p}>{p}</span>))}
     </span>
   );

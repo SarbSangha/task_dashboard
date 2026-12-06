@@ -1,3 +1,4 @@
+import { safeHref } from '../../utils/safeUrl';
 import { useCallback, useEffect, useState } from 'react';
 import WindowControls from '../common/WindowControls';
 import { useMinimizedWindowStack } from '../../hooks/useMinimizedWindowStack';
@@ -177,7 +178,7 @@ export default function SheetsPanel({ isOpen, onClose, onMinimizedChange, onActi
                     </button>
                   )}
                   {p.openInGoogle && s.openUrl && (
-                    <a className="shl-btn" href={s.openUrl} target="_blank" rel="noopener noreferrer" title="Open in Google Sheets">
+                    <a className="shl-btn" href={safeHref(s.openUrl)} target="_blank" rel="noopener noreferrer" title="Open in Google Sheets">
                       Google Sheets
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M14 4h6v6M10 14L20 4M20 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h5" /></svg>
                     </a>

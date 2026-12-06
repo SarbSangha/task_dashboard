@@ -1,0 +1,121 @@
+# Round 9 - 'fix all the bugs one by one' (user, 2026-11-29)
+
+Order: crash-risk first, then fix_plan order. Rules: local only; capture behaviour must not change; browser extension untouched;
+ARCH-003/005/007 plan-only. Tests go in backend/tests/round9_lows_smoke.py (frontend: guard checks there too). Log each in audit/FIX_LOG.md.
+Mark: [ ] open, [x] fixed, [~] skipped (reason), [p] plan-only.
+
+- [p] PERF-B3-01 (medium, backend) backend/routers/rmw_data_export_router.py:844 - RMW data export builds up to 50,000 full ORM rows per sheet, for every sheet, into a full-mode openp
+- [p] PERF-B5-11 (medium, backend) backend/routers/task_report_router.py:561 - Task report export builds up to 50,000 full Task rows + every status-history row in an in-memory ope
+- [x] PERF-B5-03 (low, backend) backend/utils/usage_intelligence/service.py:1964 - Usage-intelligence period has no maximum length: a 1000-9998 range builds a multi-million-entry dail
+- [x] SEC-B6-26 (low, backend) backend/services/sheets/public_export.py:160 - Sheet workbook size check counts only xl/worksheets/*.xml, so a link-shared sheet whose text lives i
+- [x] BUG-F1-04 (low, frontend) my-dashboard/src/hooks/useWebPushNotifications.js:171 - API error 'detail' is rendered raw as a React child (176 sites); a FastAPI 422 array detail throws d
+- [x] REL-B6-10 (low, backend) backend/db_migrations.py:1546 - Deploy migration runs every ALTER/CREATE INDEX/UPDATE in one transaction with no lock_timeout while 
+- [x] SEC-B3-03 (low, backend) backend/routers/ai_library_router.py:893 - AI Library preview/download links are unauthenticated 1-hour bearer URLs that never re-check the vie
+- [x] BUG-B3-03 (low, backend) backend/routers/it_tools_router.py:1687 - Launch/extension ticket check crashes with 500 on a non-ASCII signature: hmac.compare_digest raises 
+- [x] BUG-B4-04 (low, backend) backend/providers/heygen/sync.py:31 - Sync-cursor get_or_create is check-then-insert with no IntegrityError handling: concurrent first rep
+- [x] SEC-B6-29 (low, infra) render.yaml:51 - No Strict-Transport-Security anywhere (Render static-site headers, backend SPA/API responses): first
+- [x] BUG-B1-08 (low, backend) backend/utils/avatar_urls.py:116 - Avatar link lookup on a cold worker scans all users into a 300-entry LRU: with more than 300 photos 
+- [p] BUG-B5-12 (medium, backend) backend/utils/usage_intelligence/service.py:670 - Usage Intelligence and /reports/kling/accounts sum every Kling usage event without the 'recorded twi
+- [x] SEC-B1-07 (low, backend) backend/routers/auth_router.py:1450 - POST /api/auth/password-change/request needs no current password (PUT /api/auth/password does): a bo
+- [x] SEC-B1-10 (low, backend) backend/routers/auth_router.py:498 - Profile photo accepts any http(s) URL or any '/'-prefixed path (including '//host' protocol-relative
+- [x] SEC-B2-03 (low, backend) backend/routers/archive_router.py:360 - DELETE /api/archive/tasks/{id}/permanent lets the task creator erase the archived audit copy of a ta
+- [x] SEC-B3-06 (low, backend) backend/routers/it_tools_router.py:2859 - Ticket-authenticated tool endpoints accept deactivated users (is_active=False) for the ticket lifeti
+- [x] SEC-B4-02 (low, backend) backend/providers/chatgpt/capture.py:68 - SEC-025/SEC-062 fix incomplete: ChatGPT and Claude capture accept any client-supplied credential_id 
+- [x] SEC-B4-04 (low, backend) backend/providers/heygen/router.py:203 - Capture health pings in 8 providers store the client-supplied credential_id verbatim (no assignment 
+- [x] SEC-B4-06 (low, backend) backend/providers/capture_access.py:23 - SEC-029 fix gap: ensure_can_push_media lets ANY logged-in user (not assigned to the tool) push media
+- [x] SEC-B6-23 (low, backend) backend/utils/safe_fetch.py:60 - SSRF guard (safe_fetch peer check and output_media._public_host) uses a deny-list of ipaddress flags
+- [x] BUG-B1-05 (low, backend) backend/auth.py:143 - CHK-002 fix incomplete: during a Redis outage the reconnect probe re-raises redis.ConnectionError, w
+- [x] BUG-B1-07 (low, backend) backend/routers/admin_router.py:331 - Approving an expired password-change request sets status='expired' and then raises, so the rollback 
+- [x] BUG-B2-05 (low, backend) backend/routers/tasks_router.py:5404 - Unvalidated ?status= on /api/tasks/inbox and /api/tasks/all reaches a validate_strings=True Enum col
+- [x] BUG-B2-11 (low, backend) backend/routers/archive_router.py:48 - Archived-tasks list pages over EVERY user's archive and filters to the caller's tasks afterwards: us
+- [x] BUG-B3-05 (low, backend) backend/utils/tool_balance.py:52 - Balance parsers accept Infinity: tool_balance._number lets inf through, so int(inf) raises OverflowE
+- [x] BUG-B3-09 (low, backend) backend/routers/rmw_data_export_router.py:1381 - RMW data export / records view 500 on edge dates: date_to=9999-12-31 or date_from=0001-01-01 overflo
+- [x] BUG-B4-03 (low, backend) backend/providers/claude_code/otlp.py:92 - Claude Code OTLP parser has uncaught OverflowError/ValueError/AttributeError/RecursionError paths ->
+- [x] BUG-F2-02 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/workspaceTabData.js:348 - Company tab department switch: slower earlier response overwrites the newly selected department's me
+- [x] BUG-F2-05 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/tabs/GenerationProjectsTab.jsx:218 - Generation Projects / Capture Center: project-detail and paged-list fetches have no stale-response g
+- [x] BUG-F2-07 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/tabs/chatgpt-capture/useConversationSearch.js:121 - ChatGPT capture advanced search fires one request per keystroke (filters not debounced) with no sequ
+- [x] BUG-F2-10 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/Tools.jsx:2686 - Tool access matrix tracks only one saving cell; toggling a second cell re-enables the first mid-save
+- [x] LEAK-B2-01 (low, backend) backend/routers/archive_router.py:80 - Archive, drafts and legacy approvals routers still return raw exception text (str(e)) in 500/400 res
+- [x] BUG-B5-02 (low, backend) backend/routers/reports_router.py:100 - Report date ranges are unvalidated: year 0001/9999 dates raise OverflowError -> 500 on every /api/re
+- [x] BUG-B5-10 (low, backend) backend/routers/task_report_router.py:662 - Task report export 'Status history' sheet labels naive UTC timestamps as 'When (IST)' - every histor
+- [x] BUG-B6-06 (low, backend) backend/utils/edge_cache.py:19 - queue_edge_cache_purge silently does nothing when called from a sync (threadpool) handler, so the ed
+- [x] BUG-B6-08 (low, backend) backend/utils/tool_renewal_service.py:376 - Auto-renewal rolls the renewal date forward from the previous clamped date, so a 29th/30th/31st rene
+- [x] BUG-F3-07 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/messagesystem/TaskChatPanel.jsx:294 - Task chat yanks the reader to the bottom on every background refresh, even while scrolled up
+- [x] BUG-F4-05 (low, frontend) my-dashboard/src/components/aiAssistant/ChatWindow.jsx:49 - RMW AI chat bricks after one over-long question: the rejected message stays in history and every lat
+- [x] BUG-F4-08 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/trending/kling/KlingGenerationDrawer.jsx:38 - Kling drawer: toggling favourite resets the drawer to the stale list row, discarding the fetched det
+- [x] BUG-F5-04 (low, frontend) my-dashboard/src/components/reports/TaskReportPanel.jsx:259 - Task report 'Show more' has no request guard: a page that returns after a filter/sort change is appe
+- [x] BUG-F5-05 (low, frontend) my-dashboard/src/components/reports/sections/ScheduledReports.jsx:280 - Scheduled Reports: 'Next run (UTC)' column renders the time in the browser's local zone (IST), and a
+- [x] BUG-F5-10 (low, frontend) my-dashboard/src/components/reports/sections/ReportHistory.jsx:35 - Report History export uses one shared 'busy' slot: starting a second export clears the first one's g
+- [x] BUG-F5-11 (low, frontend) my-dashboard/src/components/reports/sections/CreditRatesAdmin.jsx:14 - Credit-rate form: a blank 'Rupees paid' passes validation as â‚¹0 (Number('') === 0) and saves a fre
+- [x] BUG-F5-12 (low, frontend) my-dashboard/src/components/reports/sections/GenerationPricesAdmin.jsx:44 - Generation price editor: an empty Credits field passes as 0 (Number('') is an integer) and re-prices
+- [x] PERF-F1-11 (low, frontend) my-dashboard/src/hooks/useBackgroundRealtimeAlerts.js:390 - Realtime alert and inbox-badge effects depend on the whole user object, so every avatar patch, profi
+- [x] PERF-F3-01 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/inbox/InboxPanel.jsx:374 - Every direct message and admin_* event refetches the whole open inbox (only group_message is exclude
+- [x] PERF-F4-01 (low, frontend) my-dashboard/src/components/settingss/settingsButtons/NotificationCenter.jsx:210 - 'Mark all read' fires one POST per unread notification in parallel (up to 200), each a DB commit plu
+- [x] BUG-F1-06 (low, frontend) my-dashboard/src/components/leftsidebar/Leftside.jsx:576 - Admin Queue, Reports and Task Report panels open for any user by URL: no permission gate on mount an
+- [x] CHK-ALL-03 (low, backend) backend/database_config.py:297 - NullPool connection limiter gates on the 'checkout' event, which fires AFTER NullPool has already op
+- [x] SEC-B4-01 (low, backend) backend/providers/chatgpt/media.py:270 - ChatGPT /capture/media upserts by provider_asset_id (or conversation/message/slot) across all users:
+- [x] SEC-B4-05 (low, backend) backend/providers/chatgpt/attachments.py:76 - SEC-006 fix bypassed: ChatGPT/Claude capture attachments and media are stored in R2 with the client-
+- [x] SEC-F1-05 (low, frontend) my-dashboard/src/context/AuthContext.jsx:351 - Logout reports success locally when the /logout call fails; the HttpOnly session cookie stays valid 
+- [x] SEC-F5-01 (low, frontend) my-dashboard/src/components/reports/reportBuilder/ReportBuilder.jsx:399 - SEC-053 follow-up: Report Builder 'Open in tab' still document.write()s the generated HTML into a sa
+- [x] BUG-B1-10 (low, backend) backend/routers/direct_signin_router.py:215 - Direct sign-in grant upsert is check-then-insert with no IntegrityError handling: two concurrent sav
+- [x] BUG-B2-06 (low, backend) backend/routers/tasks_router.py:1999 - mark_seen is check-then-insert on task_views with no unique constraint: opening a task fires mark-se
+- [x] BUG-B3-02 (low, backend) backend/routers/extension_release_router.py:314 - 'Exactly one current extension release' is not enforced: concurrent publish/make-current leaves two 
+- [x] BUG-B3-07 (low, backend) backend/routers/it_tools_router.py:2841 - Usage-event metadata merge crashes on untyped lifecycle values (OverflowError on capturedAt 'Infinit
+- [p] BUG-B3-10 (low, backend) backend/routers/extension_release_router.py:406 - Extension install report is check-then-insert on install_id: the first two concurrent reports from a
+- [x] BUG-B4-08 (low, backend) backend/providers/cursor/csv_import.py:92 - Cursor CSV import and prompt sync raise uncaught csv.Error / ValueError / OverflowError / DataError 
+- [x] BUG-B4-09 (low, backend) backend/providers/heygen/asset_mirror.py:255 - HeyGen requeue-failed-mirrors applies LIMIT before its 're-captured' filter, so once 200 newer faile
+- [x] BUG-F2-06 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/tabs/buffer-capture/BufferPurposeSheet.jsx:72 - Buffer Purpose Sheet drops unsaved cell edits on unmount: the cleanup cancels the debounced save tim
+- [x] BUG-F2-09 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/tabs/chatgpt-capture/ConversationDetailPanel.jsx:109 - Capture-center detail panels (ChatGPT conversation + 7 generation panels) have no stale-response gua
+- [x] PERF-B2-03 (low, backend) backend/routers/tasks_router.py:1974 - Realtime fan-out runs inside the SQLAlchemy after_commit hook, before the session releases its conne
+- [x] PERF-B4-07 (low, backend) backend/providers/envato/router.py:196 - Download-media pushes look up the capture event by client_event_id alone, which the (provider, crede
+- [x] SEC-B3-07 (low, backend) backend/routers/generation_records_router.py:1045 - Generation detail returns the raw captured metadata_json (company Kling login email, other reporters
+- [x] BUG-B2-02 (low, backend) backend/routers/direct_messages_router.py:841 - Chat reaction upsert is check-then-insert: two quick reactions on the same message race into a uniqu
+- [x] BUG-B2-10 (low, backend) backend/routers/buffer_router.py:455 - Purpose Sheet find-or-create has no unique key or lock: two simultaneous downloads naming the same n
+- [x] BUG-B5-08 (low, backend) backend/routers/credit_rates_router.py:157 - Credit-rate upsert accepts NaN (JSON 'NaN' passes the <= 0 / < 0 checks): one bad rate turns every c
+- [x] BUG-B6-04 (low, backend) backend/database_config.py:158 - On the Supabase-pooler path the limiter defaults to ONE connection per process, and code that opens 
+- [x] BUG-F4-01 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/asigntask/AssignTaskModal.jsx:520 - Assign Task: department user list has a stale-response race - switching To Department quickly shows 
+- [x] BUG-F4-04 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/trending/kling/KlingTab.jsx:177 - Kling tab: a load-more page that resolves after a filter change is appended to the new filter's resu
+- [x] BUG-F4-06 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/asigntask/AssignTaskModal.jsx:751 - Assign Task dirty-state lags one render: after a single change (e.g. one paste) the unsaved-changes 
+- [x] BUG-F4-07 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/trending/ToolRecordsTab.jsx:244 - Tool records tab: load-more ignores the request token, so a page from the previous sheet/filter is a
+- [x] BUG-F4-09 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/tracking/TrackingPanel.jsx:408 - Tracking forward/assign modal: targets of a previously opened task can land in the modal of the next
+- [x] BUG-F5-09 (low, frontend) my-dashboard/src/components/reports/SheetActivityPanel.jsx:185 - Sheet Activity: a 30 s silent poll that starts while a filter load is in flight leaves loading=true 
+- [x] LEAK-B6-05 (low, infra) my-dashboard/cloudflare/worker.js:1 - Edge worker memCache is an unbounded module-level Map keyed by session x full URL; expired entries a
+- [x] PERF-F4-02 (low, frontend) my-dashboard/src/components/taskWorkflow/TaskWorkflow.jsx:250 - Task workflow modal refetches GET /workflow on every tracking/inbox refresh because its effect is ke
+- [x] PERF-F5-08 (low, frontend) my-dashboard/src/components/reports/GlobalFilters.jsx:100 - Deep Analytics custom date inputs are undebounced and unvalidated: typing a year fires every section
+- [p] SEC-B6-25 (low, infra) backend/ecosystem.config.cjs:10 - PM2 config binds uvicorn to 0.0.0.0:8000 behind nginx: if the port is reachable, clients bypass ngin
+- [x] SEC-B6-27 (low, backend) backend/scripts/telegram_relay_worker.js:21 - Telegram relay worker is an open, unauthenticated Bot API proxy for any bot token; anyone who finds 
+- [x] SEC-B5-04 (low, backend) backend/routers/reports_router.py:3961 - No-login /api/reports/asset links never expire, cannot be revoked except by rotating SECRET_KEY, and
+- [x] SEC-B3-04 (low, backend) backend/routers/it_tools_router.py:388 - Auto-login page can submit the decrypted vault password via GET (in the URL) and to a plain http:// 
+- [x] SEC-B2-05 (low, backend) backend/utils/notification_bus.py:73 - Cross-worker notification bus is unauthenticated loopback UDP with peer discovery via world-writable
+- [x] SEC-B2-07 (low, backend) backend/routers/direct_messages_router.py:41 - DM and group forward_metadata is an arbitrary client dict stored and re-broadcast verbatim: 'Forward
+- [x] SEC-B5-01 (low, backend) backend/routers/report_distribution_router.py:345 - SMTP settings: changing host/port/TLS keeps the stored encrypted password, so any admin can redirect
+- [x] SEC-B5-02 (low, backend) backend/routers/report_distribution_router.py:56 - Report schedules accept any recipients list (no email validation, no count cap, no domain allowlist)
+- [x] SEC-B5-03 (low, backend) backend/utils/report_render.py:81 - build_html interpolates branding.navy / branding.gold raw into <style> and the brand name prefix raw
+- [x] SEC-B5-05 (low, backend) backend/routers/reports_router.py:4972 - Task detail export puts the raw ?department= query value into Content-Disposition: header parameter 
+- [p] SEC-B6-21 (low, backend) backend/routers/sheets_router.py:615 - /api/sheets/ranking-results reuses the sheet-activity secret but skips the SHEET_ACTIVITY_SPREADSHEE
+- [p] SEC-B6-22 (low, infra) my-dashboard/cloudflare/worker.js:223 - Edge worker serves cached per-user API responses (tasks/all, assets, group users, departments) from 
+- [x] SEC-F4-02 (low, frontend) my-dashboard/src/components/settingss/settingsButtons/profilesetting/LoginSecurityPanel.jsx:19 - 'Keep me logged in' switch in Login & Security only flips a localStorage flag - the existing 30-day 
+- [x] SEC-B6-11 (low, backend) backend/scripts/reset_admin_password.py:35 - reset_admin_password.py takes the new admin password as a command-line argument (visible in shell hi
+- [x] BUG-F3-04 (low, frontend) my-dashboard/src/services/api.js:1268 - Chat threads only ever load the newest 50 messages - older history (and older pinned targets) is unr
+- [x] PERF-B6-09 (low, backend) backend/utils/buffer_feed.py:444 - Buffer feed loads up to 300 rows from each of ~10 sources on every page request and paginates in Pyt
+- [x] SEC-B1-03 (low, backend) backend/services/role_service.py:86 - Super-admin is re-seeded on every startup onto whichever account currently holds SUPER_ADMIN_EMAIL/D
+- [x] SEC-B1-08 (low, backend) backend/routers/upload.py:431 - Active-content upload guard is a short MIME denylist keyed on the client-declared type: any other '+
+- [x] SEC-B4-08 (low, backend) backend/providers/chatgpt/media.py:99 - ChatGPT server-side media fetch checks the host allowlist only on the first URL; urllib follows redi
+- [x] SEC-B5-06 (low, backend) backend/utils/credit_report/live_sheet.py:780 - Demo seed creates active accounts on the real company email domain with a hard-coded shared password
+- [x] BUG-B4-11 (low, backend) backend/providers/chatgpt/media.py:151 - ChatGPT/Claude attachment and media uploads build a new boto3 client per request from the shared def
+- [x] LEAK-F1-08 (low, frontend) my-dashboard/src/services/api.js:1662 - Idle-closed realtime socket keeps its onclose handler; when it fires late it clears the NEW socket's
+- [x] BUG-B5-04 (low, backend) backend/utils/usage_intelligence/service.py:114 - Usage Intelligence 'today'/presets use server-local date.today() while all windows are IST - wrong d
+- [x] BUG-F1-07 (low, frontend) my-dashboard/src/utils/driveResumableUpload.js:120 - Drive resumable upload treats a 308 without Range as 'whole chunk stored' and resets retries on ever
+- [p] SEC-B4-07 (low, backend) backend/providers/heygen/normalization.py:575 - Generation upserts by provider id let any ticketed user of the tool rewrite another user's generatio
+- [x] SEC-B5-08 (low, backend) backend/utils/credit_report/workbook_summary.py:366 - Management workbook chart-data writer puts department/client names into raw WriteOnlyCells: a name s
+- [x] BUG-F2-04 (low, frontend) my-dashboard/src/components/leftsidebar/compofleftsidebar/workspace/Tools.jsx:3311 - Tool launch opens the tab with window.open only after several awaits; when the popup is blocked the 
+- [x] REL-B4-10 (low, backend) backend/services/job_lease.py:70 - REL-005 fix incomplete: no_overlap is only set on the asset mirrors; the notification outbox (20 s t
+- [x] PERF-F5-06 (low, frontend) my-dashboard/src/components/reports/utils/format.js:14 - One click on 'All Time' sends start=2000-01-01 to every Deep Analytics section: Usage Intelligence t
+- [x] REL-B5-07 (low, backend) backend/routers/report_distribution_router.py:250 - process_due_schedules' per-schedule except handler never rolls back: one DB error aborts the rest of
+- [x] BUG-B3-08 (low, backend) backend/utils/generation_backfill.py:808 - Kling card admin edits (credits, uploaded video, delete log) are read-modify-write of metadata_json 
+- [x] REL-B2-04 (low, backend) backend/services/telegram_alerts.py:1130 - Telegram alerts cycle can outlive its own 4-minute lease (sequential 30 s Telegram calls per destina
+- [p] REL-B2-09 (low, backend) backend/utils/notification_bus.py:196 - Notification bus sends every recipient's event to every peer as separate loopback UDP datagrams with
+- [p] SEC-B5-09 (info, backend) backend/utils/credit_report/dashboard_workbook.py:124 - Credit-report dashboard is shipped as a macro-enabled .xlsm with a prebuilt binary vbaProject.bin: s
+- [x] SEC-B6-28 (info, backend) backend/services/assistant_tools.py:261 - RMW AI person lookup passes user text straight into ILIKE (no escaping of % and _), so 'person: %' o
+- [x] BUG-F1-10 (info, frontend) my-dashboard/src/services/api.js:23 - Session-token storage helpers touch localStorage without try/catch inside the axios request intercep
+- [x] LEAK-B5-13 (info, backend) backend/routers/credit_report_router.py:88 - Credit-report read-only engine is lazily created without a lock: concurrent first exports create ext

@@ -86,7 +86,11 @@ USER_ACTIVITY = register(Machine(
     name="user_activity",
     description="A person's presence (user_activities.status), reported by their browser.",
     states=("ACTIVE", "IDLE", "AWAY", "OFFLINE"),
-    initial=("ACTIVE",),
+    # One row per person per day, created by whatever the browser reports first:
+    # a tab left open overnight sends AWAY/IDLE after midnight, a sign-out
+    # OFFLINE (routers/activity_router.get_or_create_today_activity). Any state
+    # is a valid start, as any is a valid next.
+    initial=("ACTIVE", "IDLE", "AWAY", "OFFLINE"),
     transitions=ANY,
     bindings=(("UserActivity", "status"),),
     labels={"ACTIVE": "Active", "IDLE": "Idle", "AWAY": "Away", "OFFLINE": "Offline"},

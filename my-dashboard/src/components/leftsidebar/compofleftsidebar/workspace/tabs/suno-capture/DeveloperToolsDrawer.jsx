@@ -6,6 +6,7 @@ import { sunoCaptureAPI } from '../../../../../../services/api';
 // JsonViewer.jsx comment.
 import JsonViewer from '../elevenlabs-capture/JsonViewer';
 import { formatRelativeTime, normalizeApiError, truncate } from './sunoCaptureUtils';
+import { whenVisible } from '../../../../../../utils/visiblePoll'; // PERF-010 (round 10)
 
 // Mirrors elevenlabs-capture/DeveloperToolsDrawer.jsx, minus
 // DiagnosticsPanel - Suno has no ingest-stats endpoint either (no GET
@@ -158,7 +159,7 @@ function LiveCaptureFeed({ active }) {
     };
 
     poll();
-    const timer = window.setInterval(poll, LIVE_FEED_POLL_MS);
+    const timer = window.setInterval(whenVisible(poll), LIVE_FEED_POLL_MS);
     return () => {
       cancelled = true;
       window.clearInterval(timer);

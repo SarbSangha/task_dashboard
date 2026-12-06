@@ -130,6 +130,7 @@ function runSunoCaptureFlush() {
 }
 
 async function enqueueSunoCaptureEvent(event) {
+  if (typeof armCaptureFlushBackstop === 'function') armCaptureFlushBackstop();  // round 11 (BUG-R11-E-03)
   let shouldFlushNow = false;
   let shouldScheduleFlush = false;
 
@@ -205,7 +206,7 @@ async function flushSunoCaptureQueue() {
     return { attempted: 0, remaining: queue.length };
   }
 
-  const batch = readyItems.slice(0, SUNO_CAPTURE_BATCH_MAX);
+  const batch = captureBatchOf(readyItems, SUNO_CAPTURE_BATCH_MAX);  // round 11 (BUG-R11-E-04)
   const batchKeys = new Set(batch.map((item) => item.key));
 
   // The network POST deliberately happens OUTSIDE withSunoQueueLock - see
@@ -256,7 +257,13 @@ async function flushSunoCaptureQueue() {
           updated.push(item);
           continue;
         }
-        const attempts = Number(item.attempts || 0) + 1;
+        // Round 11 (BUG-R11-E-04): see classifyCaptureUploadFailure (background-main.js).
+        const failure = classifyCaptureUploadFailure(uploadError, batch.length);
+        if (failure.refused) {
+          sunoCaptureTelemetry.totalRejected = (sunoCaptureTelemetry.totalRejected || 0) + 1;
+          continue;
+        }
+        const attempts = Number(item.attempts || 0) + (failure.countsAsAttempt ? 1 : 0);
         if (attempts > SUNO_CAPTURE_RETRY_MAX_ATTEMPTS) {
           sunoCaptureTelemetry.totalDroppedForRetryCeiling += 1;
           continue;
@@ -264,8 +271,9 @@ async function flushSunoCaptureQueue() {
         updated.push({
           ...item,
           attempts,
+          isolate: Boolean(item.isolate || failure.isolate),
           lastError: errorMessage,
-          nextAttemptAt: now + getSunoCaptureRetryDelayMs(attempts),
+          nextAttemptAt: now + (failure.delayMs ?? getSunoCaptureRetryDelayMs(Math.max(1, attempts))),
         });
       }
       await writeSunoCaptureQueue(updated);
@@ -293,7 +301,7 @@ async function handleSunoCaptureEventMessage(message, senderTabId = 0, openerTab
   // Ticket attachment happens here (enqueue time), not at flush time - by
   // the time a batch actually uploads (possibly minutes later, after
   // retries), the originating tab may be closed and its launch record gone.
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'suno');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'suno');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -383,7 +391,7 @@ async function handleSunoCaptureAudioMessage(message) {
 // identical requirement - this is a documented past bug class, not a
 // hypothetical one).
 async function handleSunoFetchMyActiveTasksMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'suno');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'suno');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -396,8 +404,11 @@ async function handleSunoFetchMyActiveTasksMessage(message, senderTabId = 0, ope
     const settings = await getSettings();
     const params = new URLSearchParams();
     params.set('tool_slug', 'suno');
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
 
     const headers = {};
     if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
@@ -405,7 +416,7 @@ async function handleSunoFetchMyActiveTasksMessage(message, senderTabId = 0, ope
     const response = await fetch(`${settings.apiBase}/api/tasks/my-active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {
@@ -422,7 +433,7 @@ async function handleSunoFetchMyActiveTasksMessage(message, senderTabId = 0, ope
 // failure posture as handleSunoFetchMyActiveTasksMessage above (and the same
 // tool_slug=suno requirement - see that function's comment).
 async function handleSunoFetchActiveClientsMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'suno');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'suno');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -435,8 +446,11 @@ async function handleSunoFetchActiveClientsMessage(message, senderTabId = 0, ope
     const settings = await getSettings();
     const params = new URLSearchParams();
     params.set('tool_slug', 'suno');
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
 
     const headers = {};
     if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
@@ -444,7 +458,7 @@ async function handleSunoFetchActiveClientsMessage(message, senderTabId = 0, ope
     const response = await fetch(`${settings.apiBase}/api/clients/active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {

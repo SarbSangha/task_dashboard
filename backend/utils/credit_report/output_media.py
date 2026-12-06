@@ -17,10 +17,15 @@ import mimetypes
 import os
 import re
 import socket
+import logging
+import threading
+import time
 from typing import Iterator, Optional
 from urllib.parse import urljoin, urlparse
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 VIDEO_EXT = {".mp4", ".webm", ".mov", ".m4v", ".mkv"}
 AUDIO_EXT = {".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac", ".opus"}
@@ -91,9 +96,10 @@ def _public_host(url: str) -> bool:
         infos = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
     except socket.gaierror:
         return False
+    from utils.safe_fetch import ip_is_public  # round 9 (SEC-B6-23): one allow-list rule
+
     for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+        if not ip_is_public(info[4][0]):
             return False
     return True
 
@@ -102,16 +108,42 @@ class OutputFetchError(Exception):
     pass
 
 
+# Round 11 (SEC-R11-B5-07): bounds for a proxied output download.
+def _env_number(name: str, default: float) -> float:
+    try:
+        return max(1.0, float((os.getenv(name) or "").strip() or default))
+    except ValueError:
+        return default
+
+
+def output_download_max_bytes() -> int:
+    return int(_env_number("OUTPUT_DOWNLOAD_MAX_MB", 1024) * 1024 * 1024)
+
+
+output_download_slot = threading.BoundedSemaphore(int(_env_number("OUTPUT_DOWNLOAD_MAX_CONCURRENT", 4)))
+
+
 def open_output_stream(url: str) -> tuple[httpx.Response, httpx.Client]:
     """GET the output, following redirects only to public hosts. The caller
     iterates the response and closes both when done."""
-    client = httpx.Client(timeout=httpx.Timeout(30.0, read=120.0), follow_redirects=False)
+    # Round 11 (SEC-R11-B5-07): a stalled source gives up after OUTPUT_READ_TIMEOUT_SECONDS (was 120 s).
+    client = httpx.Client(timeout=httpx.Timeout(30.0, read=_env_number("OUTPUT_READ_TIMEOUT_SECONDS", 20)),
+                          follow_redirects=False)
     try:
         current = url
         for _ in range(MAX_REDIRECTS + 1):
             if not _public_host(current):
                 raise OutputFetchError("Output host is not allowed")
             resp = client.send(client.build_request("GET", current), stream=True)
+            # SEC-051 (round 10): _public_host resolved the name, then httpx resolved it
+            # AGAIN to connect - a DNS answer that flips to 127.0.0.1 / 169.254.169.254 in
+            # between reached internal services. Check the IP actually connected to, the
+            # same rule as the asset mirrors (utils/safe_fetch, SEC-028).
+            from utils.safe_fetch import _peer_is_public
+
+            if not _peer_is_public(resp):
+                resp.close()
+                raise OutputFetchError("Output host is not allowed")
             if resp.is_redirect and resp.headers.get("location"):
                 current = urljoin(current, resp.headers["location"])
                 resp.close()
@@ -126,12 +158,25 @@ def open_output_stream(url: str) -> tuple[httpx.Response, httpx.Client]:
         raise
 
 
-def iter_and_close(resp: httpx.Response, client: httpx.Client) -> Iterator[bytes]:
+def iter_and_close(resp: httpx.Response, client: httpx.Client, release=None) -> Iterator[bytes]:
+    """Stream the body, stopping at an overall deadline (OUTPUT_DOWNLOAD_DEADLINE_SECONDS, default
+    600) and a byte cap (OUTPUT_DOWNLOAD_MAX_MB, default 1024); always closes the source and frees
+    the download slot (round 11, SEC-R11-B5-07)."""
+    deadline = time.monotonic() + _env_number("OUTPUT_DOWNLOAD_DEADLINE_SECONDS", 600)
+    limit = output_download_max_bytes()
+    sent = 0
     try:
-        yield from resp.iter_bytes(CHUNK)
+        for chunk in resp.iter_bytes(CHUNK):
+            sent += len(chunk)
+            if sent > limit or time.monotonic() > deadline:
+                logger.warning("output download stopped after %s bytes (limit %s / deadline)", sent, limit)
+                return
+            yield chunk
     finally:
         resp.close()
         client.close()
+        if release is not None:
+            release()
 
 
 # --------------------------------------------------------------------------- #

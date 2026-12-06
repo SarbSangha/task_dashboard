@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { isCancelledError, useQueryClient } from '@tanstack/react-query';
 import { activityAPI, authAPI, isRequestCanceled, taskAPI } from '../../../../services/api';
 import { useAuth } from '../../../../context/AuthContext';
@@ -88,9 +88,12 @@ export function useWorkspaceTaskDataset() {
       // reader then got that cancellation - which the catch below used to turn
       // into "no tasks", leaving Overview/Projects/Analytics empty until a
       // manual refresh.
+      // Round 9 (BUG-F2-08): a failed inbox/outbox fetch used to become "zero
+      // tasks", shown as a fresh live update and written over the good cached
+      // lists. Now every failure goes to the catch below: the error is shown and
+      // the tasks already on screen stay.
       const emptyOnFailure = (fetchError) => {
-        if (isRequestCanceled(fetchError) || isCancelledError(fetchError)) throw fetchError;
-        return { data: [], tasks: [] };
+        throw fetchError;
       };
       const [inboxRes, outboxRes] = await Promise.all([
         queryClient.fetchQuery({
@@ -127,7 +130,7 @@ export function useWorkspaceTaskDataset() {
       console.error('Failed to load workspace task dataset:', loadError);
       setError('Could not refresh workspace data right now.');
       if (!silent) {
-        setTasks([]);
+        setTasks((prev) => prev); // keep cached / earlier tasks - don't show "no tasks"
         setCurrentUser(user || null);
       }
     } finally {
@@ -318,6 +321,7 @@ export function useWorkspaceCompanyDirectory() {
   const [selectedDepartment, setSelectedDepartment] = useState('');
   const [members, setMembers] = useState([]);
   const [membersByDepartment, setMembersByDepartment] = useState({});
+  const [membersError, setMembersError] = useState('');
   const [activityByUser, setActivityByUser] = useState({});
   const [cacheStatus, setCacheStatus] = useState({
     showingCached: false,
@@ -335,7 +339,14 @@ export function useWorkspaceCompanyDirectory() {
     setTaskPanelCache(cacheKey, nextState);
   };
 
+  // Round 9 (BUG-F2-02): the department the user picked last. A slower response for
+  // an earlier pick is ignored instead of replacing the shown members, and a failed
+  // load keeps what is on screen instead of caching an empty department.
+  const latestDepartmentRef = useRef('');
+
   const loadDepartmentMembers = async (departmentName, { cacheSnapshot = null, signal } = {}) => {
+    latestDepartmentRef.current = departmentName || '';
+    setMembersError('');
     if (!departmentName) {
       setMembers([]);
       return [];
@@ -349,9 +360,19 @@ export function useWorkspaceCompanyDirectory() {
       if (isRequestCanceled(error) || signal?.aborted) {
         return { __canceled: true };
       }
-      return { users: [] };
+      return { __failed: true };
     });
-    if (response?.__canceled || signal?.aborted) return [];
+    if (response?.__canceled || signal?.aborted) return null;
+    if (latestDepartmentRef.current !== departmentName) return null; // a newer department was picked
+    if (response?.__failed) {
+      // Cached list for this department: it is already on screen - keep it. None: don't
+      // leave the previous department's people under this department's name.
+      if (!cacheSnapshot?.membersByDepartment?.[departmentName]) {
+        setMembers([]);
+        setMembersError('Could not load this department. Try Refresh.');
+      }
+      return null;
+    }
     const departmentMembers = response?.users || [];
     setMembers(departmentMembers);
     setMembersByDepartment((prev) => ({
@@ -422,6 +443,10 @@ export function useWorkspaceCompanyDirectory() {
         signal,
       });
       if (signal?.aborted) return;
+      if (departmentMembers === null) {
+        // stale or failed - leave the cache as it was
+        return;
+      }
       const mergedMembersByDepartment = {
         ...(cachedSnapshot?.membersByDepartment || {}),
         ...(nextSelectedDepartment ? { [nextSelectedDepartment]: departmentMembers } : {}),
@@ -500,6 +525,7 @@ export function useWorkspaceCompanyDirectory() {
       setIsRefreshing(true);
       try {
         const departmentMembers = await loadDepartmentMembers(departmentName, { cacheSnapshot: cachedSnapshot });
+        if (departmentMembers === null) return; // stale or failed - don't cache it
         persistCompanyCache({
           ...(cachedSnapshot || {}),
           isAdmin,
@@ -522,6 +548,7 @@ export function useWorkspaceCompanyDirectory() {
     setLoading(true);
     try {
       const departmentMembers = await loadDepartmentMembers(departmentName, { cacheSnapshot: cachedSnapshot });
+      if (departmentMembers === null) return; // stale or failed - don't cache it
       persistCompanyCache({
         ...(cachedSnapshot || {}),
         isAdmin,
@@ -548,6 +575,7 @@ export function useWorkspaceCompanyDirectory() {
     departments,
     selectedDepartment,
     members,
+    membersError,
     activityByUser,
     cacheStatus,
     selectDepartment,

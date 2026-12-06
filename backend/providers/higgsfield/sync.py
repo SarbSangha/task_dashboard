@@ -30,11 +30,9 @@ def get_or_create_cursor(db: Session, *, credential_id: int) -> HiggsfieldSyncCu
     )
     if cursor:
         return cursor
-    cursor = HiggsfieldSyncCursor(credential_id=credential_id, status=SYNC_STATUS_IDLE)
-    db.add(cursor)
-    db.commit()
-    db.refresh(cursor)
-    return cursor
+    from providers.sync_cursor_common import create_cursor_safely  # round 9 (BUG-B4-04)
+
+    return create_cursor_safely(db, HiggsfieldSyncCursor, credential_id=credential_id, status=SYNC_STATUS_IDLE)
 
 
 def report_sync_progress(

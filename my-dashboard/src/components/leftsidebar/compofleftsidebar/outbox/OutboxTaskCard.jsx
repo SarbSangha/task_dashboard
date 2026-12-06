@@ -29,8 +29,10 @@ import {
   IconUsers,
 } from '../../../common/taskCard/taskIcons';
 import { buildFileDownloadUrl } from '../../../../utils/fileLinks';
+import { WITHDRAW_IMPROVEMENT_ACTION, WITHDRAW_IMPROVEMENT_LABEL } from '../../../../utils/withdrawImprovement';
 import FilePreviewModal from '../../../common/FilePreviewModal';
 
+import { safeHref } from '../../../../utils/safeUrl';
 const OutboxTaskCard = ({ 
   task, 
   isExpanded, 
@@ -209,6 +211,8 @@ const OutboxTaskCard = ({
           if (action === 'revoke_task') return canRevokeTask;
           if (action === 'hold_task') return canHoldTask;
           if (action === 'unhold_task') return canUnholdTask;
+          // Backend sends it only to the reviewer who asked for the improvement.
+          if (action === WITHDRAW_IMPROVEMENT_ACTION) return true;
           return false;
         })
       ]));
@@ -325,7 +329,7 @@ const OutboxTaskCard = ({
             <span>{link.length > 48 ? `${link.substring(0, 48)}...` : link}</span>
             <span className="attachment-actions">
               <a
-                href={link}
+                href={safeHref(link)}
                 target="_blank"
                 rel="noopener noreferrer"
                 onClick={(e) => e.stopPropagation()}
@@ -466,6 +470,7 @@ const OutboxTaskCard = ({
     hold_task: 'Hold task',
     unhold_task: 'Unhold task',
     revoke_task: 'Revoke task',
+    [WITHDRAW_IMPROVEMENT_ACTION]: WITHDRAW_IMPROVEMENT_LABEL,
   }[action] || humanize(action));
   const stopCardToggle = (event) => event.stopPropagation();
 
@@ -647,7 +652,7 @@ const OutboxTaskCard = ({
                     {links.map((link, idx) => (
                       <li key={`${link}-${idx}`} className="tc-file">
                         <IconLink size={14} />
-                        <a className="tc-file-name" href={link} target="_blank" rel="noopener noreferrer" title={link}>{link}</a>
+                        <a className="tc-file-name" href={safeHref(link)} target="_blank" rel="noopener noreferrer" title={link}>{link}</a>
                         <span className="tc-file-actions">
                           <button type="button" className="tc-mini" onClick={(e) => copyLink(link, e)} title="Copy link" aria-label="Copy link">
                             <IconCopy size={14} />

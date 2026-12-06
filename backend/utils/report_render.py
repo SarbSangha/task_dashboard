@@ -8,6 +8,7 @@ Live-data blocks are rendered from a `snapshotItems` list that the client bakes 
 definition at save time (values as-of save, clearly the report's point-in-time snapshot).
 """
 
+import re
 import html
 from datetime import datetime
 
@@ -78,14 +79,19 @@ def build_html(definition):
     branding = definition.get("branding") or {}
     blocks = definition.get("blocks") or []
 
-    navy = branding.get("navy") or "#101f3f"
-    gold = branding.get("gold") or "#c99a2e"
-    brand = branding.get("brandName") or "RITZ MEDIA WORLD"
+    # Round 9 (SEC-B5-03): branding is user input - colours must be hex (they go into
+    # <style>), the whole wordmark is escaped, and the logo must be a data-URL image.
+    hex_colour = re.compile(r"^#[0-9a-fA-F]{3,8}$")
+    navy = branding.get("navy") if hex_colour.match(f"{branding.get('navy') or ''}") else "#101f3f"
+    gold = branding.get("gold") if hex_colour.match(f"{branding.get('gold') or ''}") else "#c99a2e"
+    brand = f"{branding.get('brandName') or 'RITZ MEDIA WORLD'}"
     year = datetime.utcnow().year
     parts = brand.split(" ")
-    wordmark = (f'{" ".join(parts[:-1])} <strong>{_esc(parts[-1])}</strong>' if len(parts) > 1 else f"<strong>{_esc(brand)}</strong>")
+    wordmark = (f'{_esc(" ".join(parts[:-1]))} <strong>{_esc(parts[-1])}</strong>' if len(parts) > 1 else f"<strong>{_esc(brand)}</strong>")
 
     logo = branding.get("logo")
+    if logo and not re.match(r"^data:image/(png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=\s]+$", f"{logo}"):
+        logo = None
     if logo:
         logo_html = f'<img class="logo-img" src="{_esc(logo)}" alt="logo">'
     else:

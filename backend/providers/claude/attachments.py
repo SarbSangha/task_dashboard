@@ -76,7 +76,11 @@ def _upload_bytes_to_r2(raw_bytes: bytes, *, file_name: str, mime_type: str) -> 
 
     client = _build_r2_client()
     bucket = _env("R2_BUCKET")
-    client.put_object(Bucket=bucket, Key=key, Body=raw_bytes, ContentType=mime_type)
+    # Round 9 (SEC-B4-05): the same rule as every other upload - HTML / SVG / XML / JS
+    # is stored as a plain download, never served as a live page from the bucket.
+    from routers.upload import _safe_stored_content_type
+
+    client.put_object(Bucket=bucket, Key=key, Body=raw_bytes, ContentType=_safe_stored_content_type(mime_type) or "application/octet-stream")
 
     return key, _build_public_url(key)
 

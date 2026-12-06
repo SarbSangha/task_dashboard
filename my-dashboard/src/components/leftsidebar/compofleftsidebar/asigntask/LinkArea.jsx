@@ -1,3 +1,4 @@
+import { safeHref } from '../../../../utils/safeUrl';
 import React, { useState, useEffect } from "react";
 import { useCustomDialogs } from "../../../common/CustomDialogs";
 
@@ -168,7 +169,7 @@ export default function TaskForm({ links = [], onChange, disabled = false }) {
           {localLinks.map((link, index) => (
             <div key={`${link}-${index}`} className="link-item">
               <a
-                href={link}
+                href={safeHref(link)}
                 target="_blank"
                 rel="noopener noreferrer"
                 title={link}

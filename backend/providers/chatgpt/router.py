@@ -165,9 +165,13 @@ def report_capture_health(
     current_user: User = Depends(require_user),
 ):
     tool = resolve_chatgpt_tool(db)
-    credential_id = payload.credential_id
-    if tool and not credential_id:
-        credential = resolve_chatgpt_credential(db, tool_id=tool.id, user_id=current_user.id)
+    # Round 9 (SEC-B4-04): the client's credential_id is only a hint, checked like
+    # every capture report (the caller's own / launched account) - never stored raw.
+    credential_id = None
+    if tool:
+        credential = resolve_chatgpt_credential(
+            db, tool_id=tool.id, user_id=current_user.id, explicit_credential_id=payload.credential_id,
+        )
         credential_id = credential.id if credential else None
 
     record = record_health_ping(
@@ -272,6 +276,12 @@ def capture_media(
         )
     except MediaCaptureError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+    if asset.user_id not in (None, current_user.id) and not getattr(current_user, "is_admin", False):
+        # Another user's asset (same provider_asset_id): acknowledge only - its url,
+        # prompt and source stay private (verifier, 2026-11-30, SEC-B4-01). The
+        # extension reads just id / enrichmentStatus from this response.
+        return CaptureMediaOut(data={"id": asset.id, "enrichmentStatus": getattr(asset, "enrichment_status", None),
+                                     "duplicate": True})
     return CaptureMediaOut(data=asset.to_dict())
 
 

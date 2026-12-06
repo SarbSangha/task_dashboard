@@ -1,3 +1,4 @@
+import { safeHref } from '../../../utils/safeUrl';
 import React, { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { reportsAPI } from '../../../services/reports';
@@ -67,7 +68,7 @@ const OutputTile = ({ gen }) => {
       </div>
       {url && (
         <a
-          href={url}
+          href={safeHref(url)}
           target="_blank"
           rel="noreferrer noopener"
           className="rpt-muted"

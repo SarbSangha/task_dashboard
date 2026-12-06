@@ -1,3 +1,4 @@
+import { safeHref } from '../../utils/safeUrl';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import WindowControls from '../common/WindowControls';
@@ -10,8 +11,23 @@ import { startDriveUpload, UploadCancelledError } from '../../utils/driveResumab
 import { getFileRelativePath, openSystemFilePicker } from '../../utils/fileUploads';
 import '../reports/TaskReportPanel.css';
 import AiLibraryHistory from './AiLibraryHistory';
+import AiLibraryFileManager from './AiLibraryFileManager';
+import AiLibraryActivity from './AiLibraryActivity';
+import AiLibraryTelegramReport from './AiLibraryTelegramReport';
 import { formatBytes } from './aiLibraryFormat';
 import './AiLibraryPanel.css';
+
+// Round 11 (SEC-R11-F4-10): the only messages ?drive_error= can show.
+const DRIVE_ERROR_MESSAGES = {
+  cancelled: 'Google sign-in was cancelled.',
+  no_code: 'Google did not return a sign-in code. Please try again.',
+  expired: 'The sign-in took too long. Please try again.',
+  invalid: 'Invalid sign-in request. Please start again from this page.',
+  not_admin: 'Only an admin can connect Google Drive.',
+  not_configured: 'Google Drive is not set up on the server yet.',
+  unreachable: 'Could not reach Google Drive. Try again in a moment.',
+  connect_failed: 'Google Drive could not be connected. Please try again.',
+};
 
 /**
  * AI Library: drop files or whole folders here and they land in the
@@ -52,6 +68,24 @@ const readError = (err, fallback) => {
   const detail = err?.response?.data?.detail;
   if (typeof detail === 'string') return detail;
   return err?.message || fallback;
+};
+
+// Which bottom view is open (Upload history / File manager / Shared with me),
+// and when "Shared with me" was last looked at (for its "new" badge).
+const VIEW_STORAGE_KEY = 'rmw_ai_library_view';
+const SHARED_SEEN_STORAGE_KEY = 'rmw_ai_library_shared_seen';
+const LIBRARY_VIEWS = [
+  { id: 'history', label: 'Upload history' },
+  { id: 'files', label: 'File manager' },
+  { id: 'shared', label: 'Shared with me' },
+  { id: 'activity', label: 'Activity', adminOnly: true },
+  { id: 'telegram', label: 'Telegram report', adminOnly: true },
+];
+const readStorage = (key, fallback = '') => {
+  try { return window.localStorage.getItem(key) || fallback; } catch { return fallback; }
+};
+const writeStorage = (key, value) => {
+  try { window.localStorage.setItem(key, value); } catch { /* storage blocked: not remembered */ }
 };
 
 const readStoredClient = () => {
@@ -113,6 +147,31 @@ export default function AiLibraryPanel({ isOpen, onClose, onMinimizedChange, onA
   const dragDepthRef = useRef(0);
 
   const [historyNonce, setHistoryNonce] = useState(0);
+  const [libraryView, setLibraryView] = useState(() => {
+    const stored = readStorage(VIEW_STORAGE_KEY, 'history');
+    return LIBRARY_VIEWS.some((v) => v.id === stored) ? stored : 'history';
+  });
+  const [sharedNew, setSharedNew] = useState(0);
+
+  const chooseView = (view) => { setLibraryView(view); writeStorage(VIEW_STORAGE_KEY, view); };
+  // "New" = shared after the last time Shared with me was opened.
+  const markSharedSeen = useCallback((sharedItems) => {
+    const newest = sharedItems.reduce((max, item) => ((item.sharedAt || '') > max ? item.sharedAt : max), '');
+    if (newest) writeStorage(SHARED_SEEN_STORAGE_KEY, newest);
+    setSharedNew(0);
+  }, []);
+  useEffect(() => {
+    if (!isOpen || libraryView === 'shared') return undefined;
+    let cancelled = false;
+    aiLibraryAPI.files('shared')
+      .then((res) => {
+        if (cancelled) return;
+        const seen = readStorage(SHARED_SEEN_STORAGE_KEY);
+        setSharedNew((res.items || []).filter((item) => (item.sharedAt || '') > seen).length);
+      })
+      .catch(() => {});   // the badge is a nicety; the tab itself still works
+    return () => { cancelled = true; };
+  }, [isOpen, libraryView, historyNonce]);
 
   const canManage = !!status?.canManage;
   const connected = !!status?.connected;
@@ -143,8 +202,11 @@ export default function AiLibraryPanel({ isOpen, onClose, onMinimizedChange, onA
     const ok = searchParams.get('drive');
     const failed = searchParams.get('drive_error');
     if (!ok && !failed) return;
+    // Round 11 (SEC-R11-F4-10): the URL carries only a code; the sentence is always ours. Text
+    // from the URL was shown as-is in this banner, so a crafted link could put any wording
+    // (e.g. a fake "re-verify your password at ...") inside the app.
     setNotice(failed
-      ? { tone: 'error', text: failed }
+      ? { tone: 'error', text: DRIVE_ERROR_MESSAGES[failed] || DRIVE_ERROR_MESSAGES.connect_failed }
       : { tone: 'success', text: 'Google Drive connected.' });
     const next = new URLSearchParams(searchParams);
     next.delete('drive');
@@ -361,7 +423,9 @@ export default function AiLibraryPanel({ isOpen, onClose, onMinimizedChange, onA
     setConnectBusy(true);
     try {
       const { url } = await aiLibraryAPI.connectUrl();
-      window.location.assign(url);
+      const target = safeHref(url); // http(s) only (SEC-015)
+      if (!target) throw new Error('Unexpected sign-in address');
+      window.location.assign(target);
     } catch (err) {
       setNotice({ tone: 'error', text: readError(err, 'Could not start the Google sign-in.') });
       setConnectBusy(false);
@@ -467,7 +531,7 @@ export default function AiLibraryPanel({ isOpen, onClose, onMinimizedChange, onA
                       <span>
                         Files go to {status.accountEmail || 'the connected account'}
                         {status.rootFolderLink && (
-                          <> · <a href={status.rootFolderLink} target="_blank" rel="noreferrer">Open “{status.rootFolderName}” folder</a></>
+                          <> · <a href={safeHref(status.rootFolderLink)} target="_blank" rel="noreferrer">Open “{status.rootFolderName}” folder</a></>
                         )}
                       </span>
                     </>
@@ -601,7 +665,7 @@ export default function AiLibraryPanel({ isOpen, onClose, onMinimizedChange, onA
                               <button type="button" className="ail-link-btn" onClick={() => retryItem(item.key)}>Retry</button>
                             )}
                             {item.status === 'done' && item.driveLink && (
-                              <a href={item.driveLink} target="_blank" rel="noreferrer">Open</a>
+                              <a href={safeHref(item.driveLink)} target="_blank" rel="noreferrer">Open</a>
                             )}
                           </span>
                           {item.error && <span className="ail-item-error">{item.error}</span>}
@@ -613,8 +677,33 @@ export default function AiLibraryPanel({ isOpen, onClose, onMinimizedChange, onA
               )}
             </section>
 
-            {/* ── History ── */}
-            <AiLibraryHistory isOpen={isOpen} refreshKey={historyNonce} canManage={canManage} />
+            {/* ── History / File manager / Shared with me ── */}
+            <div className="ail-views">
+              <div className="ail-view-tabs" role="tablist" aria-label="AI Library views">
+                {LIBRARY_VIEWS.filter((v) => !v.adminOnly || canManage).map((v) => (
+                  <button key={v.id} type="button" role="tab" aria-selected={libraryView === v.id}
+                    className={`ail-view-tab${libraryView === v.id ? ' is-active' : ''}`} onClick={() => chooseView(v.id)}>
+                    {v.label}
+                    {v.id === 'shared' && sharedNew > 0 && libraryView !== 'shared' && (
+                      <span className="ail-view-badge" title={`${sharedNew} new`}>{sharedNew}</span>
+                    )}
+                  </button>
+                ))}
+              </div>
+              {libraryView === 'history' && <AiLibraryHistory isOpen={isOpen} refreshKey={historyNonce} canManage={canManage} />}
+              {libraryView === 'files' && (
+                <AiLibraryFileManager isOpen={isOpen} refreshKey={historyNonce} canManage={canManage} scope="mine" />
+              )}
+              {libraryView === 'activity' && canManage && <AiLibraryActivity isOpen={isOpen} refreshKey={historyNonce} />}
+              {libraryView === 'telegram' && canManage && <AiLibraryTelegramReport isOpen={isOpen} />}
+              {(libraryView === 'activity' || libraryView === 'telegram') && !canManage && status && (
+                <AiLibraryHistory isOpen={isOpen} refreshKey={historyNonce} canManage={canManage} />
+              )}
+              {libraryView === 'shared' && (
+                <AiLibraryFileManager isOpen={isOpen} refreshKey={historyNonce} canManage={canManage} scope="shared"
+                  onSharedSeen={markSharedSeen} />
+              )}
+            </div>
           </div>
         )}
       </div>

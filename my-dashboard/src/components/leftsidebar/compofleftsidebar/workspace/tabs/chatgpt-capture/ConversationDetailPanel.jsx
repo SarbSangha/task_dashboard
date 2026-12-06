@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ConversationChatView from './ConversationChatView';
 import ConversationHeaderCard from './ConversationHeaderCard';
 import DeveloperConsole from './DeveloperConsole';
@@ -35,18 +35,26 @@ export default function ConversationDetailPanel({ conversationId, onClose, empty
   // leave just the media workspace.
   const [contextOn, setContextOn] = useState(true);
 
+  // Round 9 (BUG-F2-09): every loader checks the conversation is still the selected
+  // one before setting state - a slow answer for A no longer replaces B's view.
+  const currentIdRef = useRef(conversationId);
+  currentIdRef.current = conversationId;
+  const isStale = (id) => id !== currentIdRef.current;
+
   const loadTimeline = useCallback(async (id) => {
     if (!id) return;
     setTimelineLoading(true);
     setTimelineError('');
     try {
       const response = await chatgptCaptureAPI.listEvents({ conversation_id: id, limit: 200 });
+      if (isStale(id)) return;
       // API returns newest-first; a timeline/chat view reads naturally oldest-first.
       setTimelineEvents([...response.data].reverse());
     } catch (error) {
+      if (isStale(id)) return;
       setTimelineError(normalizeApiError(error, 'Unable to load this conversation’s events.'));
     } finally {
-      setTimelineLoading(false);
+      if (!isStale(id)) setTimelineLoading(false);
     }
   }, []);
 
@@ -56,11 +64,13 @@ export default function ConversationDetailPanel({ conversationId, onClose, empty
     setConversationDetailError('');
     try {
       const response = await chatgptCaptureAPI.getConversation(id);
+      if (isStale(id)) return;
       setConversationDetail(response.data);
     } catch (error) {
+      if (isStale(id)) return;
       setConversationDetailError(normalizeApiError(error, 'Unable to load this conversation.'));
     } finally {
-      setConversationDetailLoading(false);
+      if (!isStale(id)) setConversationDetailLoading(false);
     }
   }, []);
 
@@ -70,11 +80,13 @@ export default function ConversationDetailPanel({ conversationId, onClose, empty
     setMessagesError('');
     try {
       const response = await chatgptCaptureAPI.getConversationMessages(id, { limit: 200 });
+      if (isStale(id)) return;
       setConversationMessages(response.data);
     } catch (error) {
+      if (isStale(id)) return;
       setMessagesError(normalizeApiError(error, 'Unable to load this conversation’s messages.'));
     } finally {
-      setMessagesLoading(false);
+      if (!isStale(id)) setMessagesLoading(false);
     }
   }, []);
 
@@ -82,8 +94,10 @@ export default function ConversationDetailPanel({ conversationId, onClose, empty
     if (!id) return;
     try {
       const response = await chatgptCaptureAPI.getConversationAttachments(id);
+      if (isStale(id)) return;
       setConversationAttachments(response.data || []);
     } catch {
+      if (isStale(id)) return;
       // Supplementary media, not core capture data - a failed fetch here just
       // means no image previews for this conversation, never an error banner
       // over the conversation itself.
@@ -96,17 +110,26 @@ export default function ConversationDetailPanel({ conversationId, onClose, empty
     setMediaLoading(true);
     try {
       const response = await chatgptCaptureAPI.getConversationMedia(id);
+      if (isStale(id)) return;
       setConversationMedia(response.data || []);
     } catch {
+      if (isStale(id)) return;
       // Generated/response images - same best-effort posture as attachments:
       // a failed fetch just means no gallery, never an error over the chat.
       setConversationMedia([]);
     } finally {
-      setMediaLoading(false);
+      if (!isStale(id)) setMediaLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    // A's data must not stay on screen (or be exported under B's name) while B loads
+    // (verifier, 2026-11-30).
+    setTimelineEvents([]);
+    setConversationDetail(null);
+    setConversationMessages(null);
+    setConversationAttachments([]);
+    setConversationMedia([]);
     if (!conversationId) return;
     setViewTab('conversation');
     setContextOn(true);
@@ -137,7 +160,7 @@ export default function ConversationDetailPanel({ conversationId, onClose, empty
   }, []);
 
   const handleExport = useCallback(() => {
-    if (!conversationId) return;
+    if (!conversationId || !conversationDetail) return; // nothing loaded for this conversation yet
     const payload = {
       exportedAt: new Date().toISOString(),
       conversation: conversationDetail,

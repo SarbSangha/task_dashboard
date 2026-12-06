@@ -12,7 +12,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from database_config import OperationalSessionLocal, get_operational_db
-from utils.avatar_urls import avatar_url
+from utils.generation_visibility import generation_payload  # round 11 (SEC-R11-B3-01)
+from utils.avatar_urls import avatar_url, user_avatar_url
 from models_new import (
     GenerationCollectionMember,
     GenerationProject,
@@ -25,7 +26,7 @@ from utils.admin_card_credits import validate_admin_credits
 from utils.datetime_utils import serialize_utc_datetime
 from utils.generation_events import record_generation_project_event
 from utils import r2_storage
-from utils.permissions import require_admin, require_faculty, require_user
+from utils.permissions import has_any_role, require_admin, require_faculty, require_user
 
 
 IST_OFFSET = timedelta(minutes=330)  # India Standard Time, UTC+05:30
@@ -95,7 +96,7 @@ def _serialize_generation_row(
 ) -> dict:
     payload = generation.to_dict()
     payload["ownerName"] = owner.name if owner else None
-    payload["ownerAvatar"] = avatar_url(owner.avatar) if owner else None
+    payload["ownerAvatar"] = user_avatar_url(owner) if owner else None
     payload["ownerDepartment"] = owner.department if owner else None
     payload["projectName"] = project.name if project else None
     payload["tags"] = tags or []
@@ -144,7 +145,7 @@ def list_ungrouped_generations(
     )
     return {
         "success": True,
-        "data": [generation.to_dict() for generation in generations],
+        "data": [generation_payload(generation, current_user) for generation in generations],
         "pagination": {
             "limit": resolved_limit,
             "offset": resolved_offset,
@@ -187,8 +188,14 @@ def get_generation_filters(
 
     # Hand the auth check's connection back before possibly waiting on a build.
     db.close()
-    return shared_build(_FILTER_OPTIONS_KEY, _build_generation_filters_own_session,
-                        ttl=FILTER_OPTIONS_TTL_SECONDS, stale=FILTER_OPTIONS_STALE_SECONDS)
+    options = shared_build(_FILTER_OPTIONS_KEY, _build_generation_filters_own_session,
+                           ttl=FILTER_OPTIONS_TTL_SECONDS, stale=FILTER_OPTIONS_STALE_SECONDS)
+    # Round 9 (SEC-B3-07, verifier 2026-11-30): the Kling account labels (usually the
+    # company login emails) are for admins only, like generation detail / search.
+    # A copy - the cached dict is shared by every caller.
+    if not (getattr(current_user, "is_admin", False) or has_any_role(current_user, {"admin", "super_admin"})):
+        options = {**options, "accounts": []}
+    return options
 
 
 def _kling_account_and_stats(db: Session):
@@ -497,6 +504,11 @@ class KlingFilterParams:
         self.is_favorite = is_favorite
         self.tag = (tag or "").strip() or None
         self.include_archived = include_archived
+        # Round 9 (BUG-B3-09, verifier 2026-11-30): 9999-12-31 + 1 day overflowed (500)
+        # in search and the Kling export; same 2000-2100 window as the other reports.
+        for value in (date_from, date_to):
+            if value is not None and not (2000 <= value.year <= 2100):
+                raise HTTPException(status_code=400, detail="Dates must be between the years 2000 and 2100")
         self.date_from = date_from
         self.date_to = date_to
         self.account = (account or "").strip() or None
@@ -581,8 +593,14 @@ class KlingFilterParams:
         return parts
 
 
-def apply_kling_filters(query, f: KlingFilterParams):
-    """Filter a query over GenerationRecord outer-joined to User and GenerationProject."""
+def apply_kling_filters(query, f: KlingFilterParams, *, account_search: bool = True):
+    """Filter a query over GenerationRecord outer-joined to User and GenerationProject.
+
+    account_search=False (non-admin /search): the Kling account filter and the
+    account label in the free-text search are ignored - with the result count they
+    let anyone confirm or spell out the company login emails one letter at a time
+    (round 9 SEC-B3-07, verifier r1 2026-11-30). The admin-only export keeps both.
+    """
     query = query.filter(GenerationRecord.provider == KLING_PROVIDER)
     if not f.include_archived:
         query = query.filter(GenerationRecord.archived_at.is_(None))
@@ -620,7 +638,7 @@ def apply_kling_filters(query, f: KlingFilterParams):
         query = query.filter(
             GenerationRecord.created_at < datetime.combine(f.date_to + timedelta(days=1), datetime.min.time()) - IST_OFFSET
         )
-    if f.account:
+    if f.account and account_search:
         query = query.filter(kling_account_expr() == f.account)
     if f.output_type == "video":
         query = query.filter(kling_is_video_expr())
@@ -666,26 +684,32 @@ def apply_kling_filters(query, f: KlingFilterParams):
         query = query.filter(func.coalesce(_kling_meta_text("source"), "") != KLING_HISTORY_SOURCE)
     if f.q:
         like = f"%{f.q}%"
-        query = query.filter(
-            or_(
-                GenerationRecord.prompt_text.ilike(like),
-                GenerationRecord.model_label.ilike(like),
-                GenerationRecord.canonical_asset_key.ilike(like),
-                GenerationRecord.provider_task_id.ilike(like),
-                GenerationRecord.provider_generation_id.ilike(like),
-                GenerationRecord.linked_task_name.ilike(like),
-                GenerationRecord.linked_client_name.ilike(like),
-                kling_account_expr().ilike(like),
-                User.name.ilike(like),
-                GenerationProject.name.ilike(like),
-            )
-        )
+        matches = [
+            GenerationRecord.prompt_text.ilike(like),
+            GenerationRecord.model_label.ilike(like),
+            GenerationRecord.canonical_asset_key.ilike(like),
+            GenerationRecord.provider_task_id.ilike(like),
+            GenerationRecord.provider_generation_id.ilike(like),
+            GenerationRecord.linked_task_name.ilike(like),
+            GenerationRecord.linked_client_name.ilike(like),
+            User.name.ilike(like),
+            GenerationProject.name.ilike(like),
+        ]
+        if account_search:
+            matches.append(kling_account_expr().ilike(like))
+        query = query.filter(or_(*matches))
     return query
 
 
 # The metadata fields a search result keeps (the card, and the drawer until
 # its own GET /{id} returns the full record).
 SEARCH_CARD_METADATA_KEYS = ("klingAccountLabel", "adminCredits", "adminVideo", "crossUserDuplicate", "source")
+# Round 9 (SEC-B3-07): what everyone else may see - the account label (usually the
+# company login email) and duplicate / reassignment details are for admins and the
+# record's owner only. The dashboard reads just adminCredits / adminVideo.
+# Round 11 (SEC-R11-B3-01): one rule, shared by every generation endpoint (utils/generation_visibility).
+from utils.generation_visibility import PUBLIC_METADATA_KEYS  # noqa: E402
+from utils.generation_visibility import can_see_full_metadata as _can_see_full_metadata  # noqa: E402
 
 
 @router.get("/search")
@@ -707,7 +731,8 @@ def search_generations(
         .outerjoin(User, GenerationRecord.owner_user_id == User.id)
         .outerjoin(GenerationProject, GenerationRecord.project_id == GenerationProject.id)
     )
-    query = apply_kling_filters(query, filters)
+    is_admin = bool(getattr(current_user, "is_admin", False) or has_any_role(current_user, {"admin", "super_admin"}))
+    query = apply_kling_filters(query, filters, account_search=is_admin)
 
     # First page only: how many generations and credits the filters match,
     # so the toolbar can say "126 generations · 3,410 credits".
@@ -738,7 +763,8 @@ def search_generations(
     for generation, owner, project in rows:
         row = _serialize_generation_row(generation, owner, project, tags_map.get(generation.id))
         meta = row.get("metadata") or {}
-        row["metadata"] = {k: meta[k] for k in SEARCH_CARD_METADATA_KEYS if k in meta}
+        allowed = SEARCH_CARD_METADATA_KEYS if _can_see_full_metadata(current_user, generation) else PUBLIC_METADATA_KEYS
+        row["metadata"] = {k: meta[k] for k in allowed if k in meta}
         data.append(row)
 
     return {
@@ -826,7 +852,7 @@ def list_generation_users_directory(
         data.append({
             "userId": user.id,
             "name": user.name,
-            "avatar": avatar_url(user.avatar),
+            "avatar": user_avatar_url(user),
             "department": user.department,
             "totalGenerations": total,
             "imageCount": total - video_count,
@@ -908,7 +934,7 @@ def get_generation_user_profile(
         "data": {
             "userId": user.id,
             "name": user.name,
-            "avatar": avatar_url(user.avatar),
+            "avatar": user_avatar_url(user),
             "department": user.department,
             "totalGenerations": total,
             "imageCount": total - video_count,
@@ -1027,7 +1053,7 @@ def get_generation_analytics(
     }
 
 
-def _generation_detail_payload(db: Session, generation_id: int) -> dict:
+def _generation_detail_payload(db: Session, generation_id: int, viewer=None) -> dict:
     row = (
         db.query(GenerationRecord, User, GenerationProject)
         .outerjoin(User, GenerationRecord.owner_user_id == User.id)
@@ -1039,7 +1065,11 @@ def _generation_detail_payload(db: Session, generation_id: int) -> dict:
         raise HTTPException(status_code=404, detail="Generation not found")
     generation, owner, project = row
     tags_map = _tags_by_generation_id(db, [generation.id])
-    return {"success": True, "data": _serialize_generation_row(generation, owner, project, tags_map.get(generation.id))}
+    payload = _serialize_generation_row(generation, owner, project, tags_map.get(generation.id))
+    if viewer is not None and not _can_see_full_metadata(viewer, generation):
+        meta = payload.get("metadata") or {}
+        payload["metadata"] = {k: meta[k] for k in PUBLIC_METADATA_KEYS if k in meta}
+    return {"success": True, "data": payload}
 
 
 @router.get("/{generation_id}")
@@ -1048,7 +1078,7 @@ def get_generation_detail(
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(require_user),
 ):
-    return _generation_detail_payload(db, generation_id)
+    return _generation_detail_payload(db, generation_id, viewer=current_user)
 
 
 @router.post("/{generation_id}/favorite")
@@ -1075,7 +1105,7 @@ def add_generation_favorite(
         )
     db.commit()
     db.refresh(generation)
-    return {"success": True, "data": generation.to_dict()}
+    return {"success": True, "data": generation_payload(generation, current_user)}
 
 
 @router.delete("/{generation_id}/favorite")
@@ -1102,7 +1132,7 @@ def remove_generation_favorite(
         )
     db.commit()
     db.refresh(generation)
-    return {"success": True, "data": generation.to_dict()}
+    return {"success": True, "data": generation_payload(generation, current_user)}
 
 
 @router.get("/{generation_id}/tags")
@@ -1202,9 +1232,12 @@ def claim_generation(
     owner (ownership_status="unknown"). Reconciliation no longer guesses an
     owner from the re-discovering usage event, so these sit unclaimed until
     the actual creator says "this one is mine"."""
+    # BUG-022 (round 10): row lock - two users claiming at the same moment both read
+    # 'unknown' and both "won"; now the second waits, re-reads 'resolved' and gets 409.
     generation = (
         db.query(GenerationRecord)
         .filter(GenerationRecord.id == generation_id, GenerationRecord.provider == KLING_PROVIDER)
+        .with_for_update()
         .first()
     )
     if not generation:
@@ -1212,7 +1245,7 @@ def claim_generation(
 
     if generation.ownership_status == "resolved":
         if generation.owner_user_id == current_user.id:
-            return {"success": True, "data": generation.to_dict()}
+            return {"success": True, "data": generation_payload(generation, current_user)}
         raise HTTPException(status_code=409, detail="This generation has already been claimed by someone else")
 
     metadata_json = dict(generation.metadata_json or {})
@@ -1232,7 +1265,7 @@ def claim_generation(
     generation.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(generation)
-    return {"success": True, "data": generation.to_dict()}
+    return {"success": True, "data": generation_payload(generation, current_user)}
 
 
 @router.delete("/{generation_id}/claim")
@@ -1248,6 +1281,7 @@ def revoke_generation_claim(
     generation = (
         db.query(GenerationRecord)
         .filter(GenerationRecord.id == generation_id, GenerationRecord.provider == KLING_PROVIDER)
+        .with_for_update()  # BUG-022 (round 10): never interleave with a claim
         .first()
     )
     if not generation:
@@ -1274,7 +1308,7 @@ def revoke_generation_claim(
     generation.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(generation)
-    return {"success": True, "data": generation.to_dict()}
+    return {"success": True, "data": generation_payload(generation, current_user)}
 
 
 @router.delete("/{generation_id}/tags/{tag}")
@@ -1316,16 +1350,17 @@ def remove_generation_tag(
     return {"success": True}
 
 
-def _active_kling_generation(db: Session, generation_id: int) -> GenerationRecord:
-    generation = (
-        db.query(GenerationRecord)
-        .filter(
-            GenerationRecord.id == generation_id,
-            GenerationRecord.provider == KLING_PROVIDER,
-            GenerationRecord.archived_at.is_(None),
-        )
-        .first()
+def _active_kling_generation(db: Session, generation_id: int, for_update: bool = False) -> GenerationRecord:
+    query = db.query(GenerationRecord).filter(
+        GenerationRecord.id == generation_id,
+        GenerationRecord.provider == KLING_PROVIDER,
+        GenerationRecord.archived_at.is_(None),
     )
+    if for_update:
+        # Round 9 (BUG-B3-08): admin edits read-modify-write metadata_json; locking
+        # the card stops a concurrent capture update from overwriting the edit.
+        query = query.with_for_update()
+    generation = query.first()
     if not generation:
         raise HTTPException(status_code=404, detail="Generation not found")
     return generation
@@ -1398,6 +1433,7 @@ def upload_generation_video(
 class UploadedVideoPayload(BaseModel):
     key: str
     fileName: Optional[str] = None
+    uploaderSig: Optional[str] = None      # round 11 (SEC-R11-B1-07)
 
 
 @router.put("/{generation_id}/video/uploaded")
@@ -1415,6 +1451,13 @@ def attach_uploaded_generation_video(
     this card's admin prefix and the staging copy removed."""
     source_key = (payload.key or "").strip()
     if not source_key.startswith(DIRECT_UPLOAD_KEY_PREFIX) or ".." in source_key:
+        raise HTTPException(status_code=400, detail="Unknown upload")
+    # Round 11 (SEC-R11-B1-07): only a file THIS admin just uploaded (the presign step's
+    # uploaderSig proves it). Any task / DM attachment key used to be accepted - and then
+    # copied away and DELETED from under its record.
+    from utils.file_access import signature_matches
+
+    if not signature_matches(current_user.id, source_key, payload.uploaderSig):
         raise HTTPException(status_code=400, detail="Unknown upload")
     file_name = payload.fileName or source_key.rsplit("/", 1)[-1]
     extension = os.path.splitext(file_name)[1].lower() or os.path.splitext(source_key)[1].lower()
@@ -1451,7 +1494,7 @@ def _attach_admin_video(db: Session, generation_id: int, admin_id: int, *, key: 
     """Points the card at an admin video already stored at `key`, records the
     edit, and removes the video it replaces."""
     try:
-        generation = _active_kling_generation(db, generation_id)
+        generation = _active_kling_generation(db, generation_id, for_update=True)
     except HTTPException:
         _delete_r2_object_quietly(key)
         raise
@@ -1487,7 +1530,7 @@ def remove_generation_video(
 ):
     """Drops the admin-uploaded video; the card falls back to whatever video
     capture recorded (if any)."""
-    generation = _active_kling_generation(db, generation_id)
+    generation = _active_kling_generation(db, generation_id, for_update=True)
     previous = (generation.metadata_json or {}).get("adminVideo") or {}
     if not previous.get("key"):
         raise HTTPException(status_code=400, detail="This card has no uploaded video")
@@ -1511,7 +1554,7 @@ def delete_generation(
     finds a card by its usage event / Kling task id and would re-create a
     hard-deleted one on the next report of the same job, while an archived
     one stays matched and hidden. Every Kling list already skips archived rows."""
-    generation = _active_kling_generation(db, generation_id)
+    generation = _active_kling_generation(db, generation_id, for_update=True)
     generation.metadata_json = _record_admin_edit(generation, current_user.id, "card_deleted")
     generation.archived_at = datetime.utcnow()
     generation.updated_at = datetime.utcnow()
@@ -1530,6 +1573,35 @@ def _card_usage_event(db: Session, generation: GenerationRecord) -> Optional[ITP
     return db.query(ITPortalToolUsageEvent).filter(ITPortalToolUsageEvent.id == generation.source_usage_event_id).first()
 
 
+def _lock_usage_event_then_card(db: Session, generation_id: int):
+    """(card, usage event), both row-locked in the SAME order as the capture path
+    (it writes the usage event first, then locks the card in generation_backfill) -
+    card-then-event here deadlocked against a status update arriving mid-edit
+    (verifier, 2026-11-30, BUG-B3-08)."""
+    peek = _active_kling_generation(db, generation_id)
+    usage_event = None
+    if peek.source_usage_event_id:
+        usage_event = (
+            db.query(ITPortalToolUsageEvent)
+            .filter(ITPortalToolUsageEvent.id == peek.source_usage_event_id)
+            .with_for_update()
+            .first()
+        )
+    generation = (
+        db.query(GenerationRecord)
+        .filter(GenerationRecord.id == generation_id, GenerationRecord.provider == KLING_PROVIDER,
+                GenerationRecord.archived_at.is_(None))
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not generation:
+        raise HTTPException(status_code=404, detail="Generation not found")
+    if usage_event is not None and generation.source_usage_event_id != usage_event.id:
+        usage_event = _card_usage_event(db, generation)  # re-linked meanwhile (rare): use the current one
+    return generation, usage_event
+
+
 @router.put("/{generation_id}/credits")
 def set_generation_credits(
     generation_id: int,
@@ -1544,8 +1616,7 @@ def set_generation_credits(
         value = validate_admin_credits(payload.credits, whole=False, maximum=ADMIN_KLING_MAX_CREDITS)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
-    generation = _active_kling_generation(db, generation_id)
-    usage_event = _card_usage_event(db, generation)
+    generation, usage_event = _lock_usage_event_then_card(db, generation_id)
     previous = (generation.metadata_json or {}).get("adminCredits") or {}
     metadata_json = _record_admin_edit(generation, current_user.id, "credits_set",
                                        fromValue=generation.credits_burned, toValue=value)
@@ -1577,11 +1648,10 @@ def reset_generation_credits(
     current_user: User = Depends(require_admin),
 ):
     """Drops the admin-entered credits, restoring the latest captured values."""
-    generation = _active_kling_generation(db, generation_id)
+    generation, usage_event = _lock_usage_event_then_card(db, generation_id)
     entry = (generation.metadata_json or {}).get("adminCredits")
     if generation.admin_credits is None or not isinstance(entry, dict):
         raise HTTPException(status_code=400, detail="This card has no admin-entered credits")
-    usage_event = _card_usage_event(db, generation)
     metadata_json = _record_admin_edit(generation, current_user.id, "credits_reset",
                                        fromValue=entry.get("value"), toValue=entry.get("capturedValue"))
     metadata_json.pop("adminCredits", None)

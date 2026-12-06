@@ -93,7 +93,9 @@ export default function KlingGenerationGrid({
   generations,
   hasMore,
   loadingMore,
+  loadMoreError = false,
   onLoadMore,
+  onRetryLoadMore,
   onOpenDrawer,
   onToggleFavorite,
   favoritePendingIds,
@@ -129,14 +131,18 @@ export default function KlingGenerationGrid({
     });
   }, []);
 
+  // Round 11 (BUG-R11-F4-09): react-window re-runs onCellsRendered whenever this callback's
+  // identity changes, so a failed "next page" (loadingMore true -> false, hasMore still true)
+  // re-fired the same request at once, forever, while the person sat near the bottom. After
+  // a failure nothing loads until they press Retry.
   const handleCellsRendered = useCallback(
     ({ rowStopIndex }) => {
-      if (!hasMore || loadingMore) return;
+      if (!hasMore || loadingMore || loadMoreError) return;
       if (rowStopIndex >= rowCount - 2) {
         onLoadMore();
       }
     },
-    [hasMore, loadingMore, onLoadMore, rowCount]
+    [hasMore, loadingMore, loadMoreError, onLoadMore, rowCount]
   );
 
   const cellProps = useMemo(
@@ -177,6 +183,12 @@ export default function KlingGenerationGrid({
       {loadingMore && (
         <div className="kling-virtual-loading-more">
           <KlingCardSkeletonGrid count={columnCount || 4} compact />
+        </div>
+      )}
+      {loadMoreError && !loadingMore && (
+        <div className="kling-state kling-load-more-error">
+          Could not load more generations.
+          <button type="button" className="kfb-clear" onClick={onRetryLoadMore}>Retry</button>
         </div>
       )}
 

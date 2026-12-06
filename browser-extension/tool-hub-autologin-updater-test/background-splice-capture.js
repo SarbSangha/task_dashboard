@@ -159,6 +159,7 @@ function runSpliceCaptureFlush() {
 }
 
 async function enqueueSpliceCaptureEvent(event) {
+  if (typeof armCaptureFlushBackstop === 'function') armCaptureFlushBackstop();  // round 11 (BUG-R11-E-03)
   let shouldFlushNow = false;
   let shouldScheduleFlush = false;
 
@@ -246,7 +247,7 @@ async function flushSpliceCaptureQueue() {
     return { attempted: 0, remaining: queue.length };
   }
 
-  const batch = readyItems.slice(0, SPLICE_CAPTURE_BATCH_MAX);
+  const batch = captureBatchOf(readyItems, SPLICE_CAPTURE_BATCH_MAX);  // round 11 (BUG-R11-E-04)
   const batchKeys = new Set(batch.map((item) => item.key));
   const startedAt = Date.now();
 
@@ -298,7 +299,13 @@ async function flushSpliceCaptureQueue() {
           updated.push(item);
           continue;
         }
-        const attempts = Number(item.attempts || 0) + 1;
+        // Round 11 (BUG-R11-E-04): see classifyCaptureUploadFailure (background-main.js).
+        const failure = classifyCaptureUploadFailure(uploadError, batch.length);
+        if (failure.refused) {
+          spliceCaptureTelemetry.totalRejected = (spliceCaptureTelemetry.totalRejected || 0) + 1;
+          continue;
+        }
+        const attempts = Number(item.attempts || 0) + (failure.countsAsAttempt ? 1 : 0);
         if (attempts > SPLICE_CAPTURE_RETRY_MAX_ATTEMPTS) {
           spliceCaptureTelemetry.totalDroppedForRetryCeiling += 1;
           continue;
@@ -306,8 +313,9 @@ async function flushSpliceCaptureQueue() {
         updated.push({
           ...item,
           attempts,
+          isolate: Boolean(item.isolate || failure.isolate),
           lastError: errorMessage,
-          nextAttemptAt: now + getSpliceCaptureRetryDelayMs(attempts),
+          nextAttemptAt: now + (failure.delayMs ?? getSpliceCaptureRetryDelayMs(Math.max(1, attempts))),
         });
       }
       await writeSpliceCaptureQueue(updated);
@@ -380,7 +388,7 @@ async function handleSpliceCaptureEventMessage(message, senderTabId = 0, openerT
     return { ok: false, error: 'Invalid capture event payload' };
   }
 
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'splice');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'splice');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -444,7 +452,7 @@ async function handleSpliceCaptureDownloadMediaMessage(message) {
 // handleEpidemicFetchMyActiveTasksMessage - the download is actively
 // blocked waiting on this.
 async function handleSpliceFetchMyActiveTasksMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'splice');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'splice');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -456,8 +464,11 @@ async function handleSpliceFetchMyActiveTasksMessage(message, senderTabId = 0, o
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
     // Without this, resolve_generation_gate_tool (utils/generation_gate.py)
     // defaults to Freepik's ITPortalTool row - a perfectly valid Splice
     // ticket then fails validation because its embedded toolId is checked
@@ -473,7 +484,7 @@ async function handleSpliceFetchMyActiveTasksMessage(message, senderTabId = 0, o
     const response = await fetch(`${settings.apiBase}/api/tasks/my-active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {
@@ -488,7 +499,7 @@ async function handleSpliceFetchMyActiveTasksMessage(message, senderTabId = 0, o
 
 // Client Mapping: populates content-splice-task-modal.js's client picker.
 async function handleSpliceFetchActiveClientsMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'splice');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'splice');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -500,8 +511,11 @@ async function handleSpliceFetchActiveClientsMessage(message, senderTabId = 0, o
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
     // See the identical comment in handleSpliceFetchMyActiveTasksMessage above.
     params.set('tool_slug', 'splice');
 
@@ -511,7 +525,7 @@ async function handleSpliceFetchActiveClientsMessage(message, senderTabId = 0, o
     const response = await fetch(`${settings.apiBase}/api/clients/active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {

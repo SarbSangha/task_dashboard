@@ -135,6 +135,7 @@ function runGrammarlyDocsCaptureFlush() {
 }
 
 async function enqueueGrammarlyDocsCaptureEvent(event) {
+  if (typeof armCaptureFlushBackstop === 'function') armCaptureFlushBackstop();  // round 11 (BUG-R11-E-03)
   let shouldFlushNow = false;
   let shouldScheduleFlush = false;
 
@@ -205,7 +206,7 @@ async function flushGrammarlyDocsCaptureQueue() {
     return { attempted: 0, remaining: queue.length };
   }
 
-  const batch = readyItems.slice(0, GRAMMARLY_DOCS_CAPTURE_BATCH_MAX);
+  const batch = captureBatchOf(readyItems, GRAMMARLY_DOCS_CAPTURE_BATCH_MAX);  // round 11 (BUG-R11-E-04)
   const batchKeys = new Set(batch.map((item) => item.key));
 
   let uploadResponse = null;
@@ -249,7 +250,13 @@ async function flushGrammarlyDocsCaptureQueue() {
           updated.push(item);
           continue;
         }
-        const attempts = Number(item.attempts || 0) + 1;
+        // Round 11 (BUG-R11-E-04): see classifyCaptureUploadFailure (background-main.js).
+        const failure = classifyCaptureUploadFailure(uploadError, batch.length);
+        if (failure.refused) {
+          grammarlyDocsCaptureTelemetry.totalRejected = (grammarlyDocsCaptureTelemetry.totalRejected || 0) + 1;
+          continue;
+        }
+        const attempts = Number(item.attempts || 0) + (failure.countsAsAttempt ? 1 : 0);
         if (attempts > GRAMMARLY_DOCS_CAPTURE_RETRY_MAX_ATTEMPTS) {
           grammarlyDocsCaptureTelemetry.totalDroppedForRetryCeiling += 1;
           continue;
@@ -257,8 +264,9 @@ async function flushGrammarlyDocsCaptureQueue() {
         updated.push({
           ...item,
           attempts,
+          isolate: Boolean(item.isolate || failure.isolate),
           lastError: errorMessage,
-          nextAttemptAt: now + getGrammarlyDocsCaptureRetryDelayMs(attempts),
+          nextAttemptAt: now + (failure.delayMs ?? getGrammarlyDocsCaptureRetryDelayMs(Math.max(1, attempts))),
         });
       }
       await writeGrammarlyDocsCaptureQueue(updated);
@@ -286,7 +294,7 @@ async function handleGrammarlyDocsCaptureEventMessage(message, senderTabId = 0, 
     return { ok: false, error: 'Invalid capture event payload: session_key is required' };
   }
 
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'grammarly');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'grammarly');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -308,7 +316,7 @@ async function handleGrammarlyDocsCaptureEventMessage(message, senderTabId = 0, 
 // immediate-failure posture - the doc-creation click is actively blocked
 // waiting on this) - see that function's own comments.
 async function handleGrammarlyDocsFetchActiveClientsMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'grammarly');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'grammarly');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -320,8 +328,11 @@ async function handleGrammarlyDocsFetchActiveClientsMessage(message, senderTabId
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
     // Without this, resolve_generation_gate_tool (utils/generation_gate.py)
     // defaults to Freepik's ITPortalTool row - see the identical comment in
     // every other provider's own FETCH_ACTIVE_CLIENTS handler. "grammarly" is
@@ -334,7 +345,7 @@ async function handleGrammarlyDocsFetchActiveClientsMessage(message, senderTabId
     const response = await fetch(`${settings.apiBase}/api/clients/active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {

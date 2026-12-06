@@ -9,7 +9,7 @@ Mapping picker in tasks_router.py.
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -52,6 +52,8 @@ def list_active_clients_for_generation(
     extension_ticket: Optional[str] = Query(None),
     tool_slug: Optional[str] = Query(None),
     db: Session = Depends(get_operational_db),
+    x_usage_ticket: Optional[str] = Header(None, alias="X-Usage-Ticket"),
+    x_extension_ticket: Optional[str] = Header(None, alias="X-Extension-Ticket"),
 ):
     """Populates the pre-generation Client picker. Called directly by the
     browser extension's background script from freepik.com or kling.ai - same
@@ -62,12 +64,15 @@ def list_active_clients_for_generation(
     if not tool:
         raise HTTPException(status_code=503, detail="Tool is not configured")
 
+    # LEAK-009 (round 10): the extension sends the 24 h tickets in headers now - in the
+    # URL they landed in nginx / uvicorn access logs. The query form still works for
+    # extensions released before the change.
     current_user = _resolve_usage_event_actor(
         request=request,
         db=db,
         tool=tool,
-        usage_ticket=usage_ticket or "",
-        extension_ticket=extension_ticket or "",
+        usage_ticket=x_usage_ticket or usage_ticket or "",
+        extension_ticket=x_extension_ticket or extension_ticket or "",
     )
     # A valid launch ticket proves *who* is calling, not that they are still
     # entitled to workplace tools - tickets outlive a revocation. Every other

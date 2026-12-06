@@ -341,7 +341,8 @@ def main() -> int:
         half = _make_credential(db, tool_id, renewal_type="HALF_YEARLY", auto_renew=True,
                                 purchase_date=date(2025, 8, 31), renewal_date=date(2026, 2, 28))
         process_auto_renewal(db, half, today=date(2026, 3, 1))
-        _assert(half.purchase_date == date(2026, 2, 28) and half.renewal_date == date(2026, 8, 28),
+        # Round 9 (BUG-B6-08): keeps the 31st billing day (was 08-28 - the drift being fixed)
+        _assert(half.purchase_date == date(2026, 2, 28) and half.renewal_date == date(2026, 8, 31),
                 f"half-yearly rolls 6 months, got {half.purchase_date} -> {half.renewal_date}")
         print("PASS quarterly / half-yearly auto-renew")
 

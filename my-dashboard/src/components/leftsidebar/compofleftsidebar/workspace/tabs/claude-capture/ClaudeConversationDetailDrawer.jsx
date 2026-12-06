@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { claudeCaptureAPI } from '../../../../../../services/api';
 import ClaudeConversationChatView from './ClaudeConversationChatView';
 import JsonViewer from './JsonViewer';
+import { safeHref } from '../../../../../../utils/safeUrl';
 import {
   copyTextToClipboard,
   formatAbsoluteTime,
@@ -29,7 +30,7 @@ function CopyableField({ label, value, copyable, href }) {
       <span className="chatgpt-capture-field-value-row">
         <span className="chatgpt-capture-field-value">
           {href && hasValue ? (
-            <a href={href} target="_blank" rel="noreferrer noopener">{value}</a>
+            <a href={safeHref(href)} target="_blank" rel="noreferrer noopener">{value}</a>
           ) : (
             value
           )}
@@ -156,7 +157,7 @@ export default function ClaudeConversationDetailDrawer({ conversation, onClose }
                     label="Last activity"
                     value={header.lastActivityAt ? `${formatAbsoluteTime(header.lastActivityAt)} (${formatRelativeTime(header.lastActivityAt)})` : '—'}
                   />
-                  <CopyableField label="Conversation URL" value={header.conversationUrl || '—'} href={header.conversationUrl || undefined} copyable />
+                  <CopyableField label="Conversation URL" value={header.conversationUrl || '—'} href={safeHref(header.conversationUrl || undefined)} copyable />
                   <CopyableField label="Conversation ID" value={header.providerConversationId || '—'} copyable />
                 </div>
 

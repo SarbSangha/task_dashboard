@@ -103,6 +103,8 @@ def build_usage_workbook(snapshot: dict) -> tuple[bytes, str, str]:
     wb.properties.subject = f"Management usage report · {period['label']}"
 
     buf = io.BytesIO()
+    from utils.xlsx_safe import neutralize_formulas  # SEC-031: no live formulas from data
+    neutralize_formulas(wb)
     wb.save(buf)
     scope = snapshot.get("reportType") or "organisation"
     filename = f"Usage-Intelligence_{scope}_{period['end']}.xlsx"
@@ -124,6 +126,8 @@ def build_tool_login_workbook(snapshot: dict) -> tuple[bytes, str, str]:
     wb.properties.subject = f"Tool login attempts · {period['label']}"
 
     buf = io.BytesIO()
+    from utils.xlsx_safe import neutralize_formulas  # SEC-031: no live formulas from data
+    neutralize_formulas(wb)
     wb.save(buf)
     filename = f"Tool-Logins_{period['end']}.xlsx"
     return excel_safe(buf.getvalue()), XLSX_MIMETYPE, filename
@@ -787,6 +791,8 @@ def _build_consolidated_workbook(snapshot: dict) -> tuple[bytes, str, str]:
     wb.properties.subject = f"Tool x employee last-used · {period['label']}"
 
     buf = io.BytesIO()
+    from utils.xlsx_safe import neutralize_formulas  # SEC-031: no live formulas from data
+    neutralize_formulas(wb)
     wb.save(buf)
     filename = f"Consolidated_{period['end']}.xlsx"
     return excel_safe(buf.getvalue()), XLSX_MIMETYPE, filename
@@ -967,6 +973,8 @@ def _build_person_workbook(snapshot: dict, person: dict) -> tuple[bytes, str, st
     wb.properties.subject = f"Individual usage · {period['label']}"
 
     buf = io.BytesIO()
+    from utils.xlsx_safe import neutralize_formulas  # SEC-031: no live formulas from data
+    neutralize_formulas(wb)
     wb.save(buf)
     filename = f"Person-Report_{_safe_file_stub(person.get('name'))}_{period['end']}.xlsx"
     return excel_safe(buf.getvalue()), XLSX_MIMETYPE, filename

@@ -1,4 +1,5 @@
 # task_helpers.py - Helper functions for task operations
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from models_new import Task, TaskParticipant, User, ParticipantRole, TaskStatus, IdSequence
@@ -186,16 +187,17 @@ class TaskHelpers:
         """Generate unique task number: TASK-YYYY-XXXX"""
         year = datetime.utcnow().year
         key = f"task_number:{year}"
-        seq = db.query(IdSequence).filter(IdSequence.sequence_key == key).first()
+        # BUG-020: lock the sequence row so two saves at the same moment can't
+        # read the same next_value and get the same task number.
+        seq = db.query(IdSequence).filter(IdSequence.sequence_key == key).with_for_update().first()
         if not seq:
-            seq = IdSequence(
-                sequence_key=key,
-                prefix="TASK",
-                year=year,
-                next_value=1,
-            )
-            db.add(seq)
-            db.flush()
+            try:
+                with db.begin_nested():  # two first-of-the-year saves may race to create it
+                    db.add(IdSequence(sequence_key=key, prefix="TASK", year=year, next_value=1))
+                    db.flush()
+            except IntegrityError:
+                pass
+            seq = db.query(IdSequence).filter(IdSequence.sequence_key == key).with_for_update().first()
 
         task_number = f"{seq.prefix}-{year}-{seq.next_value:05d}"
         seq.next_value += 1

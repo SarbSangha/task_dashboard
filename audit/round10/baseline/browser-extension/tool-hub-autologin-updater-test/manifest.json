@@ -1,0 +1,798 @@
+{
+  "manifest_version": 3,
+  "name": "RMW Tool Hub Auto Login (Updater test)",
+  "description": "Auto-fills approved company tool credentials from the RMW Tool Hub.",
+  "version": "0.1.104",
+  "incognito": "split",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "cookies",
+    "privacy",
+    "browsingData",
+    "alarms",
+    "contentSettings",
+    "webRequest",
+    "offscreen",
+    "idle"
+  ],
+  "host_permissions": [
+    "http://localhost/*",
+    "http://127.0.0.1/*",
+    "https://localhost/*",
+    "https://127.0.0.1/*",
+    "https://dashboard.ritzmediaworld.in/*",
+    "http://dashboard.ritzmediaworld.in/*",
+    "https://*.ritzmediaworld.in/*",
+    "http://*.ritzmediaworld.in/*",
+    "https://dashboard.ritzmediaworld.com/*",
+    "http://dashboard.ritzmediaworld.com/*",
+    "https://*.ritzmediaworld.com/*",
+    "http://*.ritzmediaworld.com/*",
+    "https://behance.net/*",
+    "https://*.behance.net/*",
+    "https://auth.services.adobe.com/*",
+    "https://*.adobe.com/*",
+    "https://*.adobelogin.com/*",
+    "https://canva.com/*",
+    "https://*.canva.com/*",
+    "https://claude.ai/*",
+    "https://*.claude.ai/*",
+    "https://enhancor.ai/*",
+    "https://*.enhancor.ai/*",
+    "https://envato.com/*",
+    "https://www.envato.com/*",
+    "https://app.envato.com/*",
+    "https://elements.envato.com/*",
+    "https://market.envato.com/*",
+    "https://account.envato.com/*",
+    "https://freepik.com/*",
+    "https://*.freepik.com/*",
+    "https://genspark.ai/*",
+    "https://*.genspark.ai/*",
+    "https://magnific.com/*",
+    "https://*.magnific.com/*",
+    "https://grammarly.com/*",
+    "https://*.grammarly.com/*",
+    "https://higgsfield.ai/*",
+    "https://*.higgsfield.ai/*",
+    "https://heygen.com/*",
+    "https://*.heygen.com/*",
+    "https://elevenlabs.io/*",
+    "https://*.elevenlabs.io/*",
+    "https://pinterest.com/*",
+    "https://*.pinterest.com/*",
+    "https://suno.com/*",
+    "https://*.suno.com/*",
+    "https://epidemicsound.com/*",
+    "https://*.epidemicsound.com/*",
+    "https://splice.com/*",
+    "https://*.splice.com/*",
+    "https://semrush.com/*",
+    "https://*.semrush.com/*",
+    "https://figma.com/*",
+    "https://*.figma.com/*",
+    "https://google.com/*",
+    "https://*.google.com/*",
+    "https://labs.google/*",
+    "https://flow.google.com/*",
+    "https://*.googlevideo.com/*",
+    "https://kling.ai/*",
+    "https://*.kling.ai/*",
+    "https://klingai.com/*",
+    "https://*.klingai.com/*",
+    "https://accounts.google.com/*",
+    "https://login.microsoftonline.com/*",
+    "https://login.live.com/*",
+    "https://login.microsoft.com/*",
+    "https://task-dashboard-fg5d.onrender.com/*",
+    "https://task-dashboard-1-um9m.onrender.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://dashboard.ritzmediaworld.in/*",
+        "https://dashboard.ritzmediaworld.com/*",
+        "https://task-dashboard-fg5d.onrender.com/*",
+        "https://task-dashboard-1-um9m.onrender.com/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*",
+        "https://localhost/*",
+        "https://127.0.0.1/*"
+      ],
+      "js": [
+        "content-dashboard.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://behance.net/*",
+        "https://*.behance.net/*",
+        "https://auth.services.adobe.com/*",
+        "https://adobeid-na1.services.adobe.com/*",
+        "https://ims-na1.adobelogin.com/*"
+      ],
+      "js": [
+        "content-behance.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://canva.com/*",
+        "https://*.canva.com/*"
+      ],
+      "js": [
+        "content-canva.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://claude.ai/*",
+        "https://*.claude.ai/*"
+      ],
+      "js": [
+        "content-claude-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://claude.ai/*",
+        "https://*.claude.ai/*"
+      ],
+      "js": [
+        "content-claude-capture.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://claude.ai/*",
+        "https://*.claude.ai/*"
+      ],
+      "js": [
+        "content-claude.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://claude.ai/*",
+        "https://*.claude.ai/*"
+      ],
+      "js": [
+        "content-claude-subscription-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://claude.ai/*",
+        "https://*.claude.ai/*"
+      ],
+      "js": [
+        "content-claude-subscription.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://enhancor.ai/*",
+        "https://*.enhancor.ai/*"
+      ],
+      "js": [
+        "content-enhancor.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
+      "js": [
+        "chatgpt-stream-reducer.js",
+        "content-chatgpt-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://auth.openai.com/*"
+      ],
+      "js": [
+        "chatgpt-stream-reducer.js",
+        "content-chatgpt-event-builder.js",
+        "content-chatgpt-dom-observer.js",
+        "content-chatgpt-attachment-capture.js",
+        "content-chatgpt-media-capture.js",
+        "content-chatgpt.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": true
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
+      "js": [
+        "content-chatgpt-subscription-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
+      "js": [
+        "content-chatgpt-subscription.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://envato.com/*",
+        "https://www.envato.com/*",
+        "https://elements.envato.com/*",
+        "https://market.envato.com/*"
+      ],
+      "js": [
+        "content-envato.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://app.envato.com/*"
+      ],
+      "js": [
+        "content-envato-turbo-stream.js",
+        "content-envato-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://app.envato.com/*"
+      ],
+      "js": [
+        "content-envato-turbo-stream.js",
+        "content-envato-task-api.js",
+        "content-recent-clients.js",
+        "content-envato-task-modal.js",
+        "content-envato-capture.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://elements.envato.com/*"
+      ],
+      "js": [
+        "content-envato-elements-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://elements.envato.com/*"
+      ],
+      "js": [
+        "content-envato-task-api.js",
+        "content-recent-clients.js",
+        "content-envato-task-modal.js",
+        "content-envato-elements-capture.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.freepik.com/*",
+        "https://freepik.com/*",
+        "https://*.freepik.com/*",
+        "https://www.magnific.com/*",
+        "https://magnific.com/*",
+        "https://*.magnific.com/*"
+      ],
+      "js": [
+        "content-freepik-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.freepik.com/*",
+        "https://freepik.com/*",
+        "https://*.freepik.com/*",
+        "https://www.magnific.com/*",
+        "https://magnific.com/*",
+        "https://*.magnific.com/*"
+      ],
+      "js": [
+        "content-freepik-task-api.js",
+        "content-recent-clients.js",
+        "content-freepik-task-modal.js",
+        "content-freepik.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://genspark.ai/*",
+        "https://*.genspark.ai/*"
+      ],
+      "js": [
+        "content-genspark.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://semrush.com/*",
+        "https://*.semrush.com/*"
+      ],
+      "js": [
+        "content-semrush.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://figma.com/*",
+        "https://*.figma.com/*"
+      ],
+      "js": [
+        "content-figma.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": true
+    },
+    {
+      "matches": [
+        "https://www.figma.com/*",
+        "https://figma.com/*"
+      ],
+      "js": [
+        "content-figma-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.figma.com/*",
+        "https://figma.com/*"
+      ],
+      "js": [
+        "content-figma-capture.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.figma.com/*",
+        "https://figma.com/*"
+      ],
+      "js": [
+        "content-figma-subscription-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.figma.com/*",
+        "https://figma.com/*"
+      ],
+      "js": [
+        "content-figma-subscription.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://account.envato.com/*"
+      ],
+      "js": [
+        "content-envato-subscription.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://splice.com/*"
+      ],
+      "js": [
+        "content-splice-subscription.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://grammarly.com/*",
+        "https://*.grammarly.com/*"
+      ],
+      "js": [
+        "content-grammarly.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://coda.grammarly.com/*"
+      ],
+      "js": [
+        "content-grammarly-docs.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://app.grammarly.com/*"
+      ],
+      "js": [
+        "content-grammarly-docs-task-api.js",
+        "content-recent-clients.js",
+        "content-grammarly-docs-task-modal.js",
+        "content-grammarly-new-doc-gate.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://higgsfield.ai/*",
+        "https://*.higgsfield.ai/*"
+      ],
+      "js": [
+        "content-higgsfield-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://higgsfield.ai/*",
+        "https://*.higgsfield.ai/*"
+      ],
+      "js": [
+        "content-capture-stash.js",
+        "content-higgsfield-task-api.js",
+        "content-recent-clients.js",
+        "content-higgsfield-task-modal.js",
+        "content-higgsfield.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://heygen.com/*",
+        "https://*.heygen.com/*"
+      ],
+      "js": [
+        "content-heygen-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://heygen.com/*",
+        "https://*.heygen.com/*"
+      ],
+      "js": [
+        "content-capture-stash.js",
+        "content-heygen-task-api.js",
+        "content-recent-clients.js",
+        "content-heygen-task-modal.js",
+        "content-heygen.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://elevenlabs.io/*",
+        "https://*.elevenlabs.io/*"
+      ],
+      "js": [
+        "content-elevenlabs-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://elevenlabs.io/*",
+        "https://*.elevenlabs.io/*"
+      ],
+      "js": [
+        "content-elevenlabs-task-api.js",
+        "content-recent-clients.js",
+        "content-elevenlabs-task-modal.js",
+        "content-elevenlabs-capture.js",
+        "content-elevenlabs.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://pinterest.com/*",
+        "https://*.pinterest.com/*"
+      ],
+      "js": [
+        "content-pinterest.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://suno.com/*",
+        "https://*.suno.com/*"
+      ],
+      "js": [
+        "content-suno-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true,
+      "match_about_blank": true
+    },
+    {
+      "matches": [
+        "https://suno.com/*",
+        "https://*.suno.com/*"
+      ],
+      "js": [
+        "content-suno-task-api.js",
+        "content-recent-clients.js",
+        "content-suno-task-modal.js",
+        "content-suno-capture.js",
+        "content-suno.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://suno.com/*",
+        "https://*.suno.com/*"
+      ],
+      "js": [
+        "content-suno-balance-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://suno.com/*",
+        "https://*.suno.com/*"
+      ],
+      "js": [
+        "content-suno-balance.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://epidemicsound.com/*",
+        "https://*.epidemicsound.com/*"
+      ],
+      "js": [
+        "content-epidemicsound-ticket.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://epidemicsound.com/*",
+        "https://*.epidemicsound.com/*"
+      ],
+      "js": [
+        "content-epidemicsound.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://epidemicsound.com/*",
+        "https://*.epidemicsound.com/*"
+      ],
+      "js": [
+        "content-epidemicsound-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://epidemicsound.com/*",
+        "https://*.epidemicsound.com/*"
+      ],
+      "js": [
+        "content-epidemicsound-task-api.js",
+        "content-recent-clients.js",
+        "content-epidemicsound-task-modal.js",
+        "content-epidemicsound-capture.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://epidemicsound.com/*",
+        "https://*.epidemicsound.com/*"
+      ],
+      "js": [
+        "content-epidemicsound-balance-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://epidemicsound.com/*",
+        "https://*.epidemicsound.com/*"
+      ],
+      "js": [
+        "content-epidemicsound-balance.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://splice.com/*",
+        "https://*.splice.com/*"
+      ],
+      "js": [
+        "content-splice.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://splice.com/*",
+        "https://*.splice.com/*"
+      ],
+      "js": [
+        "content-splice-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://splice.com/*",
+        "https://*.splice.com/*"
+      ],
+      "js": [
+        "content-splice-task-api.js",
+        "content-recent-clients.js",
+        "content-splice-task-modal.js",
+        "content-splice-capture.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://kling.ai/*",
+        "https://*.kling.ai/*",
+        "https://klingai.com/*",
+        "https://*.klingai.com/*"
+      ],
+      "js": [
+        "content-kling-mediasource.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://kling.ai/*",
+        "https://*.kling.ai/*",
+        "https://klingai.com/*",
+        "https://*.klingai.com/*"
+      ],
+      "js": [
+        "content-kling-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://kling.ai/*",
+        "https://*.kling.ai/*",
+        "https://klingai.com/*",
+        "https://*.klingai.com/*"
+      ],
+      "js": [
+        "content-kling-task-api.js",
+        "content-recent-clients.js",
+        "content-kling-task-modal.js",
+        "content-kling.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://labs.google/*",
+        "https://flow.google.com/*"
+      ],
+      "js": [
+        "content-flow-network.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://labs.google/*",
+        "https://flow.google.com/*",
+        "https://one.google.com/*"
+      ],
+      "js": [
+        "content-flow-task-api.js",
+        "content-recent-clients.js",
+        "content-flow-task-modal.js",
+        "content-flow.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://accounts.google.com/*"
+      ],
+      "js": [
+        "content-google.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": true
+    },
+    {
+      "matches": [
+        "https://login.microsoftonline.com/*",
+        "https://login.live.com/*",
+        "https://login.microsoft.com/*"
+      ],
+      "js": [
+        "content-microsoft.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Tool Hub Auto Login",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png"
+    },
+    "default_popup": "popup.html"
+  }
+}

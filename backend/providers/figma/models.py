@@ -24,7 +24,7 @@ from datetime import datetime
 
 from sqlalchemy import JSON, Column, DateTime, Float, ForeignKey, Index, Integer, String, Text
 
-from database_config import Base
+from database_config import Base, Money
 from utils.datetime_utils import serialize_utc_datetime
 
 
@@ -62,8 +62,8 @@ class FigmaPrompt(Base):
 
     status = Column(String(20), nullable=False, default="pending", index=True)
     # Figma's total_credit_usage / total_credit_cost for the prompt. Null until known.
-    credits_used = Column(Float)
-    credit_cost = Column(Float)
+    credits_used = Column(Money)
+    credit_cost = Column(Money)
     # From the reply's usage-info event.
     tool_calls = Column(Integer)
     work_ms = Column(Integer)

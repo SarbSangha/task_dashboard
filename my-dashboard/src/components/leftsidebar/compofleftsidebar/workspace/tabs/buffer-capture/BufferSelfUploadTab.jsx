@@ -135,6 +135,7 @@ export default function BufferSelfUploadTab() {
             mimetype: attachment.mimetype,
             size: attachment.size,
             originalName: attachment.originalName || attachment.filename,
+            uploaderSig: attachment.uploaderSig, // round 9 (SEC-B1-04): proves this user uploaded it
           })
         )
       );

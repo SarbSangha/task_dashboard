@@ -8,6 +8,7 @@ import { epidemicCaptureAPI } from '../../../../../../services/api';
 // yet another one here).
 import JsonViewer from '../envato-capture/JsonViewer';
 import { formatRelativeTime, normalizeApiError, truncate } from './epidemicCaptureUtils';
+import { whenVisible } from '../../../../../../utils/visiblePoll'; // PERF-010 (round 10)
 
 // Mirrors suno-capture/DeveloperToolsDrawer.jsx, minus even the ElevenLabs-
 // style eventType branching Suno kept: Epidemic Sound only ever reports one
@@ -164,7 +165,7 @@ function LiveCaptureFeed({ active }) {
     };
 
     poll();
-    const timer = window.setInterval(poll, LIVE_FEED_POLL_MS);
+    const timer = window.setInterval(whenVisible(poll), LIVE_FEED_POLL_MS);
     return () => {
       cancelled = true;
       window.clearInterval(timer);

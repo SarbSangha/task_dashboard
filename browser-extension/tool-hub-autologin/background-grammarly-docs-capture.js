@@ -320,8 +320,11 @@ async function handleGrammarlyDocsFetchActiveClientsMessage(message, senderTabId
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
     // Without this, resolve_generation_gate_tool (utils/generation_gate.py)
     // defaults to Freepik's ITPortalTool row - see the identical comment in
     // every other provider's own FETCH_ACTIVE_CLIENTS handler. "grammarly" is
@@ -334,7 +337,7 @@ async function handleGrammarlyDocsFetchActiveClientsMessage(message, senderTabId
     const response = await fetch(`${settings.apiBase}/api/clients/active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {

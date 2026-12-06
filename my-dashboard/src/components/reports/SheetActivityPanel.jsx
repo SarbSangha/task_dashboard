@@ -182,7 +182,7 @@ export default function SheetActivityPanel({ isOpen, onClose, onMinimizedChange,
     } catch (err) {
       if (requestRef.current === id) setError(await readError(err, 'Could not load sheet activity.'));
     } finally {
-      if (requestRef.current === id && !silent) setLoading(false);
+      if (requestRef.current === id) setLoading(false); // round 9 (BUG-F5-09): a newer silent poll must not leave the spinner stuck
     }
   }, [params, page]);
 

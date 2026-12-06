@@ -11,12 +11,12 @@ const check = (cond, msg) => { console.log(`${cond ? 'ok' : 'FAIL'} - ${msg}`); 
 const SRC = fs.readFileSync(path.join(__dirname, '..', 'content-dashboard.js'), 'utf8');
 const noop = () => {};
 
-function load(hostname) {
+function load(hostname, protocol = 'https:') {
   const posted = [];
   const listeners = {};
   const html = { dataset: {} };
   const win = {
-    location: { hostname, origin: `https://${hostname}` },
+    location: { hostname, protocol, origin: `${protocol}//${hostname}` },
     addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); },
     removeEventListener: noop, dispatchEvent: noop,
     postMessage: (data) => posted.push(data),
@@ -51,6 +51,18 @@ check(!other.html.dataset.rmwExtensionVersion && !other.posted.some((m) => m.typ
   'any other website: reveals nothing (no marker, no answer)');
 other.ping();
 check(!other.posted.some((m) => m.type === 'RMW_EXTENSION_PONG'), 'any other website: ignores the ping');
+
+// SEC-001: free hosting suffixes and wildcard subdomains are no longer "the dashboard".
+for (const host of ['evil.workers.dev', 'evil.onrender.com', 'anything.ritzmediaworld.in']) {
+  const page = load(host);
+  page.ping();
+  check(!page.html.dataset.rmwExtensionVersion && !page.posted.some((m) => m.type === 'RMW_EXTENSION_PONG'),
+    `look-alike host ${host}: not treated as the dashboard`);
+}
+const plainHttp = load('dashboard.ritzmediaworld.in', 'http:');
+check(!plainHttp.html.dataset.rmwExtensionVersion, 'dashboard over plain http: not trusted (https only for public hosts)');
+const local = load('localhost', 'http:');
+check(local.html.dataset.rmwExtensionVersion === '0.1.96', 'localhost over http: still trusted for local development');
 
 console.log(failures ? `\n${failures} check(s) failed` : '\nall presence checks passed');
 process.exit(failures ? 1 : 0);

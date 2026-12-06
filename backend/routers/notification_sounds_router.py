@@ -21,6 +21,7 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, LargeBinary, String
 from sqlalchemy.orm import Session
@@ -176,23 +177,27 @@ async def upload_sound(
 ):
     _check_category(category)
     data = await file.read(MAX_SOUND_BYTES + 1)
-    if not data:
-        raise HTTPException(status_code=400, detail="The file is empty.")
-    if len(data) > MAX_SOUND_BYTES:
-        raise HTTPException(status_code=413, detail=f"Sound files can be at most {MAX_SOUND_BYTES // 1024} KB.")
-    mime = next((m for m, matches in _FORMATS if matches(data)), None)
-    if mime is None:
-        raise HTTPException(status_code=400, detail="That is not a supported audio file. Use MP3, WAV, OGG, M4A or WebM.")
-    _ensure_tables(db)
-    sound = db.get(NotificationSound, category)
-    if sound is None:
-        sound = NotificationSound(category=category)
-        db.add(sound)
-    sound.file_name = (file.filename or f"{category}-sound").strip()[:255] or f"{category}-sound"
-    sound.mime_type, sound.size_bytes, sound.data = mime, len(data), data
-    sound.uploaded_by, sound.updated_at = current_user.id, datetime.utcnow()
-    db.commit()
-    return {"success": True, "sounds": _sounds_payload(db)}
+    # Database work runs in the threadpool, never on the event loop (BUG-003).
+    def _apply():
+        if not data:
+            raise HTTPException(status_code=400, detail="The file is empty.")
+        if len(data) > MAX_SOUND_BYTES:
+            raise HTTPException(status_code=413, detail=f"Sound files can be at most {MAX_SOUND_BYTES // 1024} KB.")
+        mime = next((m for m, matches in _FORMATS if matches(data)), None)
+        if mime is None:
+            raise HTTPException(status_code=400, detail="That is not a supported audio file. Use MP3, WAV, OGG, M4A or WebM.")
+        _ensure_tables(db)
+        sound = db.get(NotificationSound, category)
+        if sound is None:
+            sound = NotificationSound(category=category)
+            db.add(sound)
+        sound.file_name = (file.filename or f"{category}-sound").strip()[:255] or f"{category}-sound"
+        sound.mime_type, sound.size_bytes, sound.data = mime, len(data), data
+        sound.uploaded_by, sound.updated_at = current_user.id, datetime.utcnow()
+        db.commit()
+        return {"success": True, "sounds": _sounds_payload(db)}
+
+    return await run_in_threadpool(_apply)
 
 
 @router.delete("/{category}")

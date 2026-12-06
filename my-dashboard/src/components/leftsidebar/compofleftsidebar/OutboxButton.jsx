@@ -8,6 +8,7 @@ import {
   getTaskPanelCache,
   setTaskPanelCache,
 } from '../../../utils/taskPanelCache';
+import { isSilentRealtimeEvent } from '../../../hooks/useBackgroundRealtimeAlerts';
 
 const OUTBOX_BADGE_CACHE_TTL_MS = 90 * 1000;
 const INITIAL_OUTBOX_FETCH_DELAY_MS = 2200;
@@ -15,7 +16,7 @@ const INITIAL_OUTBOX_FETCH_DELAY_MS = 2200;
 const isOutboxNotification = (notification, outboxTaskIds) => {
   if (!notification?.taskId || !outboxTaskIds.has(notification.taskId)) return false;
   const eventType = `${notification.eventType || ''}`.toLowerCase();
-  if (!eventType || eventType === 'group_message' || eventType === 'direct_message') return false;
+  if (!eventType || eventType === 'group_message' || eventType === 'direct_message' || isSilentRealtimeEvent(eventType)) return false;
   if (eventType.startsWith('admin_')) return false;
   return true;
 };
@@ -64,7 +65,7 @@ const OutboxButton = ({ onClick, isActive, isOpen = false }) => {
       onMessage: (payload) => {
         if (!payload) return;
         const eventType = `${payload.eventType || ''}`.toLowerCase();
-        if (eventType === 'group_message' || eventType === 'direct_message') return;
+        if (eventType === 'group_message' || eventType === 'direct_message' || isSilentRealtimeEvent(eventType)) return;
         scheduleRefresh();
       },
       onOpen: () => scheduleRefresh(),

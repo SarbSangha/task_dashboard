@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { reportsAPI, downloadBlobResponse } from '../../../services/reports';
 import SectionHeader from '../primitives/SectionHeader';
+import { toISODate } from '../utils/format';
 import { REPORT_QUESTIONS, QUESTION_CATEGORIES, READINESS_META, ANSWER_BINDINGS, resolveAnswerItems, resolveAnswerTable, answerApiFor } from './reportQuestions';
 import { blockExportTables, buildReportHtml, liveSnapshotItems } from './reportTemplate';
 import './ReportBuilder.css';
 
 const uid = () => `b${Math.random().toString(36).slice(2, 9)}`;
-const todayISO = () => new Date().toISOString().slice(0, 10);
+const todayISO = () => toISODate(new Date()); // round 9: local date, not UTC
 
 const BLOCK_LIBRARY = [
   { kind: 'live-exec', title: 'Executive KPIs', desc: 'Live active users, generations, adoption, cost', live: true },
@@ -112,6 +113,10 @@ const ReportBuilder = ({ filters, incoming, onIncomingConsumed }) => {
   const [generating, setGenerating] = useState(false);
   const [caps, setCaps] = useState(null);
   const [saving, setSaving] = useState(false);
+  // Round 11 (BUG-R11-F5-04): one export at a time. Each click used to re-run buildAll (every
+  // live endpoint) plus a server render, with no feedback - so people clicked again.
+  const [exporting, setExporting] = useState('');
+  const exportingRef = useRef(false);
   const [toast, setToast] = useState(null);
   const [validation, setValidation] = useState(null);
   const iframeRef = useRef(null);
@@ -283,8 +288,11 @@ const ReportBuilder = ({ filters, incoming, onIncomingConsumed }) => {
     });
 
     const data = {};
+    // Round 9 (BUG-F5-07): a failed section used to vanish silently and the report
+    // was saved / exported / emailed showing "No data available". Record failures.
+    const failures = [];
     await Promise.all([...needed].map(async (api) => {
-      try { data[api] = await fetchers[api](); } catch { /* degrade gracefully */ }
+      try { data[api] = await fetchers[api](); } catch { failures.push(api); }
     }));
     const live = {
       exec: data.executive, kling: data.klingSummary, cost: data.costSummary,
@@ -331,7 +339,7 @@ const ReportBuilder = ({ filters, incoming, onIncomingConsumed }) => {
       blocks
         .filter((b) => DRILL_FETCH[b.kind])
         .map(async (b) => {
-          try { drills[b.uid] = await DRILL_FETCH[b.kind](b); } catch { /* degrade gracefully */ }
+          try { drills[b.uid] = await DRILL_FETCH[b.kind](b); } catch { failures.push(b.title || b.label || b.kind); }
         }),
     );
 
@@ -355,8 +363,18 @@ const ReportBuilder = ({ filters, incoming, onIncomingConsumed }) => {
     const readiness = computeReadiness(blocks);
     const meta = { kind: readiness.state === 'spec-only' ? 'specification' : 'report', coverage: readiness.coverage };
     const html = buildReportHtml({ branding, blocks: enriched, live, meta });
-    return { definition: { branding, blocks: enriched, meta }, html };
+    // fix-check: name the failed sections the way the user sees them (block
+    // titles), not by the internal API key one data call backs several blocks with.
+    const failedApis = new Set(failures);
+    const failedTitles = blocks
+      .filter((b) => failedApis.has(LIVE_BLOCK_API[b.kind]) || (b.kind === 'question' && failedApis.has(answerApiFor(b.id)))
+        || failedApis.has(b.title || b.label || b.kind))
+      .map((b) => b.title || b.label || b.kind);
+    const shownFailures = failedTitles.length ? [...new Set(failedTitles)] : failures;
+    return { definition: { branding, blocks: enriched, meta }, html, failures: shownFailures };
   };
+
+  const failureNote = (failures) => `${failures.length} live section${failures.length === 1 ? '' : 's'} could not be loaded (${failures.slice(0, 4).join(', ')}${failures.length > 4 ? ', …' : ''})`;
 
   // Validate before generating: green → straight through; partial/spec-only → dialog.
   const onGenerateClick = () => {
@@ -370,13 +388,20 @@ const ReportBuilder = ({ filters, incoming, onIncomingConsumed }) => {
 
   const generate = async () => {
     setGenerating(true);
-    try { const { html } = await buildAll(); setPreviewHtml(html); } finally { setGenerating(false); }
+    try {
+      const { html, failures } = await buildAll();
+      setPreviewHtml(html);
+      if (failures.length) flash(`${failureNote(failures)} - they show "No data" in this preview. Generate again to retry.`, 8000);
+    } catch (e) {
+      flash(e?.message ? `Could not generate the report: ${e.message}` : 'Could not generate the report');
+    } finally { setGenerating(false); }
   };
 
   const saveToLibrary = async () => {
     setSaving(true);
     try {
-      const { definition, html } = await buildAll();
+      const { definition, html, failures } = await buildAll();
+      if (failures.length) { flash(`Not saved: ${failureNote(failures)}. Try again, or remove those sections if they keep failing.`, 8000); return; }
       await reportsAPI.saveReport({ name: branding.title || 'Untitled report', definition, htmlSnapshot: html, department: deptScope });
       flash('Saved to report library');
     } catch (e) {
@@ -385,19 +410,35 @@ const ReportBuilder = ({ filters, incoming, onIncomingConsumed }) => {
   };
 
   const exportServer = async (format) => {
+    if (exportingRef.current) return;
+    exportingRef.current = true;
+    setExporting(format);
     try {
-      const { definition, html } = await buildAll();
+      const { definition, html, failures } = await buildAll();
+      if (failures.length) { flash(`Not exported: ${failureNote(failures)}. Try again, or remove those sections if they keep failing.`, 8000); return; }
       const res = await reportsAPI.exportAdhoc({ definition, format, htmlSnapshot: html, name: branding.title });
       downloadBlobResponse(res, `${branding.title || 'report'}.${format}`);
     } catch (e) {
       flash(e?.response?.status === 501 ? 'That export engine is not installed on the server.' : 'Export failed');
+    } finally {
+      exportingRef.current = false;
+      setExporting('');
     }
   };
 
   const printPreview = () => iframeRef.current?.contentWindow?.print();
   const openTab = () => {
+    // Round 9 (SEC-F5-01): the report runs in a sandboxed iframe (no origin) - written
+    // straight into the about:blank tab it ran with the dashboard's origin, so any
+    // markup that slipped into the HTML could read this session.
     const w = window.open('', '_blank');
-    if (w) { w.document.open(); w.document.write(previewHtml); w.document.close(); }
+    if (w) {
+      const srcdoc = previewHtml.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+      w.opener = null;
+      w.document.open();
+      w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Report preview</title><style>html,body{margin:0;height:100%}iframe{border:0;width:100%;height:100%;display:block}</style></head><body><iframe sandbox="allow-scripts allow-modals" srcdoc="${srcdoc}"></iframe></body></html>`);
+      w.document.close();
+    }
   };
 
   return (
@@ -557,10 +598,10 @@ const ReportBuilder = ({ filters, incoming, onIncomingConsumed }) => {
           <div className="rb-export">
             <span className="rb-export-lab">Export</span>
             <div className="rb-export-btns">
-              <button disabled={!blocks.length} onClick={() => exportServer('csv')}>CSV</button>
-              <button disabled={!blocks.length || (caps && !caps.formats?.xlsx)} onClick={() => exportServer('xlsx')} title={caps && !caps.formats?.xlsx ? 'openpyxl not installed on server' : ''}>Excel</button>
-              <button disabled={!blocks.length || (caps && !caps.formats?.pptx)} onClick={() => exportServer('pptx')} title={caps && !caps.formats?.pptx ? 'python-pptx not installed on server' : ''}>PPT</button>
-              <button disabled={!blocks.length || (caps && !caps.formats?.pdf)} onClick={() => exportServer('pdf')} title={caps && !caps.formats?.pdf ? 'Server PDF off — use Generate → Print / Save as PDF' : ''}>PDF</button>
+              <button disabled={!blocks.length || !!exporting} onClick={() => exportServer('csv')} aria-busy={exporting === 'csv' || undefined}>{exporting === 'csv' ? 'Exporting…' : 'CSV'}</button>
+              <button disabled={!blocks.length || !!exporting || (caps && !caps.formats?.xlsx)} onClick={() => exportServer('xlsx')} aria-busy={exporting === 'xlsx' || undefined} title={caps && !caps.formats?.xlsx ? 'openpyxl not installed on server' : ''}>{exporting === 'xlsx' ? 'Exporting…' : 'Excel'}</button>
+              <button disabled={!blocks.length || !!exporting || (caps && !caps.formats?.pptx)} onClick={() => exportServer('pptx')} aria-busy={exporting === 'pptx' || undefined} title={caps && !caps.formats?.pptx ? 'python-pptx not installed on server' : ''}>{exporting === 'pptx' ? 'Exporting…' : 'PPT'}</button>
+              <button disabled={!blocks.length || !!exporting || (caps && !caps.formats?.pdf)} onClick={() => exportServer('pdf')} aria-busy={exporting === 'pdf' || undefined} title={caps && !caps.formats?.pdf ? 'Server PDF off — use Generate → Print / Save as PDF' : ''}>{exporting === 'pdf' ? 'Exporting…' : 'PDF'}</button>
             </div>
             {caps && !caps.formats?.pdf && <span className="rb-hint">Server PDF is off — use <b>Generate</b> → Print / Save as PDF for pixel-perfect PDF.</span>}
           </div>
@@ -581,7 +622,8 @@ const ReportBuilder = ({ filters, incoming, onIncomingConsumed }) => {
               <button onClick={() => setPreviewHtml(null)}>Close</button>
             </div>
           </div>
-          <iframe ref={iframeRef} className="rb-preview-frame" title="Report preview" srcDoc={previewHtml} />
+          {/* SEC-053: no scripts in the preview; same-origin + modals keep Print working */}
+          <iframe ref={iframeRef} className="rb-preview-frame" title="Report preview" sandbox="allow-same-origin allow-modals" srcDoc={previewHtml} />
         </div>
       )}
 

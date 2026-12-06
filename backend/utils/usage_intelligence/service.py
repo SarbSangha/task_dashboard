@@ -19,8 +19,8 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import Date, case, cast, func, literal, or_
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import Date, and_, case, cast, func, literal, or_, select
+from sqlalchemy.orm import aliased, defer, Session, joinedload
 
 from models_new import (
     ITPortalTool,
@@ -53,8 +53,10 @@ from utils.tool_renewal_service import (
 # Constants
 # --------------------------------------------------------------------------- #
 LOCAL_TZ_OFFSET = timedelta(minutes=330)
-MAX_SANE_KLING_CREDITS = 3000
+from utils.kling_metrics import MAX_SANE_KLING_CREDITS  # noqa: E402  round 11: one shared Kling rule
 KLING_TOOL_SLUGS = ("kling", "kling-ai", "klingai")
+# Round 10 (BUG-B5-12): which Kling rows are generations - see _kling_is_generation().
+KLING_GENERATION_EVENT = "network_generation"
 # Exact separator-stripped keys that mean ChatGPT but contain no "chatgpt"
 # substring -- the dashboard has both a "gpt" and a "CHAT GPT" tool.
 CHATGPT_TOOL_KEYS = frozenset({"gpt", "chatgpt", "openai"})
@@ -105,13 +107,40 @@ def _parse_date(value: Optional[str]) -> Optional[date]:
         return None
 
 
+MAX_PERIOD_DAYS = 731  # round 9 (PERF-B5-03 / BUG-B5-02)
+
+
+def check_period_bounds(s: date, e: date, max_days: int = MAX_PERIOD_DAYS) -> None:
+    """Round 9 (PERF-B5-03 / BUG-B5-02): a custom range of 1000-9998 built a
+    multi-million-day series per request, and year 0001 / 9999 dates overflowed
+    (500). Refuse instead of clamping - a silently shortened period would give
+    wrong totals in the Credit Report / Usage Intelligence."""
+    from fastapi import HTTPException
+
+    if s.year < 2000 or e.year > 2100:
+        raise HTTPException(status_code=400, detail="Pick dates between the year 2000 and 2100")
+    if (e - s).days + 1 > max_days:
+        raise HTTPException(status_code=400, detail=f"Pick a period of at most {max_days} days")
+
+
+def bounded_year(d: Optional[date]) -> Optional[date]:
+    """A typed date outside 2000-2100 is refused BEFORE any arithmetic: end=0001-01-05
+    with no start overflowed in 'end - 29 days' ahead of check_period_bounds (verifier,
+    2026-11-30)."""
+    if d is not None and not (2000 <= d.year <= 2100):
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=400, detail="Pick dates between the year 2000 and 2100")
+    return d
+
+
 def resolve_period(
     preset: Optional[str] = None,
     start: Optional[str] = None,
     end: Optional[str] = None,
     today: Optional[date] = None,
 ) -> dict:
-    today = today or date.today()
+    today = today or (datetime.utcnow() + LOCAL_TZ_OFFSET).date()  # round 9 (BUG-B5-04): IST "today", not the server clock
     key = (preset or "").strip().lower()
 
     if key == "today":
@@ -136,14 +165,15 @@ def resolve_period(
         s = date(today.year, q_month, 1)
         e = today
     elif start or end:
-        e = _parse_date(end) or today
-        s = _parse_date(start) or (e - timedelta(days=29))
+        e = bounded_year(_parse_date(end)) or today
+        s = bounded_year(_parse_date(start)) or (e - timedelta(days=29))
     else:
         e = today
         s = today - timedelta(days=29)
 
     if s > e:
         s, e = e, s
+    check_period_bounds(s, e)
     days = max((e - s).days + 1, 1)
     start_dt = datetime(s.year, s.month, s.day)
     end_exclusive = datetime(e.year, e.month, e.day) + timedelta(days=1)
@@ -221,6 +251,18 @@ def _norm_status(col):
     return func.lower(func.trim(func.coalesce(col, "")))
 
 
+def _kling_is_generation(drop_ids=()):
+    """Round 10 (BUG-B5-12): a Kling usage-event row is one generation when it is the
+    observed job (network_generation), or a row that carries a job id no network_generation
+    row has (jobs only a history scan / balance fallback saw). A bare click with no job id
+    is a button press, not a job. Round 11: the shared rule (utils/kling_metrics.py); a
+    network row the "recorded twice" dedupe dropped no longer hides its job's kept copy
+    (BUG-R11-B5-04)."""
+    from utils.kling_metrics import is_generation_expr
+
+    return is_generation_expr(ITPortalToolUsageEvent, drop_ids)
+
+
 def _success_case(col):
     norm = _norm_status(col)
     return case((norm == "", 1), (norm.in_(tuple(SUCCESS_STATUSES)), 1), else_=0)
@@ -231,13 +273,10 @@ def _fail_case(col):
 
 
 def _sane_kling_credits():
-    return case(
-        (
-            ITPortalToolUsageEvent.credits_burned.between(0, MAX_SANE_KLING_CREDITS),
-            ITPortalToolUsageEvent.credits_burned,
-        ),
-        else_=0.0,
-    )
+    """Round 11 (ARCH-R11-05): the shared Kling credit rule (utils/kling_metrics.py)."""
+    from utils.kling_metrics import safe_credits_expr
+
+    return safe_credits_expr(ITPortalToolUsageEvent)
 
 
 def _rate_case_expr(rates_by_credential: dict[int, float], credential_col):
@@ -285,7 +324,7 @@ def _role_label(user: User) -> str:
 
 def _load_people(db: Session) -> list[dict]:
     rows = (
-        db.query(User)
+        db.query(User).options(defer(User.avatar))
         .options(joinedload(User.role_assignments))
         .filter(User.is_deleted.is_(False))
         .order_by(User.name.asc())
@@ -578,6 +617,26 @@ def _assemble_tool_logins(raw_rows: list[dict], scoped_users: list[dict]) -> lis
 # --------------------------------------------------------------------------- #
 # Generation facts (no prompt text)
 # --------------------------------------------------------------------------- #
+def _kling_duplicates(db: Session, start, end) -> set:
+    """Round 9 (BUG-B5-12). Imported here, not at module level: utils.credit_report
+    imports this module (KLING_TOOL_SLUGS), so a top-level import is a cycle."""
+    from utils.credit_report.dedupe import kling_duplicate_event_ids
+
+    return kling_duplicate_event_ids(db, start, end)
+
+
+def _kling_dedup_rules(db: Session, start, end) -> tuple[set, dict]:
+    from utils.credit_report.dedupe import kling_dedup_rules
+
+    return kling_dedup_rules(db, start, end)
+
+
+def _kling_owner(owners: dict):
+    from utils.kling_metrics import owner_expr
+
+    return owner_expr(owners, ITPortalToolUsageEvent)
+
+
 def _kling_tool_ids(db: Session) -> list[int]:
     rows = (
         db.query(ITPortalTool.id)
@@ -604,6 +663,10 @@ def _push_fact(bucket: dict, uid, tool, category, day, gens, success, failed, cr
         row["lastUsed"] = str(last_day)
     if day:
         row["days"][str(day)] = row["days"].get(str(day), 0) + int(gens or 0)
+        # Round 11 (BUG-R11-B5-03): the day's own credits / cost (they were re-spread later by
+        # generation share, so a day with credits but no counted generation lost its credits).
+        row["dayCredits"][str(day)] = row["dayCredits"].get(str(day), 0.0) + float(credits or 0)
+        row["dayCost"][str(day)] = row["dayCost"].get(str(day), 0.0) + float(cost or 0)
 
 
 def _empty_tool():
@@ -617,6 +680,8 @@ def _empty_tool():
         "costRupees": 0.0,
         "lastUsed": None,
         "days": {},
+        "dayCredits": {},
+        "dayCost": {},
     }
 
 
@@ -663,15 +728,20 @@ def _load_generation_facts(db: Session, period: dict, previous: bool = False) ->
     # Kling usage events
     tool_ids = _kling_tool_ids(db)
     if tool_ids:
-        k_succ = _success_case(ITPortalToolUsageEvent.status)
-        k_fail = _fail_case(ITPortalToolUsageEvent.status)
+        # Round 9 (BUG-B5-12): a job recorded twice counts once, credited to the person
+        # who started it - the Credit Report's rule, so per-person numbers match it.
+        k_drop, k_owners = _kling_dedup_rules(db, start, end)
+        k_is_gen = _kling_is_generation(k_drop)
+        k_succ = case((k_is_gen, _success_case(ITPortalToolUsageEvent.status)), else_=0)
+        k_fail = case((k_is_gen, _fail_case(ITPortalToolUsageEvent.status)), else_=0)
         k_credits_expr = _sane_kling_credits()
         k_rate = _rate_case_expr(rates_by_credential, ITPortalToolUsageEvent.credential_id)
+        k_owner = _kling_owner(k_owners)
         k_rows = (
             db.query(
-                ITPortalToolUsageEvent.user_id,
+                k_owner,
                 ITPortalToolUsageEvent.event_date,
-                func.count(ITPortalToolUsageEvent.id),
+                func.count(ITPortalToolUsageEvent.id).filter(k_is_gen),
                 func.coalesce(func.sum(k_succ), 0),
                 func.coalesce(func.sum(k_fail), 0),
                 func.coalesce(func.sum(k_credits_expr), 0.0),
@@ -681,8 +751,9 @@ def _load_generation_facts(db: Session, period: dict, previous: bool = False) ->
                 ITPortalToolUsageEvent.tool_id.in_(tool_ids),
                 ITPortalToolUsageEvent.event_date >= start,
                 ITPortalToolUsageEvent.event_date <= end,
+                ~ITPortalToolUsageEvent.id.in_(k_drop or {0}),
             )
-            .group_by(ITPortalToolUsageEvent.user_id, ITPortalToolUsageEvent.event_date)
+            .group_by(k_owner, ITPortalToolUsageEvent.event_date)
             .all()
         )
         for uid, day, gens, succ, fail, credits, cost in k_rows:
@@ -813,24 +884,29 @@ def _load_client_tool_usage(db: Session, period: dict, user_ids: Optional[set] =
     tool_ids = _kling_tool_ids(db)
     if tool_ids:
         client_expr = _client_expr(ITPortalToolUsageEvent.linked_client_name, ITPortalToolUsageEvent.linked_task_name)
+        # Round 11 (BUG-R11-B5-02): the same "recorded twice" dedupe and owner as the facts query -
+        # client rows double-counted duplicate jobs and credited them to the wrong person.
+        k_drop, k_owners = _kling_dedup_rules(db, start, end)
+        k_owner = _kling_owner(k_owners)
         k_q = (
             db.query(
-                ITPortalToolUsageEvent.user_id,
+                k_owner,
                 ITPortalToolUsageEvent.credential_id,
                 client_expr,
-                func.count(ITPortalToolUsageEvent.id),
+                func.count(ITPortalToolUsageEvent.id).filter(_kling_is_generation(k_drop)),
                 func.coalesce(func.sum(_sane_kling_credits()), 0.0),
             )
             .filter(
                 ITPortalToolUsageEvent.tool_id.in_(tool_ids),
                 ITPortalToolUsageEvent.event_date >= start,
                 ITPortalToolUsageEvent.event_date <= end,
+                ~ITPortalToolUsageEvent.id.in_(k_drop or {0}),
             )
         )
         if user_ids is not None:
-            k_q = k_q.filter(ITPortalToolUsageEvent.user_id.in_(user_ids))
+            k_q = k_q.filter(k_owner.in_(user_ids))
         for uid, cred_id, client, gens, credits in k_q.group_by(
-            ITPortalToolUsageEvent.user_id, ITPortalToolUsageEvent.credential_id, client_expr
+            k_owner, ITPortalToolUsageEvent.credential_id, client_expr
         ).all():
             rows.append({"client": client or NO_CLIENT, "userId": uid, "tool": "Kling", "category": "Video", "credentialId": cred_id, "generations": int(gens or 0), "credits": round(float(credits or 0), 2)})
 
@@ -1173,6 +1249,12 @@ def _load_person_generation_log(db: Session, period: dict, user_id: int) -> dict
 
     tool_ids = _kling_tool_ids(db)
     if tool_ids:
+        # Round 11 (BUG-R11-B5-02): this person's Kling rows after the "recorded twice" dedupe,
+        # owner-resolved (a job they started but a colleague's history scan recorded too counts
+        # once, for them) - and the shared credit rule (ARCH-R11-05).
+        from utils.kling_metrics import safe_credits_value
+
+        k_drop, k_owners = _kling_dedup_rules(db, start, end)
         kling = (
             db.query(
                 ITPortalToolUsageEvent.event_date,
@@ -1181,22 +1263,25 @@ def _load_person_generation_log(db: Session, period: dict, user_id: int) -> dict
                 ITPortalToolUsageEvent.credits_burned,
                 ITPortalToolUsageEvent.status,
                 ITPortalToolUsageEvent.credential_id,
+                case((_kling_is_generation(k_drop), 1), else_=0),
+                ITPortalToolUsageEvent.expected_credits,
+                ITPortalToolUsageEvent.source,
             )
             .filter(
-                ITPortalToolUsageEvent.user_id == user_id,
+                _kling_owner(k_owners) == user_id,
                 ITPortalToolUsageEvent.tool_id.in_(tool_ids),
                 ITPortalToolUsageEvent.event_date >= start,
                 ITPortalToolUsageEvent.event_date <= end,
+                ~ITPortalToolUsageEvent.id.in_(k_drop or {0}),
             )
             .all()
         )
-        for event_date, client, task, credits, status, cred_id in kling:
-            burned = float(credits or 0)
-            if not (0 <= burned <= MAX_SANE_KLING_CREDITS):
-                burned = 0.0
+        for event_date, client, task, credits, status, cred_id, is_generation, expected, source in kling:
+            burned = safe_credits_value(credits, expected, source)
             rows.append(_gen_row(
                 day=event_date, client=client, tool="Kling", category="Video",
                 credits=burned, status=status, task=task,
+                generations=int(is_generation or 0),
                 cost=_credit_cost(burned, rates_by_credential.get(cred_id)),
             ))
 
@@ -1951,12 +2036,13 @@ def _assemble_trends(db, period, facts, user_ids: Optional[set] = None) -> dict:
     daily_activity = _daily_activity(db, period["start"], period["end"], user_ids)
     by_day: dict[str, dict] = defaultdict(lambda: {"generations": 0, "credits": 0.0, "costRupees": 0.0, "byTool": defaultdict(int)})
     for row in facts.values():
-        for day, count in row["days"].items():
+        day_credits, day_cost = row.get("dayCredits") or {}, row.get("dayCost") or {}
+        for day in set(row["days"]) | set(day_credits) | set(day_cost):
+            count = row["days"].get(day, 0)
             by_day[day]["generations"] += count
-            # spread credits/cost proportionally by day count
-            total = row["generations"] or 1
-            by_day[day]["credits"] += row["credits"] * (count / total)
-            by_day[day]["costRupees"] += row["costRupees"] * (count / total)
+            # Round 11 (BUG-R11-B5-03): each day's own credits / cost.
+            by_day[day]["credits"] += day_credits.get(day, 0.0)
+            by_day[day]["costRupees"] += day_cost.get(day, 0.0)
             by_day[day]["byTool"][row["tool"]] += count
     usage = {d["date"]: d for d in daily_activity}
     cursor = period["start"]
@@ -1986,8 +2072,9 @@ def _assemble_timeline(facts, scoped_users) -> list[dict]:
     for (uid, tool), row in facts.items():
         if uid not in allowed:
             continue
-        for day, count in row["days"].items():
-            total = row["generations"] or 1
+        day_credits, day_cost = row.get("dayCredits") or {}, row.get("dayCost") or {}
+        for day in set(row["days"]) | {d for d, v in day_credits.items() if v}:
+            count = row["days"].get(day, 0)
             rows.append({
                 "date": day,
                 "userId": uid,
@@ -1996,8 +2083,8 @@ def _assemble_timeline(facts, scoped_users) -> list[dict]:
                 "tool": tool,
                 "category": row["category"],
                 "generations": count,
-                "credits": round(row["credits"] * (count / total), 2),
-                "costRupees": round(row["costRupees"] * (count / total), 2),
+                "credits": round(day_credits.get(day, 0.0), 2),       # round 11 (BUG-R11-B5-03)
+                "costRupees": round(day_cost.get(day, 0.0), 2),
                 "status": "captured",
             })
     rows.sort(key=lambda r: (r["date"], r["userName"], r["tool"]), reverse=True)

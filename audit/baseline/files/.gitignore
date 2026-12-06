@@ -1,0 +1,66 @@
+# Env files - UNANCHORED, so a .env in any folder (root, backend/,
+# my-dashboard/, apps-script/, anything added later) is never committed.
+# backend/.env with real DB/R2 credentials was committed once already
+# (fe83838..ed29a36); these rules exist so that cannot happen again.
+.env
+.env.*
+*.env
+.dev.vars
+.dev.vars.*
+
+# ...except placeholder templates, which document the required keys for a new
+# setup. They must only ever contain dummy values like "replace-me".
+!.env.example
+!.dev.vars.example
+# ...and the production API origin, which is deliberately tracked. Vite
+# inlines VITE_* vars into the bundle every visitor downloads, so this value is
+# public by construction and there is nothing to protect by hiding it. Keeping
+# it in the repo is what lets CI build the frontend: the runner only ever sees
+# a git checkout, never the droplet's filesystem. Do NOT add anything secret to
+# this file - only VITE_-prefixed, client-visible settings belong in it.
+!my-dashboard/.env.production
+
+*.sqlite
+*.sqlite3
+*.dump
+*.sql
+*.zip
+
+# Virtualenvs. Deliberately UNANCHORED and wildcarded, for the same reason the
+# __pycache__ rule below is: the old `backend/venv/` matched that exact path
+# and nothing else, so renaming a venv aside (e.g. venv_broken_old, kept while
+# rebuilding the interpreter) instantly offered 6,325 site-packages files up as
+# untracked changes and buried the ~70 real ones.
+venv/
+venv*/
+.venv/
+env/
+backend/uploads/
+
+# Python bytecode. These patterns are deliberately UNANCHORED (no leading
+# path): the old `backend/__pycache__/` only matched that one top-level
+# directory, so every nested cache - backend/providers/*/__pycache__,
+# backend/routers/__pycache__, backend/utils/**/__pycache__ - was still
+# offered up by git. 97 .pyc files had already been committed as a result,
+# and roughly three quarters of every `git status` was bytecode noise.
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Test/coverage scratch
+.pytest_cache/
+.coverage
+htmlcov/
+
+my-dashboard/node_modules/
+my-dashboard/dist/
+
+# Cursor Usage Tracker extension: dependencies and the packaged .vsix
+cursor-extension/node_modules/
+cursor-extension/dist/
+# The deploy unpacks into dist.new/ and keeps the last build in
+# dist.prev/ for rollback; neither should ever look like a local change.
+my-dashboard/dist.*/
+
+# Claude Code local machine state (settings.local.json is per-developer)
+.claude/

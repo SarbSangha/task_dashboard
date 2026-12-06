@@ -45,6 +45,41 @@ export default function BufferPurposeSheet() {
   // in-flight edits to a stale request the way an un-debounced save-on-blur
   // would if the user tabs through cells quickly.
   const pendingSavesRef = useRef(new Map());
+  // rowId -> the row's last save promise. A row's saves go out one after another, so a
+  // blur save can't overtake a debounced one still in flight and leave the older text
+  // on the server (verifier, 2026-11-30).
+  const rowSaveChainRef = useRef(new Map());
+  // rowId -> every field of that row's saves not yet settled, newest value last. Lets
+  // the page-hide save carry the newest value of each field even if it lands first.
+  const rowUnsettledRef = useRef(new Map());
+  const sendRowSave = (rowId, pending, requestConfig) => {
+    rowUnsettledRef.current.set(rowId, { ...(rowUnsettledRef.current.get(rowId) || {}), ...pending });
+    const previous = rowSaveChainRef.current.get(rowId) || Promise.resolve();
+    const next = previous.catch(() => {}).then(() => bufferAPI.updateRow(rowId, pending, requestConfig));
+    rowSaveChainRef.current.set(rowId, next);
+    next.finally(() => {
+      if (rowSaveChainRef.current.get(rowId) === next) {
+        rowSaveChainRef.current.delete(rowId);
+        rowUnsettledRef.current.delete(rowId);
+      }
+    }).catch(() => {});
+    return next;
+  };
+  // Page hide / close (verifier r1, 2026-11-30): a save chained behind one still in
+  // flight was only issued after that one finished - by then a closing tab's JS is gone
+  // and the last edit was never sent. Send the merged newest values NOW (keepalive),
+  // and also in order behind the in-flight save, so a tab that stays alive (just
+  // hidden) still ends with the newest values even if the immediate copy landed first.
+  const sendRowSaveOnHide = (rowId, pending) => {
+    const keepalive = { adapter: 'fetch', fetchOptions: { keepalive: true } };
+    if (rowSaveChainRef.current.has(rowId)) {
+      const merged = { ...(rowUnsettledRef.current.get(rowId) || {}), ...pending };
+      bufferAPI.updateRow(rowId, merged, keepalive).catch(() => {});
+      sendRowSave(rowId, merged, keepalive).catch(() => {});
+      return;
+    }
+    sendRowSave(rowId, pending, keepalive).catch(() => {});
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -65,12 +100,29 @@ export default function BufferPurposeSheet() {
     load();
   }, [load]);
 
-  useEffect(() => () => {
-    // Flush nothing on unmount - in-flight debounced saves already fired
-    // their setTimeout independently of the component tree, so they still
-    // land; this just stops us leaking the timer handles themselves.
-    pendingSavesRef.current.forEach(({ timer }) => window.clearTimeout(timer));
-    pendingSavesRef.current.clear();
+  // Round 9 (BUG-F2-06): edits still waiting for their debounce are SENT when the
+  // sheet closes / the tab is hidden - clearing the timers used to drop anything
+  // typed in the last 600 ms before navigating away.
+  useEffect(() => {
+    const flushAll = () => {
+      pendingSavesRef.current.forEach(({ timer, pending }, rowId) => {
+        window.clearTimeout(timer);
+        if (Object.keys(pending).length) {
+          // fire-and-forget: nobody is left to show an error to. keepalive lets the
+          // request outlive a closing tab.
+          sendRowSaveOnHide(rowId, pending);
+        }
+      });
+      pendingSavesRef.current.clear();
+    };
+    const onHide = () => { if (document.visibilityState === 'hidden') flushAll(); };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', flushAll);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', flushAll);
+      flushAll();
+    };
   }, []);
 
   const handleAddPurpose = async (event) => {
@@ -135,7 +187,7 @@ export default function BufferPurposeSheet() {
     window.clearTimeout(entry.timer);
     if (Object.keys(entry.pending).length === 0) return;
     try {
-      await bufferAPI.updateRow(rowId, entry.pending);
+      await sendRowSave(rowId, entry.pending);
     } catch (saveError) {
       await showAlert(normalizeApiError(saveError, 'A row edit failed to save - please reload and retry.'), {
         title: 'Save Failed',

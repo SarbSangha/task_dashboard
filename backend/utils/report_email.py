@@ -10,13 +10,29 @@ When unconfigured, callers record an 'email_skipped' audit entry rather than
 pretending a message was sent.
 """
 
+import logging
 import os
 import smtplib
+import socket
+import ssl
 from email.message import EmailMessage
 from typing import Optional
 
 SETTING_KEY = "smtp"
 
+
+
+def smtp_tls_context() -> ssl.SSLContext:
+    """Round 9 (SEC-B5-07): TLS that checks the server certificate and host name.
+    starttls() / SMTP_SSL without a context used an UNVERIFIED context, so anyone on
+    the network path could read or change the SMTP password and every report.
+    SMTP_TLS_VERIFY=false is an explicit escape hatch for a self-signed company
+    mail server (prefer installing its CA instead)."""
+    context = ssl.create_default_context()
+    if (os.getenv("SMTP_TLS_VERIFY") or "true").strip().lower() in {"0", "false", "no", "off"}:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    return context
 
 def _env_config() -> dict:
     return {
@@ -120,21 +136,44 @@ def send_report_email(recipients, subject, html_body, attachments=None, db=None,
             continue
 
     try:
+        tls = smtp_tls_context()
         port = int(cfg.get("port") or 587)
         username = cfg.get("username")
         password = cfg.get("password") or ""
         if port == 465:  # implicit TLS
-            with smtplib.SMTP_SSL(cfg["host"], port, timeout=30) as server:
+            with smtplib.SMTP_SSL(cfg["host"], port, timeout=30, context=tls) as server:
                 if username:
                     server.login(username, password)
                 server.send_message(msg)
         else:
             with smtplib.SMTP(cfg["host"], port, timeout=30) as server:
                 if cfg.get("useTls", True):
-                    server.starttls()
+                    server.starttls(context=tls)
                 if username:
                     server.login(username, password)
                 server.send_message(msg)
         return True, f"Sent to {len(recipients)} recipient(s)"
     except Exception as exc:  # noqa: BLE001 - report the reason, never crash a scheduled run
-        return False, f"SMTP error: {exc}"
+        # Round 9 (SEC-B5-01, verifier 2026-11-30): a category, not the raw text - the
+        # word-for-word socket / server reply turned the test button into an internal
+        # host + port probe. The full error goes to the server log.
+        logging.getLogger(__name__).warning("SMTP send failed: %r", exc)
+        return False, f"SMTP error: {smtp_failure_reason(exc)}"
+
+
+def smtp_failure_reason(exc: BaseException) -> str:
+    if isinstance(exc, smtplib.SMTPAuthenticationError):
+        return "the mail server rejected the username / password"
+    if isinstance(exc, smtplib.SMTPRecipientsRefused):
+        return "the mail server refused the recipient address"
+    if isinstance(exc, smtplib.SMTPSenderRefused):
+        return "the mail server refused the sender address"
+    if isinstance(exc, ssl.SSLError):
+        return "the secure (TLS) connection failed - check the port and TLS setting"
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "the mail server did not answer in time"
+    if isinstance(exc, (socket.gaierror, ConnectionError, smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected, OSError)):
+        return "could not connect to the mail server - check the host and port"
+    if isinstance(exc, smtplib.SMTPException):
+        return "the mail server refused the message"
+    return "the email could not be sent"

@@ -45,7 +45,7 @@ from providers.claude.constants import (
 )
 from providers.claude.health import compute_capture_health_status
 from utils.datetime_utils import serialize_utc_datetime
-from utils.avatar_urls import avatar_url
+from utils.avatar_urls import avatar_url, user_avatar_url
 
 DEFAULT_EVENTS_LIMIT = 25
 MAX_EVENTS_LIMIT = 200
@@ -567,7 +567,7 @@ def list_users(
                 "name": user.name if user else f"User #{row.user_id}",
                 "email": user.email if user else None,
                 "department": getattr(user, "department", None) if user else None,
-                "avatar": avatar_url(getattr(user, "avatar", None)) if user else None,
+                "avatar": user_avatar_url(user) if user else None,
                 "conversationsCount": row.conversation_count,
                 "eventCount": (row.prompt_count or 0) + (row.response_count or 0),
                 "messagesCount": (row.prompt_count or 0) + (row.response_count or 0),
@@ -616,7 +616,7 @@ def get_user_detail(db: Session, user_id: int) -> Optional[dict]:
         "name": user.name,
         "email": user.email,
         "department": getattr(user, "department", None),
-        "avatar": avatar_url(getattr(user, "avatar", None)),
+        "avatar": user_avatar_url(user),
         "conversationsCount": len(records),
         "promptsCount": prompts,
         "responsesCount": responses,

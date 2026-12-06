@@ -65,18 +65,14 @@ def resolve_claude_credential(
     user_id: int,
     explicit_credential_id: Optional[int] = None,
 ) -> Optional[ITPortalToolCredential]:
-    if explicit_credential_id:
-        explicit = (
-            db.query(ITPortalToolCredential)
-            .filter(
-                ITPortalToolCredential.id == explicit_credential_id,
-                ITPortalToolCredential.tool_id == tool_id,
-            )
-            .first()
-        )
-        if explicit:
-            return explicit
-    return _resolve_tool_credential(db, tool_id, user_id)
+    # Round 9 (SEC-B4-02): the same rule as every other provider - a client-supplied
+    # credential_id counts only when it is the caller's own (or one they launched in
+    # the last 24 h); any other id of the tool used to be accepted as-is.
+    from routers.it_tools_router import _resolve_usage_event_credential
+
+    return _resolve_usage_event_credential(
+        db, tool_id=tool_id, user_id=user_id, explicit_credential_id=explicit_credential_id,
+    )
 
 
 def _parse_event_date(value: Optional[str]) -> date:

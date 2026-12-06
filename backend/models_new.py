@@ -1,8 +1,8 @@
 # models_new.py - New Database Models
 from sqlalchemy import Column, Integer, String, Text, DateTime, Date, Boolean, ForeignKey, JSON, Float, Numeric, Enum as SQLEnum, Index, UniqueConstraint, CheckConstraint, text
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import deferred, relationship
 from datetime import datetime
-from database_config import Base, ArchiveBase
+from database_config import Base, ArchiveBase, Money
 import enum
 from typing import Optional
 from utils import admin_card_credits  # noqa: F401 - registers the hook holding admin-entered credits
@@ -87,7 +87,15 @@ class User(Base):
     hashed_password = Column(String, nullable=False)
     department = Column(String)
     position = Column(String)
-    avatar = Column(Text)  # Base64 encoded or URL
+    # Base64 data URL of an uploaded photo (an old one can be MBs). Round 11 follow-up: deferred -
+    # every query(User) (the signed-in user on each request, user lists, admin pages) used to
+    # load it; /api/admin/all-users moved 2.7 MB for two photos. Links are built from
+    # avatar_key (utils.avatar_urls.user_avatar_url); the column loads only where it is read.
+    avatar = deferred(Column(Text))
+    # Round 11 (BUG-R11-B1-06 / SEC-R11-B1-10): the /api/avatars/<key> link's key for an uploaded
+    # photo, kept in step with `avatar` by the listener at the end of this module, so the image
+    # endpoint finds the photo by an index instead of rescanning every user's photo.
+    avatar_key = Column(String(32), index=True)
     roles_json = Column(JSON)  # Optional explicit role list for multi-role users
     is_active = Column(Boolean, default=True)
     is_deleted = Column(Boolean, default=False, index=True)
@@ -891,6 +899,10 @@ class ITPortalToolCredential(Base):
     linked_credential_id = Column(Integer, ForeignKey("it_portal_tool_credentials.id"), index=True)
     login_method = Column(String(40), default="email_password", index=True)
     login_identifier_encrypted = Column(Text)
+    # PERF-008 (round 10): keyed hash of the normalized login + the key's id, kept in sync
+    # by the listener at the end of this module (utils/login_hash.py).
+    login_hash = Column(String(64), index=True)
+    login_hash_kid = Column(String(8))
     password_encrypted = Column(Text)
     backup_codes_encrypted = Column(Text)
     totp_secret_encrypted = Column(Text)
@@ -946,10 +958,10 @@ class ITPortalToolUsageEvent(Base):
     duration_label = Column(String(80))
     resolution_label = Column(String(80))
     prompt_text = Column(Text)
-    expected_credits = Column(Float)
-    credits_before = Column(Float)
-    credits_after = Column(Float)
-    credits_burned = Column(Float)
+    expected_credits = Column(Money)
+    credits_before = Column(Money)
+    credits_after = Column(Money)
+    credits_burned = Column(Money)
     external_event_id = Column(String(160), index=True)
     generation_id = Column(String(160), index=True)
     request_id = Column(String(160), index=True)
@@ -1020,16 +1032,16 @@ class ToolCreditBalanceSnapshot(Base):
     credential_resolution = Column(String(20))
     scope = Column(String(20), default="PERSONAL")      # the tool's workspace: PERSONAL, TEAM, ...
     external_account_id = Column(String(80), index=True)  # the tool's own account id (Freepik walletId)
-    total_credits = Column(Float, nullable=False)
-    membership_credits = Column(Float)
-    topup_credits = Column(Float)
-    bonus_credits = Column(Float)
+    total_credits = Column(Money, nullable=False)
+    membership_credits = Column(Money)
+    topup_credits = Column(Money)
+    bonus_credits = Column(Money)
     plan_name = Column(String(80))                      # e.g. "Premium+"
-    period_total_credits = Column(Float)                # credits in the current billing period
-    period_spent_credits = Column(Float)                # spent so far in it
+    period_total_credits = Column(Money)                # credits in the current billing period
+    period_spent_credits = Column(Money)                # spent so far in it
     renews_at = Column(DateTime)                        # next billing / credit reset
     soonest_expiry_at = Column(DateTime)                # first pot with credits left to expire
-    soonest_expiry_credits = Column(Float)
+    soonest_expiry_credits = Column(Money)
     next_grant_at = Column(DateTime)                    # next free daily credits
     pots_json = Column(JSON)                            # [{type, name, left, granted, startsAt, expiresAt}]
     tickets_json = Column(JSON)                         # free-generation vouchers [{type, left, expiresAt}]
@@ -1297,9 +1309,9 @@ class GenerationRecord(Base):
     model_label = Column(String(255))
     duration_label = Column(String(80))
     resolution_label = Column(String(80))
-    credits_burned = Column(Float)
+    credits_burned = Column(Money)
     # Admin-entered credits; held over credits_burned by utils/admin_card_credits.py.
-    admin_credits = Column(Float)
+    admin_credits = Column(Money)
     ingestion_source = Column(String(40), nullable=False, default="captured", index=True)
     capture_status = Column(String(40), nullable=False, default="active", index=True)
     owner_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), index=True)
@@ -1708,6 +1720,25 @@ class SavedReport(Base):
         return data
 
 
+class CaptureNormalizeRetry(Base):
+    """Round 11 (REL-R11-B4-05): a capture event whose normalization failed after its one retry,
+    waiting for services/capture_retry_sweep.py to re-run it (providers/normalize_retry.py)."""
+    __tablename__ = "capture_normalize_retries"
+    __table_args__ = (
+        UniqueConstraint("normalizer", "event_id", name="ux_capture_normalize_retries_normalizer_event"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    normalizer = Column(String(200), nullable=False)      # "providers.x.normalization:normalize_capture_event"
+    event_model = Column(String(200), nullable=False)     # "providers.x.models:XCaptureEvent"
+    event_id = Column(Integer, nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(Text)
+    next_attempt_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
 class AppSetting(Base):
     """Small key/value store for admin-editable settings (e.g. SMTP delivery).
 
@@ -2056,7 +2087,7 @@ class RankingRun(Base):
     api = Column(String(80))
     location = Column(String(160))
     gl = Column(String(20))
-    cost = Column(Float)
+    cost = Column(Money)
     duration_seconds = Column(Float)
     errors_json = Column(JSON)
     started_at = Column(DateTime)
@@ -2166,3 +2197,205 @@ class AiLibraryUpload(Base):
             "createdAt": serialize_utc_datetime(self.created_at),
             "completedAt": serialize_utc_datetime(self.completed_at),
         }
+
+
+class AiLibraryShare(Base):
+    """One AI Library file shared with one person (AI Library -> File manager
+    -> Share). Only that file becomes visible to them - under "Shared with
+    me", with preview - never the sharer's other uploads. Removing the row
+    un-shares it; deleting either user or the upload removes it too."""
+    __tablename__ = "ai_library_shares"
+    __table_args__ = (
+        UniqueConstraint("upload_id", "shared_with_user_id", name="uq_ai_library_share_upload_user"),
+        Index("ix_ai_library_shares_with_created", "shared_with_user_id", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    upload_id = Column(Integer, ForeignKey("ai_library_uploads.id", ondelete="CASCADE"), nullable=False, index=True)
+    shared_with_user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    shared_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class AiLibraryFolderShare(Base):
+    """A whole AI Library folder shared with one person. They see every file
+    in it and below it - including files added later - under "Shared with
+    me". `owner_scope_user_id` limits it to that uploader's files (a normal
+    user can only share their own); NULL means everyone's files in the folder
+    (only an admin can create that). `folder_path` is the folder's full path
+    as stored on uploads ("AI Library / 2026-10-23 / chahal / Buffer")."""
+    __tablename__ = "ai_library_folder_shares"
+    __table_args__ = (
+        Index("ix_ai_library_folder_shares_with", "shared_with_user_id", "created_at"),
+        Index("ix_ai_library_folder_shares_path", "folder_path"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    folder_path = Column(String(1000), nullable=False)
+    owner_scope_user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"))
+    shared_with_user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    shared_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class AiLibraryActivity(Base):
+    """Admin record of AI Library access: shares and un-shares (files and
+    folders), downloads and previews. Names and file names are copied in at
+    the time, so the record stays readable after renames or deletions."""
+    __tablename__ = "ai_library_activity"
+    __table_args__ = (
+        Index("ix_ai_library_activity_created", "created_at"),
+        Index("ix_ai_library_activity_actor_created", "actor_user_id", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    action = Column(String(32), nullable=False, index=True)  # share_file|unshare_file|share_folder|unshare_folder|download|preview
+    actor_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+    actor_name = Column(String(255))
+    upload_id = Column(Integer, ForeignKey("ai_library_uploads.id", ondelete="SET NULL"))
+    file_name = Column(String(500))
+    folder_path = Column(String(1000))
+    owner_name = Column(String(255))           # who uploaded the file
+    target_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+    target_name = Column(String(255))          # who it was shared with / un-shared from
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class ToolSubscriptionSnapshot(Base):
+    """A tool's own subscription as the tool reports it (plan, price, billing
+    period, next charge) for one company account - read by the browser
+    extension when the tool's billing page loads (Claude first; ChatGPT,
+    Figma, Envato, Splice next). One row per account, updated in place; the
+    account's Tool Renewals dates are synced from it (utils/tool_subscription.py)."""
+    __tablename__ = "tool_subscription_snapshots"
+    __table_args__ = (
+        UniqueConstraint("credential_id", name="uq_tool_subscription_snapshot_credential"),
+        Index("ix_tool_subscription_snapshots_tool", "tool_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    tool_id = Column(Integer, ForeignKey("it_portal_tools.id", ondelete="CASCADE"), nullable=False)
+    credential_id = Column(Integer, ForeignKey("it_portal_tool_credentials.id", ondelete="CASCADE"), nullable=False)
+    external_account_id = Column(String(120), index=True)   # the tool's own id (Claude organization uuid)
+    resolution = Column(String(20))                         # how the account was matched: explicit / account / launch
+    plan_name = Column(String(80))
+    billing_interval = Column(String(20))                   # monthly / yearly / ...
+    amount = Column(Numeric(12, 2))                         # price per period, in `currency`
+    currency = Column(String(8))
+    status = Column(String(40))                             # active / cancelled / past_due ...
+    next_charge_at = Column(DateTime)
+    next_charge_date = Column(Date)
+    ends_at = Column(DateTime)                              # a cancelled plan's last day
+    field_names = Column(JSON)                              # the response's field names (no values), for parser upkeep
+    reported_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+    first_seen_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    changed_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    last_seen_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class ToolSubscriptionEvent(Base):
+    """The permanent record behind ToolSubscriptionSnapshot (which only holds
+    "now"): one row each time a tool's reported subscription changes - first
+    seen, renewed (a billing period closed and the next began), plan / price /
+    period changed, cancelled, resumed, payment overdue / paid. Never updated
+    or deleted, so past billing periods stay visible after the next renewal
+    (Tool Renewals -> History; utils/tool_subscription.py)."""
+    __tablename__ = "tool_subscription_events"
+    __table_args__ = (
+        Index("ix_tool_subscription_events_credential_time", "credential_id", "observed_at"),
+        Index("ix_tool_subscription_events_tool_time", "tool_id", "observed_at"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    tool_id = Column(Integer, ForeignKey("it_portal_tools.id", ondelete="CASCADE"), nullable=False)
+    credential_id = Column(Integer, ForeignKey("it_portal_tool_credentials.id", ondelete="CASCADE"), nullable=False)
+    kind = Column(String(30), nullable=False)               # first_seen / renewed / plan_changed / price_changed / ...
+    observed_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    plan_name = Column(String(80))                          # the subscription as it was AFTER this event
+    billing_interval = Column(String(20))
+    amount = Column(Numeric(12, 2))
+    currency = Column(String(8))
+    status = Column(String(40))
+    period_start = Column(Date)                             # first_seen / renewed: the billing period it opens
+    period_end = Column(Date)
+    details = Column(JSON)                                  # {"from": ..., "to": ..., "estimatedStart": bool}
+    reported_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+
+
+class BackgroundJobLease(Base):
+    """Which process runs a lifespan background job right now (services/job_lease.py).
+    One row per job; with 2+ uvicorn workers only the lease holder runs each
+    cycle, so report emails / outbox notifications / mirrors are not done twice."""
+    __tablename__ = "background_job_leases"
+
+    job = Column(String(80), primary_key=True)
+    owner = Column(String(160))
+    lease_until = Column(DateTime)
+
+
+class RevokedSession(Base):
+    """A logged-out session token (SEC-041), by SHA-256 digest - never the token.
+    Revocation used to live only in process memory and an evictable Redis key,
+    so after a restart, on another worker or once Redis evicted the key, the
+    signed token was accepted again for up to 30 days. Checked inside the user
+    lookup every authenticated request already makes (auth.py)."""
+    __tablename__ = "revoked_sessions"
+
+    token_digest = Column(String(64), primary_key=True)
+    user_id = Column(Integer, index=True)
+    revoked_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+
+
+class RateLimitCounter(Base):
+    """Fixed-window rate-limit counter shared by every worker (ARCH-006, round 10) - the
+    fallback when Redis is not configured (utils/db_counters.py). Keys are hashes."""
+    __tablename__ = "rate_limit_counters"
+
+    key = Column(String(120), primary_key=True)
+    count = Column(Integer, nullable=False, default=0)
+    window_ends_at = Column(DateTime, nullable=False, index=True)
+
+
+class ConsumedExtensionTicket(Base):
+    """A launch ticket already used for a one-time OTP / auth-link fetch (BUG-010, round 10),
+    by SHA-256 digest. The guard used to be a per-process dict: with 2 workers (or two
+    requests at once - it was only marked after the mailbox poll) the same ticket fetched
+    twice, and a restart forgot it. The primary key makes the claim atomic across workers;
+    rows live until the ticket's own expiry."""
+    __tablename__ = "consumed_extension_tickets"
+
+    kind = Column(String(20), primary_key=True)          # "otp" | "auth_link"
+    ticket_digest = Column(String(64), primary_key=True)
+    user_id = Column(Integer, index=True)
+    claimed_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+
+# BUG-016: a task that becomes COMPLETED always gets completed_at. Several
+# paths (approve_task for plain tasks among them) set the status without it,
+# so completion reports that filter on completed_at undercounted. One
+# attribute listener covers every path, present and future.
+from sqlalchemy import event as _sa_event  # noqa: E402
+
+
+@_sa_event.listens_for(Task.status, "set")
+def _stamp_task_completed_at(target, value, oldvalue, initiator):  # noqa: ANN001
+    if value == TaskStatus.COMPLETED and getattr(target, "completed_at", None) is None:
+        target.completed_at = datetime.utcnow()
+
+
+# PERF-008 (round 10): every write of a credential's login keeps its keyed login hash in
+# step, so balance / subscription lookups find the account by an index instead of
+# decrypting every company credential (utils/login_hash.py).
+@_sa_event.listens_for(User.avatar, "set")
+def _sync_user_avatar_key(target, value, oldvalue, initiator):  # noqa: ANN001
+    from utils.avatar_urls import avatar_key_of
+
+    target.avatar_key = avatar_key_of(value)
+
+
+@_sa_event.listens_for(ITPortalToolCredential.login_identifier_encrypted, "set")
+def _sync_credential_login_hash(target, value, oldvalue, initiator):  # noqa: ANN001
+    from utils.login_hash import hash_from_encrypted
+
+    target.login_hash, target.login_hash_kid = hash_from_encrypted(value)

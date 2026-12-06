@@ -24,7 +24,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import utils.ai_report  # noqa: E402,F401  (loads before utils.credit_report: avoids an import cycle)
-from models_new import Base, ITPortalTool, ITPortalToolCredential, ToolCreditBalanceSnapshot, User  # noqa: E402
+from models_new import Base, ITPortalTool, ITPortalToolAudit, ITPortalToolCredential, ToolCreditBalanceSnapshot, User  # noqa: E402
 from utils.credential_crypto import encrypt_secret  # noqa: E402
 from utils.tool_balance import parse_flow_credits  # noqa: E402
 
@@ -116,6 +116,23 @@ R.enforce_workplace_tools_access = lambda user, db: None
 client = TestClient(main.app)
 URL = "/api/it-tools/extension/flow/balance"
 
+# Round 9 (SEC-B3-02): naming a company account's login is no longer enough -
+# only someone who launched that account from the dashboard may write its balance.
+r = client.post(URL, json={"tool_slug": "flow", "credits": [38, 3, 4, 1, None, 38, [1793949954, 0]],
+                           "account_email": " second@company.TEST "})
+check(r.status_code == 200 and r.json().get("skipped") == R.BALANCE_ACCOUNT_SKIPPED and "credentialId" not in r.json(),
+      "a user who never launched that company account can't overwrite its balance")
+r2 = client.post(URL, json={"tool_slug": "flow", "credits": [38, 3, 4, 1, None, 38, [1793949954, 0]],
+                            "account_email": "nobody@gmail.test"})
+check(r2.json().get("skipped") == r.json().get("skipped"),
+      "...and the reply is the same as for a non-company login (no company-account oracle)")
+with SessionLocal() as db:
+    check(db.query(ToolCreditBalanceSnapshot).count() == 0, "...nothing was written")
+    _person = db.query(User).filter(User.email == "p@example.com").one().id
+    for _cred in (IDS["first"], IDS["second"]):
+        db.add(ITPortalToolAudit(action="tool_launched", tool_id=IDS["tool"], actor_id=_person, credential_id=_cred))
+    db.commit()
+
 r = client.post(URL, json={"tool_slug": "flow", "credits": [38, 3, 4, 1, None, 38, [1793949954, 0]],
                            "account_email": " second@company.TEST "})
 body = r.json()
@@ -135,6 +152,14 @@ r = client.post(URL, json={"tool_slug": "flow", "credits": LIVE, "account_email"
                            "credential_id": IDS["second"]})
 check(r.json()["credentialId"] == IDS["first"],
       "the signed-in Google account wins over the account launched from the dashboard (Flow profile switched)")
+# FIX1-02: a client-sent credential_id is only trusted with proof - here the
+# dashboard launch audit of this person for that account (as in real use: the
+# extension's credential_id comes from that launch).
+with SessionLocal() as db:
+    person_id = db.query(User).filter(User.email == "p@example.com").one().id
+    db.add(ITPortalToolAudit(action="tool_launched", tool_id=IDS["tool"], actor_id=person_id,
+                             credential_id=IDS["second"]))
+    db.commit()
 r = client.post(URL, json={"tool_slug": "flow", "credits": LIVE, "credential_id": IDS["second"]})
 check(r.json()["credentialId"] == IDS["second"], "with no signed-in login known, the launched account is used")
 

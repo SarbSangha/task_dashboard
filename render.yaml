@@ -4,8 +4,13 @@ services:
     env: python
     rootDir: backend
     buildCommand: pip install -r requirements.txt
+    # Round 11 (REL-R11-B6-10): the schema goes in BEFORE the new code starts. Production turns
+    # the startup schema sync off, so a deploy with a model change (new columns / tables)
+    # started on the old schema and those routes answered 500. run_db_migrations.py is
+    # idempotent and exits 1 on failure, which stops the deploy (the old version keeps running).
+    preDeployCommand: python run_db_migrations.py
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
-    healthCheckPath: /api/health
+    healthCheckPath: /api/health/live
     autoDeploy: true
     envVars:
       - key: ENVIRONMENT
@@ -49,6 +54,27 @@ staticSites:
     buildCommand: npm install && npm run build
     publishPath: dist
     autoDeploy: true
+    # SEC-047: the CSP itself is a <meta> tag in the built index.html; framing
+    # can only be refused by a header.
+    headers:
+      - path: /*
+        name: Content-Security-Policy
+        value: "frame-ancestors 'none'"
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin
+      # Round 9 (SEC-B6-29): browsers always use https after the first visit (no
+      # sslstrip on office / public Wi-Fi). No includeSubDomains until every
+      # subdomain is confirmed to serve HTTPS.
+      - path: /*
+        name: Strict-Transport-Security
+        value: max-age=31536000
     envVars:
       - key: VITE_API_URL
         value: https://task-dashboard-fg5d.onrender.com

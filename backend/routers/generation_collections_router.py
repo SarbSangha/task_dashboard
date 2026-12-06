@@ -9,7 +9,8 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from database_config import get_operational_db
-from utils.avatar_urls import avatar_url
+from utils.generation_visibility import generation_payload  # round 11 (SEC-R11-B3-01)
+from utils.avatar_urls import avatar_url, user_avatar_url
 from models_new import GenerationCollection, GenerationCollectionMember, GenerationRecord, User
 from utils.permissions import require_user
 
@@ -98,7 +99,7 @@ def _serialize_collection_with_counts(collection: GenerationCollection, member_c
 def _serialize_collection_with_owner(collection: GenerationCollection, owner: Optional[User], member_count: int) -> dict:
     payload = _serialize_collection_with_counts(collection, member_count)
     payload["ownerName"] = owner.name if owner else None
-    payload["ownerAvatar"] = avatar_url(owner.avatar) if owner else None
+    payload["ownerAvatar"] = user_avatar_url(owner) if owner else None
     payload["ownerDepartment"] = owner.department if owner else None
     return payload
 
@@ -262,7 +263,7 @@ def list_generation_collection_generations(
     )
     return {
         "success": True,
-        "data": [generation.to_dict() for generation, _member in rows],
+        "data": [generation_payload(generation, current_user) for generation, _member in rows],
         "pagination": {
             "limit": resolved_limit,
             "offset": resolved_offset,
@@ -308,9 +309,9 @@ def list_generation_collection_generations_directory(
         "success": True,
         "data": [
             {
-                **generation.to_dict(),
+                **generation_payload(generation, current_user),
                 "ownerName": generation_owner.name if generation_owner else None,
-                "ownerAvatar": avatar_url(generation_owner.avatar) if generation_owner else None,
+                "ownerAvatar": user_avatar_url(generation_owner) if generation_owner else None,
             }
             for generation, generation_owner, _member in rows
         ],

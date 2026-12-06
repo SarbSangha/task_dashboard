@@ -74,6 +74,18 @@ def get_current_user(
     )
 
 
+# ARCH-008: the one place routers take their session dependencies from.
+# get_current_user - 401 when not signed in.
+# get_optional_user - None when not signed in (the router answers 401 itself);
+#                     infrastructure errors still propagate (CHK-001).
+# require_roles(...) - signed in AND holding one of the roles, else 403.
+from utils.session_user import get_optional_session_user as get_optional_user  # noqa: E402
+
+
+def require_roles(*roles: str) -> "RoleChecker":
+    return RoleChecker(list(roles))
+
+
 class RoleChecker:
     def __init__(self, allowed_roles: list[str]):
         self.allowed_roles = [str(role).strip().lower() for role in allowed_roles if str(role).strip()]

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Cookie, Header, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import defer, Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from auth import get_request_session_token, resolve_session_user
@@ -14,6 +14,7 @@ from database_config import get_operational_db
 from models_new import ActivityStatus, Task, User, UserActivity
 from utils.datetime_utils import normalize_to_utc_naive, serialize_utc_datetime, utcnow_naive
 from utils.permissions import require_faculty, resolve_roles
+from utils.session_user import get_optional_session_user
 
 
 router = APIRouter(prefix="/api/activity", tags=["Activity"])
@@ -91,6 +92,48 @@ def _read_device_counters(row) -> dict:
     return devices
 
 
+ELAPSED_SLACK_SECONDS = 120
+
+
+def _within_elapsed_budget(previous, incoming, *, today: date, now_ts: int) -> list:
+    """SEC-033 (round 10): the counters are the browser's own claims. One browser can't
+    add more active + idle + away time than really passed on the SERVER clock since
+    its last report (plus slack for timer jitter), and its first report of the day
+    can't exceed the time since the day began - a single request could post a full
+    day of active time before. Growth over the budget is scaled down proportionally."""
+    base = list(previous[:3]) if previous is not None else [0, 0, 0]
+    if previous is not None and previous[3]:
+        budget = max(0, now_ts - int(previous[3])) + ELAPSED_SLACK_SECONDS
+    else:  # first report today, or a legacy entry seeded from the columns (no timestamp)
+        day_start = int(datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc).timestamp())
+        budget = max(0, now_ts - day_start) + ELAPSED_SLACK_SECONDS
+    growth = [max(0, incoming[i] - base[i]) for i in range(3)]
+    total = sum(growth)
+    if total <= budget:
+        return incoming
+    factor = budget / total
+    return [base[i] + int(growth[i] * factor) for i in range(3)]
+
+
+def _within_day_budget(devices: dict, key: str, previous, incoming: list, *, today: date, now_ts: int) -> list:
+    """Round 11 (SEC-R11-B2-02): the per-browser budget alone was per client-chosen device id -
+    first reports under 20 made-up ids each claimed "the time since the day began" (3 ids at
+    08:00 UTC = 24 h). The user's day as a whole now can't hold more active + idle + away time
+    than has passed since it began (plus slack); this report's growth is cut to fit."""
+    day_start = int(datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc).timestamp())
+    budget = max(0, now_ts - day_start) + ELAPSED_SLACK_SECONDS
+    others = sum(sum(value[:3]) for k, value in devices.items() if k != key)
+    base = list(previous[:3]) if previous is not None else [0, 0, 0]
+    growth = [max(0, incoming[i] - base[i]) for i in range(3)]
+    room = budget - others - sum(base)
+    if sum(growth) <= max(0, room):
+        return incoming
+    if room <= 0:
+        return base
+    factor = room / sum(growth)
+    return [base[i] + int(growth[i] * factor) for i in range(3)]
+
+
 def apply_activity_counters(row, *, active, idle, away, device_id, counter_day, today: date, now_ts: int,
                             throttle: bool) -> str:
     """Record one browser's running totals on today's row.
@@ -126,6 +169,9 @@ def apply_activity_counters(row, *, active, idle, away, device_id, counter_day, 
     if previous is not None:
         # Totals only grow; a late or repeated request must not lower them.
         incoming = [max(previous[i], incoming[i]) for i in range(3)]
+    # Every key, the legacy one too - leaving device_id off must not skip the budget.
+    incoming = _within_elapsed_budget(previous, incoming, today=today, now_ts=now_ts)
+    incoming = _within_day_budget(devices, key, previous, incoming, today=today, now_ts=now_ts)
     devices[key] = incoming + [now_ts]
 
     row.device_counters_json = devices
@@ -136,19 +182,10 @@ def apply_activity_counters(row, *, active, idle, away, device_id, counter_day, 
     return "applied"
 
 
-def get_current_user_from_session(
-    session_id: Optional[str] = Cookie(None, alias="session_id"),
-    x_session_id: Optional[str] = Header(None, alias="X-Session-Id"),
-    db: Session = Depends(get_operational_db),
-):
-    resolved_session_id = get_request_session_token(session_id, x_session_id)
-    if not resolved_session_id:
-        return None
-    try:
-        return resolve_session_user(resolved_session_id, db, raise_on_missing=False)
-    except Exception:
-        return None
-
+# Shared dependency (utils/session_user.py): only a real auth failure means
+# "no user"; pool/Redis errors now reach the 503 handlers instead of
+# turning into 401s that log everyone out (CHK-001).
+get_current_user_from_session = get_optional_session_user
 
 def role_set(user: User) -> set[str]:
     return resolve_roles(user)
@@ -500,7 +537,7 @@ def department_activity(
         raise HTTPException(status_code=403, detail="Only HOD/Admin can view department activity")
 
     target_date = resolve_activity_date(activity_date)
-    users = db.query(User).filter(User.is_active == True, User.department == user.department).all()
+    users = db.query(User).options(defer(User.avatar)).filter(User.is_active == True, User.department == user.department).all()
     user_ids = [u.id for u in users]
 
     rows = (
@@ -539,7 +576,7 @@ def all_users_activity(
     user = ensure_authenticated(current_user)
 
     target_date = resolve_activity_date(activity_date)
-    users = db.query(User).filter(User.is_active == True).all()
+    users = db.query(User).options(defer(User.avatar)).filter(User.is_active == True).all()
     user_ids = [member.id for member in users]
     rows = (
         db.query(UserActivity)

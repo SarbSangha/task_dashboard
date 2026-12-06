@@ -60,16 +60,21 @@ BROKEN = "e5fb55b2-a64d-4279-bdf3-e0c598db76f2"
 DONE = "2329a04d-c59f-44ad-8f20-2ac95f36d81c"
 IMAGE = "aaaaaaaa-1111-2222-3333-444444444444"
 with SessionLocal() as db:
-    db.add(User(email="p@example.com", name="Person", hashed_password="x", is_admin=False, position="user"))
+    person = User(email="p@example.com", name="Person", hashed_password="x", is_admin=False, position="user")
+    db.add(person)
+    db.flush()
     tool = make_row(db, ITPortalTool, 1, name="Flow", slug="flow")
+    # Round 10 (SEC-027): uploads need the capture's owner (or an admin / someone
+    # assigned to Flow), so the uploading person owns these captures.
+    own = {"owner_user_id": person.id}
     rows = {
         VIDEO: make_row(db, FlowGeneration, 1, provider="flow", tool_id=tool.id, primary_media_id=VIDEO, media_type="video",
-                        metadata_json={"rmwSettings": {"type": "video"}}),
+                        metadata_json={"rmwSettings": {"type": "video"}}, **own),
         BROKEN: make_row(db, FlowGeneration, 2, provider="flow", tool_id=tool.id, primary_media_id=BROKEN, media_type="video",
-                         mirrored_asset_key="flow-mirror/44/0175b4d9-asset.html", asset_mirror_status="mirrored"),
+                         mirrored_asset_key="flow-mirror/44/0175b4d9-asset.html", asset_mirror_status="mirrored", **own),
         DONE: make_row(db, FlowGeneration, 3, provider="flow", tool_id=tool.id, primary_media_id=DONE, media_type=None,
-                       mirrored_asset_key="flow-mirror/43/x-asset.jpg"),
-        IMAGE: make_row(db, FlowGeneration, 4, provider="flow", tool_id=tool.id, primary_media_id=IMAGE, media_type=None),
+                       mirrored_asset_key="flow-mirror/43/x-asset.jpg", **own),
+        IMAGE: make_row(db, FlowGeneration, 4, provider="flow", tool_id=tool.id, primary_media_id=IMAGE, media_type=None, **own),
     }
     db.commit()
     IDS = {k: v.id for k, v in rows.items()}
@@ -128,5 +133,43 @@ r = api.post(f"{BASE}/{BROKEN}", data={"kind": "video"}, files={"file": ("v.mp4"
 with SessionLocal() as db:
     check(r.status_code == 200 and db.get(FlowGeneration, IDS[BROKEN]).mirrored_asset_key.endswith(".mp4"),
           "row 44's HTML is replaced by the real video")
+
+# Round 10 (SEC-027): no overwriting, no SVG, bytes must match, only the owner / assigned.
+JPG = b"\xff\xd8\xff" + b"0" * 500
+check(api.post(f"{BASE}/{DONE}", data={"kind": "image"}, files={"file": ("x.jpg", JPG, "image/jpeg")}).status_code == 409,
+      "SEC-027: a generation's good stored file can't be replaced")
+check(api.post(f"{BASE}/{IMAGE}", data={"kind": "image"}, files={"file": ("x.svg", b"<svg onload=alert(1)>", "image/svg+xml")}).status_code == 400,
+      "... SVG is refused")
+check(api.post(f"{BASE}/{IMAGE}", data={"kind": "image"}, files={"file": ("x.jpg", b"<html>not a jpeg</html>", "image/jpeg")}).status_code == 400,
+      "... a file whose bytes aren't what its label says is refused")
+with SessionLocal() as db:
+    stranger = User(email="s@example.com", name="Stranger", hashed_password="x", is_admin=False, position="user")
+    db.add(stranger)
+    db.commit()
+    stranger_id = stranger.id
+AU.resolve_flow_actor = lambda **kw: kw["db"].get(User, stranger_id)  # the stranger has no Flow assignment
+check(api.post(f"{BASE}/{IMAGE}", data={"kind": "image"}, files={"file": ("x.jpg", JPG, "image/jpeg")}).status_code == 403,
+      "... someone who neither owns the capture nor is assigned to Flow can't upload its file")
+
+# Round 11 (SEC-R11-B4-07): a good file stored by a concurrent upload during ours is kept,
+# and our just-uploaded object is deleted (not orphaned).
+AU.resolve_flow_actor = lambda **kw: kw["db"].query(User).first()
+deleted = []
+AU.r2_storage.delete_object = lambda key, client=None: deleted.append(key)
+
+
+def racing_put(key, data, content_type=None, client=None):
+    stored[key] = (len(data), content_type)
+    with SessionLocal() as other:          # the other upload finishes while ours is in flight
+        other.get(FlowGeneration, IDS[IMAGE]).mirrored_asset_key = "flow-mirror/x/other-asset.jpg"
+        other.commit()
+
+
+AU.r2_storage.put_object = racing_put
+r = api.post(f"{BASE}/{IMAGE}", data={"kind": "image"}, files={"file": ("x.jpg", JPG, "image/jpeg")})
+with SessionLocal() as db:
+    kept = db.get(FlowGeneration, IDS[IMAGE]).mirrored_asset_key
+check(r.status_code == 409 and kept == "flow-mirror/x/other-asset.jpg" and len(deleted) == 1 and deleted[0] in stored,
+      "SEC-R11-B4-07: a good file that landed during the upload is kept; the just-uploaded object is deleted")
 main.app.dependency_overrides.clear()
 print("\nAll Flow asset upload checks passed.")

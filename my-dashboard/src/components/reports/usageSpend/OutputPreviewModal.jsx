@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { creditReportAPI, downloadBlobResponse } from '../../../services/reports';
+import { safeHref } from '../../../utils/safeUrl';
 import ToolLogo, { toolColor } from '../../common/ToolLogo';
 import { Avatar, Icon, ICONS, Skel, fmtINR, fmtNum, rowKind } from './shared';
 
@@ -37,7 +38,8 @@ export default function OutputPreviewModal({ row, rows, onNavigate, onClose, not
         setKind(k);
         // e.g. a Suno song captured before it finished: only its cover art was saved.
         const partial = res.expected && res.expected !== k && (res.expected === 'audio' || res.expected === 'video');
-        setState({ status: 'ready', url: res.url, filename: res.filename, partial: partial ? res.expected : null });
+        // http(s) only: this URL feeds an <iframe src>, <video>/<audio> and an "Open" link (SEC-015).
+        setState({ status: 'ready', url: safeHref(res.url), filename: res.filename, partial: partial ? res.expected : null });
       })
       .catch(() => !cancelled && setState({ status: 'error' }));
     return () => {
@@ -162,7 +164,7 @@ export default function OutputPreviewModal({ row, rows, onNavigate, onClose, not
       </>
     );
   } else {
-    player = <iframe key={state.url} src={state.url} title="Output preview" className="zop-frame" />;
+    player = <iframe key={state.url} src={safeHref(state.url)} title="Output preview" className="zop-frame" />;
   }
 
   const canDownload = state.status !== 'error' && state.status !== 'loading' && kind !== 'chat';
@@ -248,7 +250,7 @@ export default function OutputPreviewModal({ row, rows, onNavigate, onClose, not
           </button>
           <a
             className={`zrs-btn${state.url ? '' : ' disabled'}`}
-            href={state.url || undefined}
+            href={safeHref(state.url)}
             target="_blank"
             rel="noopener noreferrer"
             aria-disabled={!state.url}

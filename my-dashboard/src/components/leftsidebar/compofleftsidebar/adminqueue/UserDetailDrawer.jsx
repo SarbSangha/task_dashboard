@@ -327,7 +327,8 @@ export default function UserDetailDrawer({
       { title: 'Delete account', confirmText: 'Delete account' },
     );
     if (!ok) return;
-    const reason = (await showPrompt('Reason for deletion (optional):', { title: 'Delete reason', defaultValue: '' })) ?? '';
+    const reason = await showPrompt('Reason for deletion (optional):', { title: 'Delete reason', defaultValue: '' });
+    if (reason === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
     try {
       setBusyKey('delete');
       await authAPI.deleteUserAccount(user.id, reason);

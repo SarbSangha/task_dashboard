@@ -28,6 +28,7 @@ import '../../../trending/TrendingsPanel.css';
 // so this component needs to load its own styles for the classes it uses
 // rather than depending on a parent that may not be mounted.
 import '../ai-explorer/AiExplorerTab.css';
+import { whenVisible } from '../../../../../../utils/visiblePoll'; // PERF-010 (round 10)
 
 const METRICS_REFRESH_MS = 20000;
 const OWNERSHIP_OPTIONS = [
@@ -120,7 +121,7 @@ export default function FreepikExplorerBody({ searchInput = '' }) {
   useEffect(() => {
     if (!isAdmin) return undefined;
     fetchMetrics();
-    const timer = window.setInterval(() => fetchMetrics({ silent: true }), METRICS_REFRESH_MS);
+    const timer = window.setInterval(whenVisible(() => fetchMetrics({ silent: true })), METRICS_REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [fetchMetrics, isAdmin]);
 

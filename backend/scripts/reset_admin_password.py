@@ -28,11 +28,18 @@ def is_admin_user(user: User) -> bool:
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("Usage: python scripts/reset_admin_password.py <new_password>")
+    # Round 9 (SEC-B6-11): never from argv - a command-line password lands in shell
+    # history and is visible to every local user in ps / /proc/<pid>/cmdline.
+    if len(sys.argv) != 1:
+        print("Usage: python scripts/reset_admin_password.py   (you will be asked for the password)")
         sys.exit(1)
 
-    new_password = sys.argv[1]
+    import getpass
+
+    new_password = getpass.getpass("New admin password: ")
+    if getpass.getpass("Repeat it: ") != new_password:
+        print("The two passwords do not match.")
+        sys.exit(1)
     if len(new_password) < 8:
         print("Password must be at least 8 characters.")
         sys.exit(1)

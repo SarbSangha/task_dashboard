@@ -14,7 +14,9 @@ function check(cond, msg) {
 }
 
 // ---- chrome stub ---------------------------------------------------------
-const storage = { sessionToken: 'sess-123', apiBase: 'https://api.example.test' };
+// apiBase must be an allow-listed dashboard origin (SEC-001); any other stored
+// value is reset by getSettings.
+const storage = { sessionToken: 'sess-123', apiBase: 'https://dashboard.ritzmediaworld.in' };
 const tabs = {}; // id -> { id, url }
 let messageListener = null;
 const consoleLines = [];
@@ -244,8 +246,10 @@ const checkCalls = () => calls.filter((c) => c.url.endsWith('/extension/check'))
 
   await context.handleFreepikFetchMyActiveTasksMessage({}, 501, 0).catch(() => null);
   const tasksCall = calls.filter((c) => c.url.includes('/api/tasks/my-active')).at(-1);
-  check(tasksCall && new URL(tasksCall.url).searchParams.get('usage_ticket') === fpRec.usageTrackingTicket,
-    'task/client picker before generating: authorized with the direct sign-in tickets');
+  // LEAK-009 (round 10): tickets go in headers, never in the URL (access logs).
+  check(tasksCall && tasksCall.headers['X-Usage-Ticket'] === fpRec.usageTrackingTicket
+    && !new URL(tasksCall.url).searchParams.has('usage_ticket') && !new URL(tasksCall.url).searchParams.has('extension_ticket'),
+    'task/client picker before generating: authorized with the direct sign-in tickets (in headers, not the URL)');
 
   // 8b. Browser restore: 3 tabs of a GRANTED tool load at the same moment.
   vm.runInContext('directSigninDeniedUntil.clear()', context);

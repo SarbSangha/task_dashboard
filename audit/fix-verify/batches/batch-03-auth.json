@@ -1,0 +1,205 @@
+[
+  {
+    "id": "SEC-002",
+    "severity": "high",
+    "category": "security",
+    "component": "Auth & Sessions",
+    "title": "Unauthenticated employee directory: /api/auth/department/{name}/users",
+    "file": "backend/routers/auth_router.py",
+    "line": 1177,
+    "locations": [
+      "backend/routers/auth_router.py:1234"
+    ],
+    "evidence": "@router.get(\"/department/{department_name}/users\")\ndef get_users_by_department(department_name: str, role: Optional[str] = None,\n    db: Session = Depends(get_operational_db)):\n    ... \"email\": user.email, \"employeeId\": user.employee_id, \"roles\": ..., \"avatar\": user.avatar, \"lastLogin\": ...",
+    "trigger": "With no session, GET /api/auth/departments (public, lists every department), then GET /api/auth/department/NAME/users for each one returns every active user's name, email, employee ID, roles (shows who is admin), position, full base64 avatar and last-login time. The router has no auth dependency and main.py has no global auth middleware.",
+    "impact": "Breaks the invariant 'user data is only visible to authenticated employees'. Anyone on the internet can list every staff email and the admin accounts. That is the target list for password spraying against /login (see SEC-A05), and admin sessions unlock the decrypted tool-credential vault. Unbounded base64 avatars also make each call a heavy unauthenticated response.",
+    "fix": "Add current_user: User = Depends(get_current_user) to both routes. Drop avatar (serve it via a URL) and lastLogin from the payload.",
+    "fix_note": "/api/auth/department/{name}/users requires login (/departments stays public for the Register page). Test: backend/tests/link_safety_smoke.py"
+  },
+  {
+    "id": "CHK-002",
+    "severity": "medium",
+    "category": "reliability",
+    "component": "Auth & Sessions",
+    "title": "Auth treats Redis as a hard single point of failure in production: one Redis blip fails every authenticated request for 30 s",
+    "file": "backend/auth.py",
+    "line": 158,
+    "locations": [
+      "backend/auth.py:71",
+      "backend/auth.py:158",
+      "backend/auth.py:170",
+      "backend/auth.py:355",
+      "backend/routers/auth_router.py:196"
+    ],
+    "evidence": "if not cooldown_elapsed:\n    if _redis_required():\n        raise RuntimeError(\"Redis authentication state is disabled after a connection failure.\")\n# _redis_required() defaults to True when ENVIRONMENT=production",
+    "trigger": "Any Redis timeout (socket_timeout=2) marks the client disabled; for the next 30 s every _decode_session_token -> _redis_get raises RuntimeError (500, or 401 + logout through CHK-01); concurrent callers that lose the non-blocking reconnect lock also raise.",
+    "impact": "Saturates: availability is capped by Redis. Breaks at: the first Redis restart or failover. Because: sessions are signed tokens that verify without Redis, and Redis only holds revocations, yet its absence is fatal instead of falling back to the DB-backed user.session_revoked_at check that already exists. Each request also makes 2 sync Redis round trips.",
+    "fix": "During the cooldown, skip only the Redis revocation lookup and rely on user.session_revoked_at (already checked in resolve_session_user), and alert; stay fail-closed only for the login rate limiter. Use one Redis client (auth.py's sync client and utils/cache's async client duplicate config).",
+    "fix_note": "Session checks tolerate a Redis outage (signed token + DB revocation still enforced) instead of failing every request for 30 s."
+  },
+  {
+    "id": "SEC-017",
+    "severity": "medium",
+    "category": "security",
+    "component": "Auth & Sessions",
+    "title": "Sessions of deactivated (rejected) users stay valid: is_active is never checked after login",
+    "file": "backend/auth.py",
+    "line": 433,
+    "locations": [
+      "backend/routers/admin_router.py:268",
+      "backend/routers/it_tools_router.py:2801"
+    ],
+    "evidence": "_ensure_session_not_revoked_for_user(user, issued_at)\nif not allow_deleted and user.is_deleted:\n    raise HTTPException(status_code=401, detail=\"Account has been deleted\")\nreturn user   # user.is_active never checked\n# admin_router reject_user: user.is_active = False  (no revoke_user_sessions)",
+    "trigger": "An admin uses POST /api/admin/reject-user/ID on an already-active employee (no pending-only check). is_active becomes False, but no revoke_user_sessions call is made. The employee's existing 30-day session token, and any 24h usage ticket, keep working for /extension/credential and every other route.",
+    "impact": "Breaks the invariant 'an inactive account has no access'. login() refuses inactive users, but every request after login only checks is_deleted, so access is cut off only by the paths that remember to call revoke_user_sessions.",
+    "fix": "In resolve_session_user, reject a user with is_active False the same way as is_deleted (with an allow_inactive flag if a route needs it). Also call revoke_user_sessions in reject_user.",
+    "fix_note": "resolve_session_user refuses users with is_active False on every request."
+  },
+  {
+    "id": "SEC-018",
+    "severity": "medium",
+    "category": "security",
+    "component": "Auth & Sessions",
+    "title": "Login and forgot-password rate limits bypassed by spoofing X-Forwarded-For",
+    "file": "backend/routers/auth_router.py",
+    "line": 157,
+    "locations": [
+      "backend/routers/auth_router.py:162",
+      "backend/routers/auth_router.py:169"
+    ],
+    "evidence": "def _request_ip(request: Request) -> str:\n    forwarded_for = (request.headers.get(\"x-forwarded-for\") or \"\").split(\",\")[0].strip()\n    return forwarded_for or (request.client.host ...)\n...\nraw_key = f\"{_request_ip(request)}:{normalized}\"",
+    "trigger": "The attacker sends POST /api/auth/login for victim@company with a fresh random X-Forwarded-For value (1.2.3.N) on each attempt. The left-most XFF value is client-supplied (proxies append to it), so every attempt gets a new rate-limit key and the 5/60s limit never triggers. The limiter is also keyed per IP+email, so password spraying across many emails is never limited.",
+    "impact": "Unlimited online password guessing against any employee (emails are public via SEC-A04). A compromised account gives access to its assigned decrypted tool credentials. Forgot-password mail can also be flooded.",
+    "fix": "Derive the client IP from the trusted proxy hop (Render/Cloudflare: use CF-Connecting-IP, or the right-most untrusted XFF entry through uvicorn --proxy-headers --forwarded-allow-ips). Add a second limit keyed only on the email (for example 20 failures per hour) and a global per-IP limit.\n\nCorrection from verification: On Render, use the right-most XFF hop, which Render appends. Do not rely on uvicorn --proxy-headers with forwarded-allow-ips set to *: that trusts the same spoofable header. Behind nginx (PM2 deployment), have nginx set X-Real-IP from the remote address and read only that.",
+    "fix_note": "Client IP taken from the proxy-appended right of X-Forwarded-For (TRUSTED_PROXY_HOPS); extra per-account login limit (LOGIN_EMAIL_RATE_LIMIT_ATTEMPTS)."
+  },
+  {
+    "id": "BUG-006",
+    "severity": "medium",
+    "category": "bug",
+    "component": "Frontend Auth & API Client",
+    "title": "Password-reset link is dead: /reset-password route is not registered",
+    "file": "my-dashboard/src/App.jsx",
+    "line": 42,
+    "locations": [
+      "my-dashboard/src/components/auth/ResetPassword.jsx:13-14",
+      "backend/routers/auth_router.py:436",
+      "my-dashboard/src/services/api.js:423"
+    ],
+    "evidence": "<Route path=\"/login\" element={<Login />} />\n<Route path=\"/register\" element={<Register />} />\n<Route path=\"/forgot-password\" element={<ForgotPassword />} />\n...\n<Route path=\"*\" element={<Navigate to=\"/dashboard\" replace />} />",
+    "trigger": "A user requests a reset at /forgot-password and opens the emailed FRONTEND/reset-password?token=... link. The catch-all route redirects to /dashboard, then ProtectedRoute redirects to /login. The token is dropped, and ResetPassword.jsx (never imported anywhere) never renders.",
+    "impact": "Self-service password recovery never works. Every reset becomes an admin ticket, and users keep requesting new reset emails.",
+    "fix": "Import ResetPassword in App.jsx and add <Route path=\"/reset-password\" element={<ResetPassword />} /> next to /forgot-password (check whether it is a named or default export).\n\nCorrection from verification: Also: when FRONTEND_URL is unset, auth_router.py:438 falls back to http://localhost:5173 even in production. Raise instead.",
+    "fix_note": "/reset-password route added; production refuses to email a localhost reset link when FRONTEND_URL is missing."
+  },
+  {
+    "id": "SEC-041",
+    "severity": "low",
+    "category": "security",
+    "component": "Auth & Sessions",
+    "title": "Logout is not durable: revocation lives in process memory or an evictable Redis key, and the stateless token path revives it",
+    "file": "backend/auth.py",
+    "line": 456,
+    "locations": [
+      "backend/auth.py:380",
+      "render.yaml:10",
+      "backend/.env.example:12"
+    ],
+    "evidence": "if _memory_fallback_allowed():\n    REVOKED_SESSION_STORE[token] = {...}\n_redis_setex(_revoked_key(token), SESSION_MAX_AGE_SECONDS, \"1\")\n...\n# Cross-process fallback for production (stateless signed token)\npayload, issued_at = serializer.loads(token, max_age=SESSION_MAX_AGE_SECONDS, ...)",
+    "trigger": "render.yaml defines no REDIS_URL and .env.example says to leave it blank. If production runs with AUTH_REQUIRE_REDIS=0 (needed to boot without Redis), a logged-out token is revoked only in that worker's dict: after a deploy or restart, or on a second worker, the signed token validates again for up to 30 days. With Redis, an evicted auth:revoked-session key (allkeys-lru) has the same effect.",
+    "impact": "Breaks the invariant 'logout ends the session'. A token captured before logout (see SEC-A08) remains usable.",
+    "fix": "On logout, also persist revocation in the DB (a per-token jti denylist, or a per-user session_version claim checked in _decode_session_token). Configure Redis with noeviction for auth keys.",
+    "fix_note": "Round 6: logout also writes a revoked_sessions row (token digest, 30-day expiry, purged as new rows arrive); checked inside the user lookup every authenticated request already makes (no extra query). Survives restarts, other workers and Redis eviction."
+  },
+  {
+    "id": "SEC-042",
+    "severity": "low",
+    "category": "security",
+    "component": "Auth & Sessions",
+    "title": "Login reveals account state and deletion reason before the password is checked",
+    "file": "backend/routers/auth_router.py",
+    "line": 864,
+    "locations": [
+      "backend/routers/auth_router.py:875"
+    ],
+    "evidence": "if user.is_deleted:\n    raise HTTPException(status_code=401, detail={\"code\": \"ACCOUNT_DELETED\", ..., \"reason\": user.deleted_reason, ...})\nif not _is_allowed_company_email(user.email):\n    raise HTTPException(status_code=403, ...)\n# verify_password only after these",
+    "trigger": "POST /api/auth/login with a known email and any password returns ACCOUNT_DELETED with the admin's free-text reason (or 403 for a legacy off-domain account), while unknown emails return 'Invalid email or password'.",
+    "impact": "User enumeration and disclosure of internal HR notes (deletion reasons) to unauthenticated callers.",
+    "fix": "Verify the password first. Return the specific deleted or inactive detail only after a correct password, and never include deleted_reason without authentication.",
+    "fix_note": "Round 5: login verifies the password before revealing deleted/inactive/domain state."
+  },
+  {
+    "id": "ARCH-008",
+    "severity": "low",
+    "category": "architecture",
+    "component": "Auth & Sessions",
+    "title": "No central authorization layer: 7 copies of the session dependency and 34 inline role checks alongside 316 Depends(require_admin)",
+    "file": "backend/utils/permissions.py",
+    "line": 60,
+    "locations": [
+      "backend/utils/permissions.py:60",
+      "backend/routers/auth_router.py:558",
+      "backend/routers/tasks_router.py:1750",
+      "backend/routers/approvals.py:16",
+      "backend/routers/drafts_router.py:138",
+      "backend/routers/archive_router.py:17",
+      "backend/routers/activity_router.py:139",
+      "backend/routers/it_tools_router.py:2971"
+    ],
+    "evidence": "def get_current_user_from_session(...)  # defined separately in tasks_router, approvals, drafts_router, archive_router, activity_router\n# 5 call sites pass session_fingerprint=, 13 call resolve_session_user/verify_session_token",
+    "trigger": "Every new router picks one of the copies or writes its own; capture endpoints authenticate through per-event tickets instead.",
+    "impact": "Auth behaviour (device fingerprint, deleted-user handling, error mapping) differs by router, and CHK-01 shows that already creates an outage mode; security fixes need N edits.",
+    "fix": "One module (utils/permissions.py) exporting get_current_user, get_optional_user and require_roles(...); delete the copies; add a CI test that walks app.routes and fails when a non-public route lacks one of these dependencies.",
+    "fix_note": "Round 6: auth_router.get_current_user and the approvals copy (bare except -> mass logout) now ARE the shared utils.permissions dependencies; permissions exports get_current_user / get_optional_user / require_roles. tests/route_auth_guard_smoke.py fails when a new endpoint has no shared auth and is not on the reviewed tests/public_routes_allowlist.txt (76 entries: login/health, ticket, signed-link, webhook). The 34 inline role checks are left as they are."
+  },
+  {
+    "id": "SEC-047",
+    "severity": "low",
+    "category": "security",
+    "component": "Frontend Auth & API Client",
+    "title": "No Content-Security-Policy on the SPA",
+    "file": "my-dashboard/index.html",
+    "line": 14,
+    "locations": [
+      "my-dashboard/public/_redirects",
+      "my-dashboard/vite.config.js:1"
+    ],
+    "evidence": "<script>\n  (function () { var storageKey = 'rmw-dashboard-theme'; ...\n// no CSP meta tag, no _headers file, no CSP set in vite or wrangler config",
+    "trigger": "Any injection (SEC-F02) can run inline or remote scripts freely and send data to any origin.",
+    "impact": "Removes the defence that would contain SEC-F02 and SEC-F01.",
+    "fix": "Serve a CSP header from the host or Cloudflare (public/_headers): default-src self; script-src self plus a hash for the theme script; connect-src self, the API origin and its wss host; img-src self data: https:; frame-ancestors none. Move the two inline theme scripts into a hashed or external file.",
+    "fix_note": "Round 6: CSP <meta> added to production builds (vite plugin): script-src self (inline theme scripts moved to /theme-init.js, /theme-body.js), no eval, object-src none, base-uri/form-action self; img/media/frame/connect stay open to https: (direct uploads, many tool hosts). frame-ancestors/X-Frame-Options headers on the Render static site and the API dist/ fallback. Verified in Chrome: page renders, injected inline script blocked. The droplet's nginx (not in the repo) still needs the framing headers."
+  },
+  {
+    "id": "MNT-002",
+    "severity": "low",
+    "category": "maintainability",
+    "component": "Frontend Auth & API Client",
+    "title": "Client admin check accepts any position containing 'admin', unlike the server",
+    "file": "my-dashboard/src/hooks/usePermissions.js",
+    "line": 65,
+    "locations": [
+      "backend/routers/it_tools_router.py:2052-2057"
+    ],
+    "evidence": "if (user?.isAdmin || position === 'admin' || position.includes('admin')) {\n  roles.add('admin');\n}",
+    "trigger": "A user whose position is, for example, Admin Assistant gets isAdmin=true in the SPA, so admin-only UI (Admin Queue button, admin card actions, capture metrics polling) renders. The server treats only is_admin, or position exactly equal to admin, as admin, so every call returns 403.",
+    "impact": "Not a privilege escalation: the backend enforces this (cross-checked on admin_router require_admin and _guard_super_admin). But users see broken admin screens and generate 403 noise, because the client and server define 'admin' differently.",
+    "fix": "Use only user.isAdmin and the roles the server sends in normalizeRoles, and drop the position substring heuristics.",
+    "fix_note": "Round 5: usePermissions takes admin only from the server isAdmin flag."
+  },
+  {
+    "id": "BUG-021",
+    "severity": "low",
+    "category": "reliability",
+    "component": "Frontend Auth & API Client",
+    "title": "Login is retried automatically on 429 and timeouts",
+    "file": "my-dashboard/src/services/api.js",
+    "line": 219,
+    "locations": null,
+    "evidence": "const isRetryableStatus = !status || status === 408 || status === 429 || status >= 500;\n...\nawait sleep(AUTH_LOGIN_RETRY_BASE_DELAY_MS * (attempt + 1));",
+    "trigger": "The backend is rate-limiting a user (429), or a login took longer than 15 s but committed: the client re-POSTs the password 2 more times within about 2.7 s.",
+    "impact": "One click becomes 3 attempts against the login rate limiter, so users lock themselves out sooner. A slow login that succeeded on the server creates extra sessions, and the server's Retry-After is ignored.",
+    "fix": "Never retry 429 (show the Retry-After wait instead). Retry only on network errors where no request was sent (ERR_NETWORK), not on ECONNABORTED timeouts.",
+    "fix_note": "Round 5: login retried only when the request never reached the server, or on 503."
+  }
+]

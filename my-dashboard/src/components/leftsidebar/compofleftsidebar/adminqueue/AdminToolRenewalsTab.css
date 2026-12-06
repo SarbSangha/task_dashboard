@@ -273,3 +273,15 @@
 /* Kling's own reported balance in the Credits column */
 .art-live { color: var(--color-feedback-success-text); font-size: 11px; }
 .art-live--stale { color: var(--color-feedback-warning-text); }
+
+/* What the tool's own billing page reported (plan, price, next charge) */
+.art-sub-note {
+  display: block; margin-top: 3px; font-size: 11px; line-height: 1.35; color: var(--color-feedback-success-text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px;
+}
+.art-sub-note--ending { color: var(--color-feedback-warning-text); }
+.art-sub-note--overdue { color: var(--color-feedback-error-text, #c0392b); font-weight: 600; }
+
+/* History entry point (Subscription history modal) */
+.art-history-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 12px; font-size: 12px; }
+.art-history-btn { height: 30px; }

@@ -51,7 +51,7 @@ def mail(uid, sender, to, subject, body, age_s):
 class FakeInbox:
     messages = []
 
-    def __init__(self, *_a):
+    def __init__(self, *_a, **_kw):  # round 9: real IMAP4_SSL now gets timeout=
         pass
 
     def login(self, *_a):

@@ -101,6 +101,7 @@ class EpidemicCaptureEvent(Base):
         Index("ix_epidemic_capture_events_download_id", "provider_download_id"),
         Index("ix_epidemic_capture_events_tool_created_at", "tool_id", "created_at"),
         Index("ix_epidemic_capture_events_user_created_at", "user_id", "created_at"),
+        Index("ix_epidemic_capture_events_client_event_id", "client_event_id"),  # round 9 (PERF-B4-07): media-push lookup
     )
 
     id = Column(Integer, primary_key=True, index=True)
@@ -200,7 +201,7 @@ class EpidemicDownload(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     provider = Column(String(40), nullable=False, default="epidemic-sound", index=True)
-    source_capture_event_id = Column(Integer, ForeignKey("epidemic_capture_events.id", ondelete="SET NULL"))
+    source_capture_event_id = Column(Integer, ForeignKey("epidemic_capture_events.id", ondelete="SET NULL"), index=True)  # round 11 (BUG-R11-B4-07)
     tool_id = Column(Integer, ForeignKey("it_portal_tools.id"), index=True)
     credential_id = Column(Integer, ForeignKey("it_portal_tool_credentials.id"), index=True)
     owner_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), index=True)

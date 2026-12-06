@@ -17,6 +17,11 @@ import { formatDateIndia, localDateToUtcRange } from '../../../../utils/dateTime
 import { doesTaskMatchDate, getTaskSearchText } from '../../../../utils/taskListFilters';
 import { TrackingPanelSkeleton } from '../../../ui/TrackingPanelSkeleton';
 import {
+  WITHDRAW_IMPROVEMENT_ACTION,
+  WITHDRAW_IMPROVEMENT_LABEL,
+  confirmAndWithdrawImprovement,
+} from '../../../../utils/withdrawImprovement';
+import {
   hasMultipleTaskWorkers,
   hasViewerSubmittedTaskPart,
 } from '../../../../utils/taskSubmissionState';
@@ -35,6 +40,7 @@ const getActiveStageLabel = (task) => {
 const getActionLabel = (task, action) => {
   if (action === 'approve') return isWorkflowTask(task) ? 'approve stage' : 'approve';
   if (action === 'need_improvement') return isWorkflowTask(task) ? 'request revision' : 'need improvement';
+  if (action === WITHDRAW_IMPROVEMENT_ACTION) return WITHDRAW_IMPROVEMENT_LABEL.toLowerCase();
   if (action === 'submit') return isWorkflowTask(task) ? 'submit stage' : 'submit';
   if (action === 'edit_submit') return isWorkflowTask(task) ? 'edit stage submit' : 'edit submit';
   if (action === 'start') return isWorkflowTask(task) ? 'start stage' : 'start task';
@@ -248,11 +254,15 @@ const TrackingPanel = ({ isOpen, onClose, onMinimizedChange, onActivate, onEditT
   const isRefreshing = isFetching && !loading;
   const trackingError = error?.response?.data?.detail || error?.message || '';
 
-  const invalidateTrackingCaches = () => {
-    queryClient.invalidateQueries({ queryKey: ['tracking'] });
-    queryClient.invalidateQueries({ queryKey: ['inbox'] });
-    queryClient.invalidateQueries({ queryKey: ['outbox'] });
-  };
+  // Round 11 (PERF-R11-F4-07): ONE refresh per action. invalidateQueries already refetches the
+  // lists on screen, so callers await this instead of invalidating AND calling refetch(); and
+  // actions that go through useUpdateTaskStatus (start / submit / approve / revise) skip it -
+  // that hook already invalidated and waited for inbox / outbox / tracking.
+  const invalidateTrackingCaches = () => Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['tracking'] }),
+    queryClient.invalidateQueries({ queryKey: ['inbox'] }),
+    queryClient.invalidateQueries({ queryKey: ['outbox'] }),
+  ]);
 
   const { mutateAsync: updateTaskStatus } = useUpdateTaskStatus({
     onOptimisticUpdate: ({ taskId, status }) => {
@@ -275,10 +285,9 @@ const TrackingPanel = ({ isOpen, onClose, onMinimizedChange, onActivate, onEditT
       setSelectedTask(snapshot.selectedTask || null);
       setChatTask(snapshot.chatTask || null);
     },
-    onSettled: async () => {
-      invalidateTrackingCaches();
-      await refetch();
-    },
+    // No onSettled here: useUpdateTaskStatus already invalidates (and waits for) this
+    // user's tracking / inbox / outbox lists - the extra invalidate + refetch loaded
+    // every list twice per status change (verifier, 2026-11-30, PERF-F4-02).
   });
 
   const getTaskStatusClassName = (status = '') => (
@@ -354,8 +363,6 @@ const TrackingPanel = ({ isOpen, onClose, onMinimizedChange, onActivate, onEditT
             : taskAPI.submitTask(task.id, payload)),
     });
     setSubmitTask(null);
-    invalidateTrackingCaches();
-    await refetch();
   };
 
   const handleTrackClick = (task) => {
@@ -404,19 +411,21 @@ const TrackingPanel = ({ isOpen, onClose, onMinimizedChange, onActivate, onEditT
       const departments = Array.from(
         new Set(targets.map((user) => (user.department || '').trim()).filter(Boolean))
       ).sort((a, b) => a.localeCompare(b));
-      setSelectionModal((prev) => ({
+      // Round 9 (BUG-F4-09): only for the modal still open on THIS task and mode -
+      // a slow answer for task A no longer fills (or reopens) task B's modal.
+      setSelectionModal((prev) => (prev.open && prev.task?.id === task.id && prev.mode === mode ? {
         ...prev,
         targets,
         departments,
         selectedDepartment: departments[0] || '',
         loading: false,
-      }));
+      } : prev));
     } catch (error) {
-      setSelectionModal((prev) => ({
+      setSelectionModal((prev) => (prev.open && prev.task?.id === task.id && prev.mode === mode ? {
         ...prev,
         loading: false,
         error: error?.response?.data?.detail || 'Failed to load departments/users',
-      }));
+      } : prev));
     }
   };
 
@@ -470,8 +479,7 @@ const TrackingPanel = ({ isOpen, onClose, onMinimizedChange, onActivate, onEditT
       }
 
       closeSelectionModal();
-      invalidateTrackingCaches();
-      await refetch();
+      await invalidateTrackingCaches();
     } catch (error) {
       setSelectionModal((prev) => ({
         ...prev,
@@ -495,10 +503,11 @@ const TrackingPanel = ({ isOpen, onClose, onMinimizedChange, onActivate, onEditT
         }
 
         const stageLabel = getActiveStageLabel(task);
-        const comments = (await showPrompt('Approval comment (optional):', {
+        const comments = await showPrompt('Approval comment (optional):', {
           title: stageLabel ? `Approve ${stageLabel}` : 'Approve Task',
           defaultValue: '',
-        })) ?? '';
+        });
+        if (comments === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
         await updateTaskStatus({
           taskId: task.id,
           status: 'approved',
@@ -532,13 +541,14 @@ const TrackingPanel = ({ isOpen, onClose, onMinimizedChange, onActivate, onEditT
         }
 
         const stageLabel = getActiveStageLabel(task);
-        const comments = (await showPrompt('Need Improvement note:', {
+        const comments = await showPrompt('Need Improvement note:', {
           title: stageLabel ? `Request Revision For ${stageLabel}` : 'Need Improvement',
           defaultValue: '',
           multiline: true,
           rows: 6,
           placeholder: 'Describe what needs to be improved...',
-        })) ?? '';
+        });
+        if (comments === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
         if (!comments) return;
         await updateTaskStatus({
           taskId: task.id,
@@ -548,6 +558,9 @@ const TrackingPanel = ({ isOpen, onClose, onMinimizedChange, onActivate, onEditT
               ? taskAPI.requestStageImprovement(task.id, task.currentStageId, comments)
               : taskAPI.needImprovement(task.id, comments)),
         });
+      } else if (action === WITHDRAW_IMPROVEMENT_ACTION) {
+        const withdrawn = await confirmAndWithdrawImprovement(task, showPrompt);
+        if (!withdrawn) return;
       } else if (action === 'submit' || action === 'edit_submit') {
         setSubmitTask(task);
         return;
@@ -568,24 +581,42 @@ const TrackingPanel = ({ isOpen, onClose, onMinimizedChange, onActivate, onEditT
         if (result === null) return;
         await taskAPI.editResult(task.id, result);
       } else if (action === 'hold_task') {
-        const holdUntilText = await showPrompt(
-          'Optional auto-unhold date and time. Leave blank if you want to unhold manually:',
-          { title: 'Hold Until', defaultValue: '', inputType: 'datetime-local' }
-        );
-        if (holdUntilText === null) return;
-        const comments = (await showPrompt('Optional reason for holding this task:', {
+        // Round 11 (BUG-R11-F4-06): the auto-unhold time is checked as soon as it is entered and
+        // asked again with the reason (a past time - easy, the picker starts at now - used to
+        // end in a bare "Action failed" after the hold reason had been typed, and lost it).
+        let holdUntilText = '';
+        let holdUntil = null;
+        let holdPrompt = 'Optional auto-unhold date and time. Leave blank if you want to unhold manually:';
+        for (;;) {
+          const entered = await showPrompt(holdPrompt, {
+            title: 'Hold Until', defaultValue: holdUntilText, inputType: 'datetime-local',
+          });
+          if (entered === null) return;
+          holdUntilText = entered;
+          try {
+            holdUntil = buildHoldUntil(entered);
+            break;
+          } catch (validationError) {
+            holdPrompt = `${validationError.message}
+
+Optional auto-unhold date and time:`;
+          }
+        }
+        const comments = await showPrompt('Optional reason for holding this task:', {
           title: 'Hold Reason',
           defaultValue: '',
-        })) ?? '';
+        });
+        if (comments === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
         await taskAPI.holdTask(task.id, {
           comments: comments.trim(),
-          hold_until: buildHoldUntil(holdUntilText),
+          hold_until: holdUntil,
         });
       } else if (action === 'unhold_task') {
-        const comments = (await showPrompt('Optional note for resuming this task:', {
+        const comments = await showPrompt('Optional note for resuming this task:', {
           title: 'Unhold Task',
           defaultValue: '',
-        })) ?? '';
+        });
+        if (comments === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
         await taskAPI.unholdTask(task.id, comments.trim());
       } else if (action === 'revoke_task') {
         const confirmed = await showConfirm(
@@ -593,19 +624,23 @@ const TrackingPanel = ({ isOpen, onClose, onMinimizedChange, onActivate, onEditT
           { title: 'Revoke Task' }
         );
         if (!confirmed) return;
-        const comments = (await showPrompt('Optional reason for revoking this task:', {
+        const comments = await showPrompt('Optional reason for revoking this task:', {
           title: 'Revoke Reason',
           defaultValue: '',
-        })) ?? '';
+        });
+        if (comments === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
         await taskAPI.revokeTask(task.id, comments.trim());
       }
-      if (!['approve', 'need_improvement'].includes(action)) {
-        invalidateTrackingCaches();
-        await refetch();
+      if (!['approve', 'need_improvement', 'start'].includes(action)) {
+        await invalidateTrackingCaches();
       }
     } catch (error) {
       console.error('Action failed', error);
-      await showAlert(error?.response?.data?.detail || 'Action failed', { title: 'Action Failed' });
+      // Round 11 (BUG-R11-F4-06): a client-side error (no server response) shows its own message.
+      const detail = error?.response?.data?.detail
+        || (!error?.response && error?.message && error?.name !== 'AxiosError' ? error.message : '')
+        || 'Action failed';
+      await showAlert(typeof detail === 'string' ? detail : 'Action failed', { title: 'Action Failed' });
     } finally {
       setOpenActionMenuId(null);
     }
@@ -777,7 +812,7 @@ const TrackingPanel = ({ isOpen, onClose, onMinimizedChange, onActivate, onEditT
                       {/* Status Indicator */}
                       <div
                         className={`status-indicator ${taskStatusClassName}`}
-                        title={task.status.replace(/[_]/g, ' ').toUpperCase()}
+                        title={formatTaskStatus(task.status).toUpperCase()}
                       />
 
                       {/* Task Info */}

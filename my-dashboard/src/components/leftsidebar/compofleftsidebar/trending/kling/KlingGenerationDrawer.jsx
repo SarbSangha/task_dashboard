@@ -8,6 +8,7 @@ import { getGenerationMediaKind, formatGenerationDate } from './klingMedia';
 import KlingTagInput from './KlingTagInput';
 import './KlingGenerationDrawer.css';
 
+import { safeHref } from '../../../../../utils/safeUrl';
 export default function KlingGenerationDrawer({
   generation,
   onClose,
@@ -34,8 +35,13 @@ export default function KlingGenerationDrawer({
   const [collectionActionPending, setCollectionActionPending] = useState(false);
   const [collectionMessage, setCollectionMessage] = useState('');
 
+  // Round 9 (BUG-F4-08): the same generation re-sent by the list (e.g. after a
+  // favourite toggle) only updates the favourite flag - replacing the whole object
+  // threw away the fetched detail and any claim / tag change made in the drawer.
   useEffect(() => {
-    setDetail(generation);
+    setDetail((prev) => (prev && generation && prev.id === generation.id
+      ? { ...prev, isFavorite: generation.isFavorite }
+      : generation));
   }, [generation]);
 
   useEffect(() => {
@@ -81,7 +87,9 @@ export default function KlingGenerationDrawer({
     setTagError('');
     try {
       await generationRecordsAPI.addTag(detail.id, tagText);
-      setDetail((prev) => ({ ...prev, tags: [...(prev.tags || []), tagText] }));
+      const nextTags = [...(detail.tags || []), tagText];
+      setDetail((prev) => ({ ...prev, tags: nextTags }));
+      onGenerationUpdated?.({ id: detail.id, tags: nextTags }); // keep the list row in sync
     } catch (error) {
       setTagError(error?.response?.data?.detail || 'Could not add tag.');
     } finally {
@@ -95,7 +103,9 @@ export default function KlingGenerationDrawer({
     setTagError('');
     try {
       await generationRecordsAPI.removeTag(detail.id, tagText);
-      setDetail((prev) => ({ ...prev, tags: (prev.tags || []).filter((existing) => existing !== tagText) }));
+      const nextTags = (detail.tags || []).filter((existing) => existing !== tagText);
+      setDetail((prev) => ({ ...prev, tags: nextTags }));
+      onGenerationUpdated?.({ id: detail.id, tags: nextTags }); // keep the list row in sync
     } catch (error) {
       setTagError(error?.response?.data?.detail || 'Could not remove tag.');
     } finally {
@@ -142,7 +152,10 @@ export default function KlingGenerationDrawer({
     setOwnershipError('');
     try {
       const response = await generationRecordsAPI.claim(detail.id);
-      if (response?.data) setDetail((prev) => ({ ...prev, ...response.data }));
+      if (response?.data) {
+        setDetail((prev) => ({ ...prev, ...response.data }));
+        onGenerationUpdated?.({ ...response.data, id: detail.id }); // keep the list row in sync
+      }
     } catch (error) {
       setOwnershipError(error?.response?.data?.detail || 'Could not claim this generation.');
     } finally {
@@ -156,7 +169,10 @@ export default function KlingGenerationDrawer({
     setOwnershipError('');
     try {
       const response = await generationRecordsAPI.revokeClaim(detail.id);
-      if (response?.data) setDetail((prev) => ({ ...prev, ...response.data }));
+      if (response?.data) {
+        setDetail((prev) => ({ ...prev, ...response.data }));
+        onGenerationUpdated?.({ ...response.data, id: detail.id }); // keep the list row in sync
+      }
     } catch (error) {
       setOwnershipError(error?.response?.data?.detail || 'Could not revoke this claim.');
     } finally {
@@ -259,12 +275,12 @@ export default function KlingGenerationDrawer({
 
           <div className="kling-drawer-actions">
             {detail.canonicalAssetUrl && (
-              <a href={detail.canonicalAssetUrl} target="_blank" rel="noreferrer" className="kling-drawer-action-btn">
+              <a href={safeHref(detail.canonicalAssetUrl)} target="_blank" rel="noreferrer" className="kling-drawer-action-btn">
                 Open Original
               </a>
             )}
             {canDownload && detail.canonicalAssetUrl && (
-              <a href={detail.canonicalAssetUrl} download className="kling-drawer-action-btn">
+              <a href={safeHref(detail.canonicalAssetUrl)} download className="kling-drawer-action-btn">
                 Download
               </a>
             )}

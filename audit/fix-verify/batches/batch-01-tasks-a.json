@@ -1,0 +1,198 @@
+[
+  {
+    "id": "BUG-003",
+    "severity": "high",
+    "category": "performance",
+    "component": "Tasks API",
+    "title": "23 async def task handlers run synchronous SQLAlchemy work on the event loop",
+    "file": "backend/routers/tasks_router.py",
+    "line": 3991,
+    "locations": [
+      "backend/routers/tasks_router.py:5788 mark_task_seen",
+      "backend/routers/tasks_router.py:5949 assign_task_members",
+      "backend/routers/tasks_router.py:6071 submit_task",
+      "backend/routers/tasks_router.py:6262 start_task_work",
+      "backend/routers/tasks_router.py:6340 approve_task",
+      "backend/routers/tasks_router.py:6901 forward_task",
+      "backend/routers/tasks_router.py:7012 revoke_task",
+      "backend/routers/tasks_router.py:7101 hold_task",
+      "backend/routers/tasks_router.py:7261 edit_task_details",
+      "backend/routers/tasks_router.py:7713 edit_task_result",
+      "backend/routers/tasks_router.py:4926-5010 stage endpoints",
+      "backend/routers/it_tools_router.py:4366",
+      "backend/routers/it_tools_router.py:4326",
+      "backend/routers/auth_router.py:980",
+      "backend/providers/claude_code/router.py:199",
+      "backend/routers/sheet_activity_router.py:67",
+      "backend/providers/cursor/router.py:354",
+      "backend/routers/extension_release_router.py:209",
+      "backend/routers/notification_sounds_router.py:171"
+    ],
+    "evidence": "async def create_task(task_data, db: Session = Depends(get_operational_db), ...):\n    existing = db.query(Task).filter(...).first()   # sync I/O on loop\n    db.commit()\n    await invalidate_task_lane_b_cache()\n    db.refresh(new_task)   # fresh checkout on the loop after commit",
+    "trigger": "Any task create/submit/approve/open (mark-seen runs on every task open). Each handler issues 10-50 blocking round-trips to hosted Postgres; post-commit reads (db.refresh, serialize_task) need a new connection checkout on the loop thread, which blocks up to DB_POOL_TIMEOUT (5s) or the NullPool limiter's semaphore.acquire(timeout=5) when busy.",
+    "impact": "Invariant 'the event loop never blocks' is broken on the hottest write paths: websockets, health checks, cache reads and dependency teardown in the worker all stall. Sync handlers return their connection only when the loop schedules their dependency exit, so a pool wait on the loop holds up the releases it waits for - brief saturation becomes 5s worker-wide freezes then SQLAlchemyPoolTimeout/ConnectionPoolSaturatedError 503s (the incidents main.py's 503 handlers were added for). Sync create_notification calls from threadpool handlers also wait up to 5s each on result_future while the loop is blocked.",
+    "fix": "Make these handlers plain def (threadpool) and invalidate cache via anyio.from_thread.run(invalidate_task_lane_b_cache) or BackgroundTasks; or keep async and wrap the DB body in await run_in_threadpool(_approve_task_sync, ...). Systemic: a test that fails if any async def route takes a Session dependency.\n\nCorrection from verification: Converting to plain def is safe only if the awaits inside these handlers (invalidate_task_lane_b_cache, notification enqueue) are moved to anyio.from_thread.run or BackgroundTasks. Check each handler for other awaits before flipping it.",
+    "fix_note": "20 task handlers are plain def (threadpool) with cache invalidation via _await_from_thread; OTP/auth-link, Cursor CSV, release publish and sound upload DB work moved to run_in_threadpool. Guard test no_event_loop_db_smoke.py fails on any new async route doing DB work on the loop (it flags all 20 originals)."
+  },
+  {
+    "id": "BUG-004",
+    "severity": "medium",
+    "category": "bug",
+    "component": "Tasks API",
+    "title": "Lost updates on Task.metadata_json: concurrent approvals and worker submissions overwrite each other (no row lock)",
+    "file": "backend/routers/tasks_router.py",
+    "line": 2016,
+    "locations": [
+      "backend/routers/tasks_router.py:6388-6391 approve_task vote path",
+      "backend/routers/tasks_router.py:2151-2189 _record_task_worker_submission",
+      "backend/routers/tasks_router.py:6135-6148 submit_task ALL mode",
+      "backend/routers/tasks_router.py:4590-4598 stage all-mode approval",
+      "backend/routers/tasks_router.py:7135 hold_task",
+      "backend/routers/tasks_router.py:6686 only with_for_update in the file"
+    ],
+    "evidence": "def _record_task_approval_vote(task, user_id):\n    meta = dict(task.metadata_json or {})\n    votes = _task_approval_votes(task)\n    votes.add(int(user_id))\n    meta[TASK_APPROVAL_VOTES_META_KEY] = sorted(votes)\n    task.metadata_json = meta",
+    "trigger": "approval_mode 'all' with approvers A and B; both click Approve within ~100ms. Each reads votes={creator}, adds itself, writes the whole JSON; last commit wins, one vote lost, both told 'awaiting other approvers'. Same for two assignees submitting in submission_mode 'all' (one submission vanishes, task waits forever), stage all-mode approvals (each sees the other's approved_at as NULL, stage stays SUBMITTED), and hold vs approve.",
+    "impact": "Invariant 'every recorded vote/submission persists' violated; tasks stick in submitted/worker_submission_pending while history says the vote was recorded.",
+    "fix": "Load the task with .with_for_update() in every mutating handler (one _load_task_for_update helper), or add version_id_col on Task (task_version exists) and retry on StaleDataError. Longer term: votes/submissions as rows with unique (task_id,user_id).\n\nCorrection from verification: SELECT ... FOR UPDATE inside these async handlers would hold a row lock while the event loop is blocked (BUG-003). Fix BUG-003 first, or use version_id_col on task_version with retry.",
+    "fix_note": "15 mutating task handlers load the task with SELECT ... FOR UPDATE (safe now that they run in the threadpool). Test: round3_fixes_smoke.py"
+  },
+  {
+    "id": "BUG-016",
+    "severity": "medium",
+    "category": "bug",
+    "component": "Tasks API",
+    "title": "Plain tasks completed via approve_task never get completed_at, so completion reports undercount",
+    "file": "backend/routers/tasks_router.py",
+    "line": 6421,
+    "locations": [
+      "backend/routers/tasks_router.py:6426",
+      "backend/routers/tasks_router.py:6469",
+      "backend/routers/reports_router.py:517-524",
+      "backend/routers/reports_router.py:5143-5148",
+      "backend/routers/task_report_router.py:71-78 (coalesce workaround)"
+    ],
+    "evidence": "task.status = TaskStatus.COMPLETED\ntask.workflow_stage = \"approver_approved\"\ntask.task_edit_locked = True\ntask.result_edit_locked = True   # completed_at never set",
+    "trigger": "Creator or designated approver approves any non-workflow task. Only workflow tasks set completed_at (_sync_task_workflow_summary:1559).",
+    "impact": "Invariant 'status=completed implies completed_at' broken for every plain task; reports_router tasks_completed, the daily completion series and estimation accuracy filter on completed_at IS NOT NULL and silently omit them.",
+    "fix": "When setting COMPLETED in approve_task: task.completed_at = task.completed_at or datetime.utcnow(); clear it when the task leaves completed. One-off backfill from task_status_history.",
+    "fix_note": "Model listener stamps completed_at whenever a task becomes COMPLETED (every path)."
+  },
+  {
+    "id": "BUG-017",
+    "severity": "medium",
+    "category": "bug",
+    "component": "Tasks API",
+    "title": "assign/forward have no source-state guard: completed or revoked (cancelled) tasks can be reopened",
+    "file": "backend/routers/tasks_router.py",
+    "line": 6989,
+    "locations": [
+      "backend/routers/tasks_router.py:6917 forward permission: any hod/spoc role, any department, any status",
+      "backend/routers/tasks_router.py:6039-6041 assign sets ASSIGNED from any status",
+      "backend/state_machines/catalog.py:26-52 (cancelled declared terminal; observer only logs)"
+    ],
+    "evidence": "if not (\"super_admin\" in roles or \"hod\" in roles or \"spoc\" in roles or (is_assignee and task.status == TaskStatus.APPROVED)):\n    raise HTTPException(403)\n...\ntask.status = TaskStatus.FORWARDED",
+    "trigger": "Creator revokes a task (CANCELLED). Any user with the spoc or hod role in any department POSTs /api/tasks/{id}/actions/forward: status becomes FORWARDED, notifications go out, the task is back in inboxes. Same for COMPLETED; HOD assign on a COMPLETED task resets it to ASSIGNED and leaves old assignees active.",
+    "impact": "Terminal states are not terminal; completed work reappears and counts shift; a SPOC from an unrelated department can redirect another department's task.",
+    "fix": "In forward_task and assign_task_members: if task.status in TASK_TERMINAL_STATUSES | {TaskStatus.COMPLETED}: raise 400. Scope hod/spoc forwarding to current_user.department == task.to_department. Then enable STATE_MACHINE_ENFORCE=task in staging.",
+    "fix_note": "assign / forward refuse completed, cancelled or rejected tasks."
+  },
+  {
+    "id": "BUG-018",
+    "severity": "medium",
+    "category": "bug",
+    "component": "Tasks API",
+    "title": "Realtime notifications are sent before the transaction commits",
+    "file": "backend/routers/tasks_router.py",
+    "line": 1849,
+    "locations": [
+      "backend/routers/tasks_router.py:4265-4346 create_task",
+      "backend/routers/tasks_router.py:6486-6496 approve_task",
+      "backend/routers/tasks_router.py:4359-4361 rollback after notifications already sent"
+    ],
+    "evidence": "db.add(TaskNotification(...))\n...\nnotification_dispatcher.enqueue(user_id, {...})   # before db.commit() in every caller",
+    "trigger": "create_task enqueues task_received and keeps flushing; if the commit fails (task_number unique race, deadlock, pool saturation) it rolls back and returns 400, but recipients already got a socket event and web push for a task that does not exist. On success the client refetches the inbox on the socket event before the commit lands, gets stale data and does not refetch again.",
+    "impact": "Phantom notifications and stale inbox views; invariant 'notify only about committed state' broken.",
+    "fix": "Buffer payloads on the session (db.info.setdefault('pending_notifications', [])) and dispatch them from an after_commit session event, clearing on after_rollback. One change in create_notification fixes every caller.",
+    "fix_note": "Task realtime notifications are sent only after the commit; a rollback drops them."
+  },
+  {
+    "id": "BUG-020",
+    "severity": "low",
+    "category": "bug",
+    "component": "Tasks API",
+    "title": "Draft task-number sequence is read-modify-write without a lock; concurrent saves collide",
+    "file": "backend/task_helpers.py",
+    "line": 189,
+    "locations": [
+      "backend/routers/drafts_router.py:167",
+      "backend/routers/drafts_router.py:224-227 returns 400 with raw str(exc)",
+      "backend/routers/tasks_router.py:4046-4050 same check-then-insert for create_task task_number"
+    ],
+    "evidence": "seq = db.query(IdSequence).filter(IdSequence.sequence_key == key).first()\n...\ntask_number = f\"{seq.prefix}-{year}-{seq.next_value:05d}\"\nseq.next_value += 1",
+    "trigger": "Two users (or a double click) save drafts at once: both read next_value=N and build TASK-2026-0000N; the second commit violates tasks.task_number UNIQUE and the user gets HTTP 400 with the SQL error text. On Jan 1 both may also insert the IdSequence row.",
+    "impact": "Intermittent draft-save failures that leak DB error text; one increment lost.",
+    "fix": "Atomic increment: UPDATE id_sequences SET next_value = next_value + 1 WHERE sequence_key=:k RETURNING next_value - 1, seeded with INSERT ... ON CONFLICT DO NOTHING; or a Postgres SEQUENCE. In create_task retry on IntegrityError instead of pre-checking.\n\nCorrection from verification: Also stop returning raw str(exc) in drafts_router (a low information leak).",
+    "fix_note": "Round 5: generate_task_number locks the sequence row (FOR UPDATE); first-of-year row created in a savepoint with IntegrityError retry."
+  },
+  {
+    "id": "BUG-028",
+    "severity": "low",
+    "category": "bug",
+    "component": "Tasks API",
+    "title": "create_task can return 400 after the task is already committed, and there is no idempotency key, so a retry creates a duplicate",
+    "file": "backend/routers/tasks_router.py",
+    "line": 4346,
+    "locations": [
+      "backend/routers/tasks_router.py:4346-4354",
+      "backend/routers/tasks_router.py:4356-4361",
+      "backend/routers/tasks_router.py:4040-4050 (an auto-generated number gets a suffix instead of being rejected)"
+    ],
+    "evidence": "db.commit()\nawait invalidate_task_lane_b_cache()\ndb.refresh(new_task)\nreturn {..., 'data': serialize_task(new_task, db, current_user)}\nexcept Exception as exc:\n    db.rollback()\n    raise HTTPException(status_code=400, detail=str(exc))",
+    "trigger": "Under pool pressure (DB_POOL_TIMEOUT=5), the refresh or serialize queries after the commit time out. The handler returns 400 with raw SQLAlchemy text, although the task and its notifications are already committed and pushed. The user clicks Create again and gets a second task with a suffixed number.",
+    "impact": "Breaks the invariant that a failed response means nothing happened: duplicate tasks and notifications, and internal error text shown to users.",
+    "fix": "Accept an optional Idempotency-Key, stored unique on Task, and return the existing task on replay. Keep the post-commit work out of the except-to-400 mapping, and return a generic error message.",
+    "fix_note": "Round 5: create_task post-commit steps wrapped; a committed task always returns success."
+  },
+  {
+    "id": "CHK-001",
+    "severity": "high",
+    "category": "reliability",
+    "component": "Tasks API",
+    "title": "Auth dependencies in tasks/approvals/drafts/archive/activity swallow every exception into 401, and the SPA logs users out on any 401: DB/Redis overload becomes a mass-logout + login stampede",
+    "file": "backend/routers/tasks_router.py",
+    "line": 1750,
+    "locations": [
+      "backend/routers/tasks_router.py:1750",
+      "backend/routers/approvals.py:16",
+      "backend/routers/drafts_router.py:138",
+      "backend/routers/archive_router.py:17",
+      "backend/routers/activity_router.py:139",
+      "my-dashboard/src/services/api.js:411"
+    ],
+    "evidence": "try:\n    return resolve_session_user(resolved_session_id, db, raise_on_missing=False)\nexcept Exception:   # approvals/drafts/archive use bare except:\n    return None\n# api.js: if (status === 401) { clearStoredSessionToken(); window.location.href = '/login'; }",
+    "trigger": "Connection limiter/QueuePool times out (ConnectionPoolSaturatedError / sqlalchemy TimeoutError, which main.py maps to 503 elsewhere) or the auth Redis client is in its 30 s disabled cooldown (RuntimeError) during a burst, e.g. after a deploy when every tab reconnects and refetches.",
+    "impact": "Saturates: DB connections (25/worker), then login. Breaks at: the first pool-timeout burst (~50+ concurrent DB-bound requests per worker). Because: the 73 endpoints using these dependencies turn a transient 503 into 'Not authenticated'; the SPA deletes the stored token and sends every open tab to /login, then all users log in again (bcrypt + DB + Redis rate limit), so the overload keeps itself going. These copies also skip the session_fingerprint device check that auth_router/permissions.get_current_user enforce.",
+    "fix": "Delete the 5 copies and import one get_optional_user from utils/permissions.py that only maps HTTPException(401) to None, re-raises everything else (pool/Redis errors reach the existing 503 handlers) and passes session_fingerprint. In api.js, only clear the token for the auth reasons ('Session expired', 'Invalid session', 'Session revoked', 'Not authenticated'), never on 503.\n\nCorrection from verification: Also note that clearStoredSessionToken does not clear the HttpOnly cookie, so /login may bounce straight back via /api/auth/me while the DB is still down. Make the interceptor ignore 401s whose detail is not one of the auth reasons, and return 503 from the shared dependency.",
+    "fix_note": "One shared get_optional_session_user (utils/session_user.py) for tasks/drafts/archive/activity: only a real 401 means 'no user', pool/Redis errors reach the 503 handlers; the dashboard confirms with /api/auth/me before logging out. Test: round3_fixes_smoke.py"
+  },
+  {
+    "id": "MNT-004",
+    "severity": "low",
+    "category": "maintainability",
+    "component": "Tasks API",
+    "title": "Task handlers turn every exception into HTTP 400 with the raw exception text",
+    "file": "backend/routers/tasks_router.py",
+    "line": 4359,
+    "locations": [
+      "backend/routers/tasks_router.py:6092-6094",
+      "backend/routers/tasks_router.py:6283-6285",
+      "backend/routers/tasks_router.py:6371-6373",
+      "backend/routers/drafts_router.py:224-227"
+    ],
+    "evidence": "except Exception as exc:\n    db.rollback()\n    raise HTTPException(status_code=400, detail=str(exc))",
+    "trigger": "Pool saturation (ConnectionPoolSaturatedError or TimeoutError) or an IntegrityError inside create_task or a workflow action.",
+    "impact": "Transient capacity errors look like client errors (no Retry-After; the 503 handlers in main.py are bypassed), and SQL/constraint text reaches the browser.",
+    "fix": "Catch only domain errors; let SQLAlchemyError and ConnectionPoolSaturatedError reach the global handlers; map IntegrityError to 409 with a fixed message.",
+    "fix_note": "Round 5: _raise_task_error - IntegrityError 409 fixed text, ValueError 400, rest to global handlers."
+  }
+]

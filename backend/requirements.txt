@@ -3,7 +3,6 @@ uvicorn[standard]>=0.30.0,<1.0.0
 sqlalchemy>=2.0.30,<3.0.0
 passlib==1.7.4
 bcrypt==4.0.1
-python-jose[cryptography]==3.3.0
 cryptography>=42.0.0,<47.0.0
 python-multipart>=0.0.9,<1.0.0
 itsdangerous>=2.1.2,<3.0.0
@@ -14,6 +13,7 @@ boto3>=1.35.0,<2.0.0
 redis>=5.0.0,<6.0.0
 aiocache>=0.12.0,<1.0.0
 httpx>=0.27.0,<1.0.0
+socksio>=1.0.0,<2.0.0  # SOCKS support for TELEGRAM_PROXY (e.g. Cloudflare WARP proxy mode)
 pywebpush>=2.0.3,<3.0.0
 Pillow>=10.4.0,<12.0.0
 # System dependency for video thumbnails: ffmpeg must be installed and available on PATH.

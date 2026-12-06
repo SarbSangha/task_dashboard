@@ -18,6 +18,7 @@ helpers are re-exported here for existing callers.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from typing import Optional
 
@@ -46,7 +47,9 @@ def _credits(hundredths) -> Optional[float]:
         value = float(hundredths)
     except (TypeError, ValueError):
         return None
-    return round(value / 100.0, 2) if value >= 0 else None
+    # Round 9 (BUG-B3-05, verifier): 'Infinity' / 'nan' are not credits (Postgres JSON
+    # rejects Infinity - the balance push was a 500).
+    return round(value / 100.0, 2) if math.isfinite(value) and value >= 0 else None
 
 
 def _when(epoch_ms) -> Optional[datetime]:
@@ -54,9 +57,12 @@ def _when(epoch_ms) -> Optional[datetime]:
         value = float(epoch_ms)
     except (TypeError, ValueError):
         return None
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         return None
-    moment = datetime.utcfromtimestamp(value / 1000.0)
+    try:
+        moment = datetime.utcfromtimestamp(value / 1000.0)
+    except (OverflowError, OSError, ValueError):  # 1e20 ms and similar (was a 500)
+        return None
     return moment if datetime(2015, 1, 1) <= moment <= datetime(2100, 1, 1) else None
 
 
@@ -110,7 +116,7 @@ def parse_kling_points(data) -> Optional[dict]:
             continue
         try:
             left = int(ticket.get("balance") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):  # 1e999 / Infinity (verifier r1, 2026-11-30)
             continue
         if left <= 0:
             continue

@@ -172,9 +172,11 @@ cmd(INSTALL_C)
 check(datetime.utcnow() - last_seen(INSTALL_C) < timedelta(minutes=1),
       "the 2-minute poll marks the browser as seen (admins can tell a live browser from a switched-off one)")
 (Path(RELEASE) / "version.json").write_text(json.dumps({"version": "0.1.91"}), encoding="utf-8")   # rolled back
+R._clear_command_cache()  # round 10 (CHK-003): the publish routes do this; the files were edited directly here
 check(cmd(INSTALL_C)["forceUpdate"] is False,
       "after a rollback below the forced version, the browser is not pushed to a version the server no longer offers")
 (Path(RELEASE) / "version.json").write_text(json.dumps({"version": "0.1.92"}), encoding="utf-8")
+R._clear_command_cache()
 check(cmd(INSTALL_C)["forceUpdate"] is True, "...and the force applies again once that version is offered again")
 client.post("/api/extension-release/installs/command/status", json={"install_id": INSTALL_C, "state": "waiting_user", "message": "needs a click"})
 who["id"] = IDS["bob"]

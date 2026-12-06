@@ -10,6 +10,7 @@ import {
 } from './chatgptCaptureUtils';
 import './ConversationInsightsPanel.css';
 
+import { safeHref } from '../../../../../../utils/safeUrl';
 /**
  * Right-hand column of ChatGptConversationDetailDrawer: everything about the
  * conversation that isn't the transcript itself.
@@ -236,7 +237,7 @@ export default function ConversationInsightsPanel({ conversationId, header, deta
 
         <div className="cip-actions">
           {conversationUrl && (
-            <a className="cip-btn cip-btn-primary" href={conversationUrl} target="_blank" rel="noreferrer noopener">
+            <a className="cip-btn cip-btn-primary" href={safeHref(conversationUrl)} target="_blank" rel="noreferrer noopener">
               <Icon name="external" size={15} />
               Open in ChatGPT
             </a>
@@ -347,7 +348,7 @@ export default function ConversationInsightsPanel({ conversationId, header, deta
           </span>
         </button>
         {conversationUrl && (
-          <a className="cip-url" href={conversationUrl} target="_blank" rel="noreferrer noopener" title={conversationUrl}>
+          <a className="cip-url" href={safeHref(conversationUrl)} target="_blank" rel="noreferrer noopener" title={conversationUrl}>
             {conversationUrl.replace(/^https:\/\//, '')}
           </a>
         )}

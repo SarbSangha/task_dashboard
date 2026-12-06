@@ -47,6 +47,8 @@ from urllib.parse import parse_qs, urlparse
 
 from sqlalchemy.orm import Session
 
+from providers.normalize_retry import normalize_with_race_retry
+from providers.safe_values import finite_int  # round 11 (BUG-R11-B4-03)
 from providers.epidemicsound.constants import (
     ADAPTATION_CREDITS_FLAT_RATE,
     ADAPTATION_STATUS_COMPLETED,
@@ -62,6 +64,12 @@ _TITLE_SUFFIX = " - epidemic sound"
 _TITLE_PREFIX = "es_"
 
 
+
+def _already_projected(db: Session, model, event):
+    """The row an earlier run already projected from this capture event (round 11, BUG-R11-B4-07)."""
+    return (db.query(model).filter(model.source_capture_event_id == event.id)
+            .order_by(model.id.asc()).first())
+
 def _s(value: Any, max_length: Optional[int] = None) -> Optional[str]:
     if value is None:
         return None
@@ -72,10 +80,7 @@ def _s(value: Any, max_length: Optional[int] = None) -> Optional[str]:
 
 
 def _i(value: Any) -> Optional[int]:
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    return finite_int(value)  # round 11 (BUG-R11-B4-03): int(inf) raised OverflowError
 
 
 def _b(value: Any) -> Optional[bool]:
@@ -158,6 +163,11 @@ def _normalize_download_click_event(db: Session, event: EpidemicCaptureEvent) ->
     ticket system every other capture in this codebase trusts) is always
     trustworthy here - same reasoning as Envato's
     _normalize_download_click_event."""
+    # Round 11 (BUG-R11-B4-07): one row per capture event - a replay (backfill_all, the retry
+    # sweep) returns the row already projected instead of inserting a duplicate.
+    existing = _already_projected(db, EpidemicDownload, event)
+    if existing is not None:
+        return existing
     payload = event.payload_json or {}
     asset_url = _s(payload.get("assetUrl"))
     row = EpidemicDownload(
@@ -351,13 +361,11 @@ def normalize_capture_events_batch(db: Session, events: list[EpidemicCaptureEven
         return stats
     pending_since_commit = 0
     for event in events:
-        savepoint = db.begin_nested()
         try:
-            normalized = normalize_capture_event(db, event)
-            savepoint.commit()
+            # BUG-014 (round 10): one retry after a lost insert race (providers/normalize_retry.py).
+            normalized = normalize_with_race_retry(db, normalize_capture_event, event)
             stats["normalized" if normalized is not None else "skipped"] += 1
         except Exception:
-            savepoint.rollback()
             stats["errors"] += 1
             logger.exception(
                 "epidemicsound normalization failed for capture_event_id=%s - skipped this cycle",

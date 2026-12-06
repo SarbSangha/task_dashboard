@@ -7,7 +7,7 @@ from datetime import datetime
 class UserCreate(BaseModel):
     email: EmailStr
     name: str
-    password: str = Field(..., min_length=6)
+    password: str = Field(..., min_length=8)  # round 9 (SEC-B1-07): one policy - 8
     position: Optional[str] = None
     department: Optional[str] = None
 
@@ -42,7 +42,7 @@ class UserResponse(BaseModel):
 
 class PasswordUpdate(BaseModel):
     current_password: str
-    new_password: str = Field(..., min_length=6)
+    new_password: str = Field(..., min_length=8)  # round 9 (SEC-B1-07)
 
 
 class MessageResponse(BaseModel):
@@ -55,7 +55,7 @@ class ForgotPasswordRequest(BaseModel):
 
 class ResetPasswordRequest(BaseModel):
     token: str
-    new_password: str = Field(..., min_length=6)
+    new_password: str = Field(..., min_length=8)  # round 9 (SEC-B1-07)
 
 
 class AvatarUpload(BaseModel):

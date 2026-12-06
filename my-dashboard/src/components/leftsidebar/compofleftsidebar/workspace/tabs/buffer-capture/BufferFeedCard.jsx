@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { useNearViewport } from '../../../../../../hooks/useNearViewport';
-import { buildFileDownloadUrl, buildFileOpenUrl, buildFileThumbnailUrl, openUrlInNewTab } from '../../../../../../utils/fileLinks';
+import { buildFileDownloadUrl, buildFileOpenUrl, buildFileThumbnailUrl, openUrlInNewTab, retryThumbnailOnError } from '../../../../../../utils/fileLinks';
 import { formatRelativeTime, getKindMeta, getMediaTypeMeta, providerLabel, truncate } from './bufferCaptureUtils';
 import BufferDownloadGateModal from './BufferDownloadGateModal';
+import { safeHref } from '../../../../../../utils/safeUrl';
 
 // Same line-icon language as common/WindowControls.jsx (16x16 viewBox,
 // stroke="currentColor") rather than emoji - keeps the card's action row
@@ -146,6 +147,7 @@ const BufferCardPreview = React.memo(function BufferCardPreview({ item }) {
           loading="lazy"
           decoding="async"
           {...{ fetchpriority: 'low' }}
+          onError={retryThumbnailOnError}
         />
       ) : (
         <div className="kling-card-fallback">Image Preview</div>
@@ -171,7 +173,7 @@ export const BufferFeedCard = React.memo(function BufferFeedCard({ item, onDelet
   // it for real use.
   const viewAsset = () => {
     if (item.mediaType === 'audio' || item.mediaType === 'video') return; // handled by the inline player itself
-    const openUrl = buildFileOpenUrl({ url: item.assetUrl, path: item.filePath }) || item.assetUrl;
+    const openUrl = safeHref(buildFileOpenUrl({ url: item.assetUrl, path: item.filePath }) || item.assetUrl);
     if (openUrl) {
       window.open(openUrl, '_blank', 'noopener,noreferrer');
     }

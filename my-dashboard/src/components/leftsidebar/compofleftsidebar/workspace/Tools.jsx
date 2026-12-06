@@ -4,6 +4,37 @@ import { isDisabledUser, pickerUsers, selectAllIds } from './toolAssignmentUsers
 import DirectSigninPanel from './DirectSigninPanel';
 import './Tools.css';
 
+import { safeHref } from '../../../../utils/safeUrl';
+import { normalizeToolSlug } from './toolSlug';
+import {
+  formatUsageNumber,
+  formatUsageDate,
+  formatUsageDateTime,
+  toUsageDateKey,
+  formatUsageCredentialTitle,
+  resolveCurrentCreditsValue,
+  getUsageTimestamp,
+  getUsageUserLabel,
+  getUsageUserKey,
+  getUsageCredentialKey,
+  isKlingUsageTool,
+  normalizeUsageCredentialLabel,
+  resolveUsageCredentialLabel,
+  hasDisplayableUsageCredential,
+  getUsageEventPrompt,
+  getUsageEventSettings,
+  getUsageEventMediaAssets,
+  formatUsageAssetLabel,
+  downloadBlobResponse,
+  compareUsageAggregateTotals,
+  buildUsageCharts,
+} from './usageHelpers'; // MNT-005 (round 10)
+import {
+  UsageCreditsLineChart,
+  UsageCreditsBarChart,
+  UsageDailyBarChart,
+  UsageSingleDayUserBarChart,
+} from './UsageCharts'; // MNT-005 (round 10)
 const EXTENSION_LAUNCH_EVENT = 'rmw:tool-hub-extension-launch';
 const EXTENSION_LAUNCH_STORED_EVENT = 'rmw:tool-hub-extension-launch-stored';
 const EXTENSION_LAUNCH_MESSAGE_TYPE = 'RMW_TOOL_HUB_EXTENSION_LAUNCH';
@@ -146,16 +177,6 @@ const EMPTY_MAILBOX_META = {
 const updateToolFormField = (setToolForm, setError, key, value) => {
   setToolForm((current) => ({ ...current, [key]: value }));
   setError('');
-};
-
-const normalizeToolSlug = (value) => {
-  const normalized = `${value || ''}`.trim().toLowerCase();
-  const slugified = normalized.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-  if (slugified === 'chat-gpt') return 'chatgpt';
-  if (['enhencor', 'enhencer', 'enhancer'].includes(slugified)) return 'enhancor';
-  if (['eleven-labs', 'eleven-lab'].includes(slugified)) return 'elevenlabs';
-  if (slugified === 'pintrest') return 'pinterest';
-  return slugified;
 };
 
 const supportsSharedCompanyCredentialAssignments = (value) => {
@@ -312,13 +333,36 @@ const getSharedCredentialLabels = (toolValue) => {
   };
 };
 
+// Round 11 (BUG-R11-F2-05): resolves true / false, never rejects. writeText rejects when the
+// page isn't focused (the launched tool tab just took focus) or the permission is denied, and
+// navigator.clipboard is missing on plain http - the old version failed silently (or with an
+// unhandled rejection) and the user pasted whatever the clipboard held before.
 const copyToClipboard = async (value) => {
   if (!value) return false;
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(value);
-    return true;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // fall back below
   }
-  return false;
+  try {
+    const area = document.createElement('textarea');
+    area.value = value;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    area.style.pointerEvents = 'none';
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    area.value = '';
+    area.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
 };
 
 const waitForExtensionLaunchStored = (toolSlug) => new Promise((resolve) => {
@@ -446,12 +490,9 @@ const buildExtensionLaunchUrl = (launchUrl, extensionTicket, toolSlug, usageTrac
   try {
     const url = new URL(launchUrl, window.location.origin);
     const normalizedToolSlug = normalizeToolSlug(toolSlug);
-    if (extensionTicket) {
-      url.searchParams.set('rmw_extension_ticket', extensionTicket);
-    }
-    if (usageTrackingTicket) {
-      url.searchParams.set('rmw_usage_ticket', usageTrackingTicket);
-    }
+    // SEC-057 (round 10): the tickets go only in the #fragment below - in the query
+    // string the third-party tool's servers received (and logged) them. The extension's
+    // content scripts read the fragment; the tool slug (not secret) stays in the query.
     if (normalizedToolSlug) {
       url.searchParams.set('rmw_tool_slug', normalizedToolSlug);
     }
@@ -477,705 +518,6 @@ const resolveExtensionLaunchUrl = (launchUrl, extensionTicket, toolSlug, usageTr
   const nextLaunchUrl = normalizedSlug === 'flow' ? FLOW_DIRECT_ROUTE_URL : launchUrl;
   return buildExtensionLaunchUrl(nextLaunchUrl, extensionTicket, normalizedSlug, usageTrackingTicket);
 };
-
-const formatUsageNumber = (value) => {
-  const numericValue = Number(value || 0);
-  return Number.isFinite(numericValue) ? numericValue.toFixed(numericValue % 1 === 0 ? 0 : 2) : '0';
-};
-
-const formatUsageDate = (value) => {
-  if (!value) return 'N/A';
-  const normalizedValue = `${value}`;
-  const dateOnlyMatch = normalizedValue.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  const parsed = dateOnlyMatch
-    ? new Date(Number(dateOnlyMatch[1]), Number(dateOnlyMatch[2]) - 1, Number(dateOnlyMatch[3]), 12, 0, 0, 0)
-    : new Date(value);
-  if (Number.isNaN(parsed.getTime())) return value;
-  return parsed.toLocaleDateString();
-};
-
-const formatUsageDateTime = (value) => {
-  if (!value) return 'N/A';
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return value;
-  return parsed.toLocaleString([], {
-    year: 'numeric',
-    month: 'numeric',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
-};
-
-const parseUsageDateValue = (value) => {
-  if (!value) return null;
-  const normalizedValue = `${value}`;
-  const dateOnlyMatch = normalizedValue.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  const parsed = dateOnlyMatch
-    ? new Date(Number(dateOnlyMatch[1]), Number(dateOnlyMatch[2]) - 1, Number(dateOnlyMatch[3]), 12, 0, 0, 0)
-    : new Date(value);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return parsed;
-};
-
-const toUsageDateKey = (value) => {
-  const parsed = parseUsageDateValue(value);
-  if (!parsed) return '';
-  const year = parsed.getFullYear();
-  const month = `${parsed.getMonth() + 1}`.padStart(2, '0');
-  const day = `${parsed.getDate()}`.padStart(2, '0');
-  return `${year}-${month}-${day}`;
-};
-
-const formatUsageShortDate = (value) => {
-  const parsed = parseUsageDateValue(value);
-  if (!parsed) return formatUsageDate(value);
-  return parsed.toLocaleDateString([], {
-    month: 'short',
-    day: 'numeric',
-  });
-};
-
-const getUsageAxisLabelLines = (value, maxCharsPerLine = 12, maxLines = 2) => {
-  const normalized = `${value || ''}`.trim();
-  if (!normalized) return ['Unknown'];
-
-  const words = normalized.split(/\s+/).filter(Boolean);
-  const lines = [];
-
-  if (words.length > 1) {
-    let currentLine = '';
-    words.forEach((word) => {
-      const candidate = currentLine ? `${currentLine} ${word}` : word;
-      if (candidate.length <= maxCharsPerLine || !currentLine) {
-        currentLine = candidate;
-        return;
-      }
-      lines.push(currentLine);
-      currentLine = word;
-    });
-    if (currentLine) lines.push(currentLine);
-  } else {
-    for (let index = 0; index < normalized.length; index += maxCharsPerLine) {
-      lines.push(normalized.slice(index, index + maxCharsPerLine));
-    }
-  }
-
-  if (lines.length <= maxLines) return lines;
-  const visibleLines = lines.slice(0, maxLines);
-  visibleLines[maxLines - 1] = `${visibleLines[maxLines - 1].slice(0, Math.max(maxCharsPerLine - 1, 1))}…`;
-  return visibleLines;
-};
-
-const getUsageChartAxisMax = (values = [], minimum = 1) => {
-  const rawMax = Math.max(minimum, ...values.map((value) => Number(value || 0)));
-  if (rawMax <= minimum) return minimum;
-
-  const withHeadroom = rawMax * 1.15;
-  const magnitude = 10 ** Math.max(0, Math.floor(Math.log10(withHeadroom)));
-  const normalized = withHeadroom / magnitude;
-
-  let niceNormalized = 1;
-  if (normalized <= 1) niceNormalized = 1;
-  else if (normalized <= 2) niceNormalized = 2;
-  else if (normalized <= 2.5) niceNormalized = 2.5;
-  else if (normalized <= 5) niceNormalized = 5;
-  else niceNormalized = 10;
-
-  return niceNormalized * magnitude;
-};
-
-const getUsageDateRangeKeys = (dateFrom, dateTo) => {
-  const start = parseUsageDateValue(dateFrom);
-  const end = parseUsageDateValue(dateTo);
-  if (!start || !end || start > end) return [];
-
-  const values = [];
-  const cursor = new Date(start);
-  let guard = 0;
-
-  while (cursor <= end && guard < 1100) {
-    values.push(toUsageDateKey(cursor));
-    cursor.setDate(cursor.getDate() + 1);
-    guard += 1;
-  }
-
-  return values;
-};
-
-const formatUsageCredentialTitle = (credentialLabel, credentialId) => {
-  const normalizedLabel = `${credentialLabel || ''}`.trim();
-  const numericCredentialId = Number(credentialId || 0);
-  if (normalizedLabel && numericCredentialId > 0) {
-    return `${normalizedLabel} (Credential #${numericCredentialId})`;
-  }
-  if (normalizedLabel) return normalizedLabel;
-  if (numericCredentialId > 0) return `Credential #${numericCredentialId}`;
-  return 'No credential';
-};
-
-const formatUsageCredentialMeta = (credentialId, credentialScope) => {
-  const numericCredentialId = Number(credentialId || 0);
-  return [
-    numericCredentialId > 0 ? `ID ${numericCredentialId}` : '',
-    `${credentialScope || ''}`.trim(),
-  ].filter(Boolean).join(' · ');
-};
-
-const resolveCurrentCreditsValue = (summary, recentEvents = []) => {
-  if (summary?.currentCredits != null) {
-    return summary.currentCredits;
-  }
-  for (const event of recentEvents) {
-    if (event?.creditsAfter != null) return event.creditsAfter;
-    if (event?.creditsBefore != null) return event.creditsBefore;
-    if (event?.metadata?.currentCredits != null) return event.metadata.currentCredits;
-  }
-  return null;
-};
-
-const getUsageTimestamp = (value) => {
-  if (!value) return 0;
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? 0 : parsed.getTime();
-};
-
-const getUsageUserLabel = (entry) => entry?.userName || entry?.userEmail || `User #${entry?.userId}`;
-
-const getUsageUserKey = (entry) => {
-  const numericUserId = Number(entry?.userId || 0);
-  if (numericUserId > 0) return `user:${numericUserId}`;
-  return `user:${`${entry?.userEmail || entry?.userName || 'unknown'}`.trim().toLowerCase()}`;
-};
-
-const getUsageCredentialKey = (entry) => {
-  const numericCredentialId = Number(entry?.credentialId || 0);
-  if (numericCredentialId > 0) return `credential:${numericCredentialId}`;
-  return `credential:none:${`${entry?.credentialLabel || 'No credential'}`.trim().toLowerCase() || 'no-credential'}`;
-};
-
-const isKlingUsageTool = (tool) => {
-  const normalizedToolSlug = normalizeToolSlug(typeof tool === 'string' ? tool : tool?.slug);
-  return normalizedToolSlug === 'kling' || normalizedToolSlug === 'kling-ai' || normalizedToolSlug === 'klingai';
-};
-
-const normalizeUsageCredentialLabel = (value) => `${value || ''}`.trim().toLowerCase();
-
-const resolveUsageCredentialLabel = (entry, credentialLabelMap) => {
-  const numericCredentialId = Number(entry?.credentialId || 0);
-  const mappedLabel = numericCredentialId > 0 ? `${credentialLabelMap.get(numericCredentialId) || ''}`.trim() : '';
-  if (mappedLabel) return mappedLabel;
-  return `${entry?.credentialLabel || ''}`.trim();
-};
-
-const hasDisplayableUsageCredential = (entry) => {
-  const numericCredentialId = Number(entry?.credentialId || 0);
-  if (numericCredentialId > 0) return true;
-  return Boolean(normalizeUsageCredentialLabel(entry?.credentialLabel));
-};
-
-const getUsageEventMetadata = (event) => (
-  event?.metadata && typeof event.metadata === 'object' ? event.metadata : {}
-);
-
-const getUsageEventPrompt = (event) => (
-  `${event?.promptText || getUsageEventMetadata(event)?.promptCapture?.text || ''}`.trim()
-);
-
-const getUsageEventSettings = (event) => {
-  const metadata = getUsageEventMetadata(event);
-  const settings = metadata.generationSettings && typeof metadata.generationSettings === 'object'
-    ? metadata.generationSettings
-    : {};
-  return [
-    settings.generationMode || metadata.generationMode || event?.metadata?.rawGenerationMode,
-    settings.modelLabel || event?.modelLabel,
-    settings.resolutionLabel || event?.resolutionLabel,
-    settings.durationLabel || event?.durationLabel,
-    settings.aspectRatioLabel || metadata.aspectRatioLabel,
-    settings.outputCount ? `${settings.outputCount} output${Number(settings.outputCount) === 1 ? '' : 's'}` : '',
-    settings.nativeAudio ? 'Native audio' : '',
-    settings.multiShot ? 'Multi-shot' : '',
-  ].filter(Boolean);
-};
-
-const getUsageEventMediaAssets = (event, role) => {
-  const mediaAssets = getUsageEventMetadata(event)?.mediaAssets;
-  if (!Array.isArray(mediaAssets)) return [];
-  const resolveAssetUrl = (asset) => `${
-    asset.permanentUrl
-      || asset.openUrl
-      || asset.downloadUrl
-      || asset.upload?.openUrl
-      || asset.upload?.url
-      || asset.storageUrl
-      || asset.rawUrl
-      || asset.url
-      || ''
-  }`.trim();
-  const normalizedAssets = mediaAssets
-    .filter((asset) => asset && typeof asset === 'object' && resolveAssetUrl(asset))
-    .map((asset) => {
-      const resolvedUrl = resolveAssetUrl(asset);
-      const generatedOriginFrame = /output(?:[_\-.]|%)/i.test(resolvedUrl) && /\.origin(?:[?#]|$)/i.test(resolvedUrl);
-      return {
-        ...asset,
-        url: resolvedUrl,
-        assetRole: generatedOriginFrame ? 'output' : asset.assetRole,
-      };
-    })
-    .filter((asset) => {
-      const assetRole = `${asset.assetRole || ''}`.trim().toLowerCase();
-      if (role === 'input') return assetRole === 'input';
-      if (role === 'output') return assetRole !== 'input';
-      return true;
-    });
-  const stableUrls = new Set(normalizedAssets
-    .filter((asset) => /^https?:\/\//i.test(asset.url))
-    .map((asset) => `${asset.blobUrl || ''}`.trim())
-    .filter(Boolean));
-  const hasAuthoritativeOutput = role === 'output' && normalizedAssets.some((asset) => {
-    const source = `${asset.source || ''}`.trim().toLowerCase();
-    return source && !['dom', 'blob_source'].includes(source) && /^https?:\/\//i.test(asset.url);
-  });
-  return normalizedAssets
-    .filter((asset) => {
-      if (!hasAuthoritativeOutput) return true;
-      const source = `${asset.source || ''}`.trim().toLowerCase();
-      return !['dom', 'blob_source'].includes(source) && !/^blob:/i.test(asset.url);
-    })
-    .filter((asset) => !/^blob:/i.test(asset.url) || !stableUrls.has(`${asset.url || asset.blobUrl || ''}`.trim()))
-    .sort((left, right) => {
-      const score = (asset) => {
-        if (asset.permanentUrl || asset.openUrl || asset.upload?.url || asset.storageUrl) return 0;
-        if (/^https?:\/\//i.test(asset.url) && `${asset.assetType || asset.mimetype || ''}`.toLowerCase().includes('video')) return 1;
-        if (/^https?:\/\//i.test(asset.url)) return 2;
-        return 3;
-      };
-      return score(left) - score(right);
-    });
-};
-
-const formatUsageAssetLabel = (asset, index) => {
-  const type = `${asset?.assetType || asset?.mimetype || ''}`.toLowerCase().includes('video') ? 'Video' : 'Image';
-  const source = `${asset?.source || ''}`.trim();
-  return `${type} ${index + 1}${source ? ` - ${source.replace(/_/g, ' ')}` : ''}`;
-};
-
-const downloadBlobResponse = (response, fallbackFilename) => {
-  const blob = response?.data;
-  if (!blob) return;
-  const disposition = `${response?.headers?.['content-disposition'] || ''}`;
-  const filenameMatch = disposition.match(/filename\*?=(?:UTF-8''|")?([^";]+)/i);
-  const filename = filenameMatch ? decodeURIComponent(filenameMatch[1].replace(/"$/g, '')) : fallbackFilename;
-  const url = window.URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename || fallbackFilename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.URL.revokeObjectURL(url);
-};
-
-const compareUsageAggregateTotals = (left, right) => {
-  if (Number(right?.creditsBurned || 0) !== Number(left?.creditsBurned || 0)) {
-    return Number(right?.creditsBurned || 0) - Number(left?.creditsBurned || 0);
-  }
-  if (Number(right?.expectedCredits || 0) !== Number(left?.expectedCredits || 0)) {
-    return Number(right?.expectedCredits || 0) - Number(left?.expectedCredits || 0);
-  }
-  if (Number(right?.generateClicks || 0) !== Number(left?.generateClicks || 0)) {
-    return Number(right?.generateClicks || 0) - Number(left?.generateClicks || 0);
-  }
-  return getUsageTimestamp(right?.lastEventAt) - getUsageTimestamp(left?.lastEventAt);
-};
-
-const USAGE_USER_CHART_COLORS = [
-  'var(--tools-chart-series-1)',
-  'var(--tools-chart-series-2)',
-  'var(--tools-chart-series-3)',
-  'var(--tools-chart-series-4)',
-  'var(--tools-chart-series-5)',
-  'var(--tools-chart-series-6)',
-  'var(--tools-chart-series-7)',
-];
-
-function UsageCreditsLineChart({ data = [], loading = false }) {
-  if (loading) {
-    return <div className="it-usage-chart-empty">Loading credit trend...</div>;
-  }
-
-  if (!data.length) {
-    return <div className="it-usage-chart-empty">No credit burn found for the selected dates.</div>;
-  }
-
-  const width = 760;
-  const height = 280;
-  const padding = { top: 20, right: 18, bottom: 38, left: 74 };
-  const plotWidth = width - padding.left - padding.right;
-  const plotHeight = height - padding.top - padding.bottom;
-  const hasPositiveValues = data.some((item) => Number(item.creditsBurned || 0) > 0);
-  const maxValue = hasPositiveValues
-    ? getUsageChartAxisMax(data.map((item) => Number(item.creditsBurned || 0)), 1)
-    : 1;
-  const xStep = data.length === 1 ? 0 : plotWidth / (data.length - 1);
-
-  const points = data.map((item, index) => {
-    const creditsBurned = Number(item.creditsBurned || 0);
-    const x = data.length === 1 ? padding.left + (plotWidth / 2) : padding.left + (index * xStep);
-    const y = padding.top + plotHeight - ((creditsBurned / maxValue) * plotHeight);
-    return {
-      ...item,
-      creditsBurned,
-      x,
-      y,
-    };
-  });
-
-  const linePath = points.map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x} ${point.y}`).join(' ');
-  const areaPath = points.length
-    ? `${linePath} L ${points[points.length - 1].x} ${padding.top + plotHeight} L ${points[0].x} ${padding.top + plotHeight} Z`
-    : '';
-  const yTicks = Array.from({ length: 4 }, (_, index) => {
-    const ratio = (3 - index) / 3;
-    return {
-      key: `tick-${index}`,
-      value: hasPositiveValues ? maxValue * ratio : 0,
-      y: padding.top + plotHeight - (ratio * plotHeight),
-    };
-  });
-  const labelStride = data.length <= 7 ? 1 : Math.ceil(data.length / 6);
-
-  return (
-    <div className="it-usage-line-chart" role="img" aria-label="Line chart showing credits burned by date">
-      <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none">
-        <defs>
-          <linearGradient id="usageCreditsAreaFill" x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0%" stopColor="var(--tools-chart-line)" stopOpacity="0.35" />
-            <stop offset="100%" stopColor="var(--tools-chart-line)" stopOpacity="0.03" />
-          </linearGradient>
-        </defs>
-
-        {yTicks.map((tick) => (
-          <g key={tick.key}>
-            <line
-              x1={padding.left}
-              y1={tick.y}
-              x2={width - padding.right}
-              y2={tick.y}
-              className="it-usage-line-grid"
-            />
-            <text x={padding.left - 12} y={tick.y + 4} textAnchor="end" className="it-usage-line-axis-label">
-              {formatUsageNumber(tick.value)}
-            </text>
-          </g>
-        ))}
-
-        <line
-          x1={padding.left}
-          y1={padding.top + plotHeight}
-          x2={width - padding.right}
-          y2={padding.top + plotHeight}
-          className="it-usage-line-axis"
-        />
-
-        {areaPath && <path d={areaPath} className="it-usage-line-area" />}
-        <path d={linePath} className="it-usage-line-path" />
-
-        {points.map((point, index) => (
-          <g key={`usage-point-${point.date}-${index}`}>
-            <circle cx={point.x} cy={point.y} r="4.5" className="it-usage-line-point" />
-            <title>{`${formatUsageDate(point.date)}: ${formatUsageNumber(point.creditsBurned)} credits`}</title>
-          </g>
-        ))}
-
-        {points.map((point, index) => {
-          const shouldRenderLabel = index === 0 || index === points.length - 1 || index % labelStride === 0;
-          if (!shouldRenderLabel) return null;
-          return (
-            <text
-              key={`usage-label-${point.date}-${index}`}
-              x={point.x}
-              y={height - 12}
-              textAnchor="middle"
-              className="it-usage-line-axis-label"
-            >
-              {formatUsageShortDate(point.date)}
-            </text>
-          );
-        })}
-      </svg>
-    </div>
-  );
-}
-
-function UsageCreditsBarChart({ data = [], loading = false }) {
-  if (loading) {
-    return <div className="it-usage-chart-empty">Loading user credit bars...</div>;
-  }
-
-  if (!data.length) {
-    return <div className="it-usage-chart-empty">No user credit burn found for the selected filter.</div>;
-  }
-
-  const maxValue = getUsageChartAxisMax(data.map((item) => Number(item.creditsBurned || 0)), 1);
-
-  return (
-    <div className="it-usage-user-bars" role="img" aria-label="Bar graph showing credits burned by user">
-      {data.map((entry) => {
-        const widthPercent = maxValue > 0 ? (Number(entry.creditsBurned || 0) / maxValue) * 100 : 0;
-        const visibleWidth = entry.creditsBurned > 0 ? Math.max(widthPercent, 5) : 0;
-        const label = getUsageUserLabel(entry);
-        const emailLabel = entry.userName && entry.userEmail && entry.userName !== entry.userEmail ? entry.userEmail : '';
-
-        return (
-          <div key={entry.key} className="it-usage-user-bar-row">
-            <div className="it-usage-user-bar-head">
-              <div className="it-usage-user-bar-labels">
-                <strong title={label}>{label}</strong>
-                {emailLabel && <small title={emailLabel}>{emailLabel}</small>}
-              </div>
-              <span>{formatUsageNumber(entry.creditsBurned)} credits</span>
-            </div>
-            <div className="it-usage-user-bar-track">
-              <div className="it-usage-user-bar-fill" style={{ width: `${visibleWidth}%` }} />
-            </div>
-            <div className="it-usage-user-bar-meta">
-              <small>{entry.generateClicks} clicks</small>
-              <small>{formatUsageDateTime(entry.lastEventAt)}</small>
-            </div>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function UsageDailyBarChart({ data = [], loading = false }) {
-  if (loading) {
-    return <div className="it-usage-chart-empty">Loading daily consumption bars...</div>;
-  }
-
-  if (!data.length) {
-    return <div className="it-usage-chart-empty">No day-level consumption found for the selected dates.</div>;
-  }
-
-  const width = 760;
-  const height = 300;
-  const padding = { top: 20, right: 18, bottom: 46, left: 74 };
-  const plotWidth = width - padding.left - padding.right;
-  const plotHeight = height - padding.top - padding.bottom;
-  const maxValue = getUsageChartAxisMax(data.map((item) => Number(item.creditsBurned || 0)), 1);
-  const gap = data.length > 1 ? 14 : 0;
-  const barWidth = Math.max(28, Math.min(72, (plotWidth - (gap * Math.max(data.length - 1, 0))) / Math.max(data.length, 1)));
-  const totalBarsWidth = (barWidth * data.length) + (gap * Math.max(data.length - 1, 0));
-  const startX = padding.left + Math.max((plotWidth - totalBarsWidth) / 2, 0);
-
-  const bars = data.map((item, index) => {
-    const creditsBurned = Number(item.creditsBurned || 0);
-    const barHeight = maxValue > 0 ? (creditsBurned / maxValue) * plotHeight : 0;
-    const x = startX + (index * (barWidth + gap));
-    const y = padding.top + plotHeight - barHeight;
-    return {
-      ...item,
-      creditsBurned,
-      x,
-      y,
-      barHeight,
-    };
-  });
-
-  const yTicks = Array.from({ length: 4 }, (_, index) => {
-    const ratio = (3 - index) / 3;
-    return {
-      key: `day-bar-tick-${index}`,
-      value: maxValue * ratio,
-      y: padding.top + plotHeight - (ratio * plotHeight),
-    };
-  });
-  const minimumLabelY = padding.top + 12;
-
-  return (
-    <div className="it-usage-line-chart" role="img" aria-label="Bar chart showing daily credit consumption">
-      <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none">
-        <defs>
-          <linearGradient id="usageDayBarFill" x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0%" stopColor="var(--tools-chart-bar-start)" stopOpacity="0.95" />
-            <stop offset="100%" stopColor="var(--tools-chart-bar-end)" stopOpacity="0.88" />
-          </linearGradient>
-        </defs>
-
-        {yTicks.map((tick) => (
-          <g key={tick.key}>
-            <line
-              x1={padding.left}
-              y1={tick.y}
-              x2={width - padding.right}
-              y2={tick.y}
-              className="it-usage-line-grid"
-            />
-            <text x={padding.left - 12} y={tick.y + 4} textAnchor="end" className="it-usage-line-axis-label">
-              {formatUsageNumber(tick.value)}
-            </text>
-          </g>
-        ))}
-
-        <line
-          x1={padding.left}
-          y1={padding.top + plotHeight}
-          x2={width - padding.right}
-          y2={padding.top + plotHeight}
-          className="it-usage-line-axis"
-        />
-
-        {bars.map((bar, index) => (
-          <g key={`daily-bar-${bar.date}-${index}`}>
-            <rect
-              x={bar.x}
-              y={bar.y}
-              width={barWidth}
-              height={Math.max(bar.barHeight, 0)}
-              rx="10"
-              className="it-usage-day-bar"
-            />
-            <text
-              x={bar.x + (barWidth / 2)}
-              y={Math.max(bar.y - 14, minimumLabelY)}
-              textAnchor="middle"
-              className="it-usage-line-axis-label"
-            >
-              {formatUsageNumber(bar.creditsBurned)}
-            </text>
-            <text
-              x={bar.x + (barWidth / 2)}
-              y={height - 14}
-              textAnchor="middle"
-              className="it-usage-line-axis-label"
-            >
-              {formatUsageShortDate(bar.date)}
-            </text>
-            <title>{`${formatUsageDate(bar.date)}: ${formatUsageNumber(bar.creditsBurned)} credits`}</title>
-          </g>
-        ))}
-      </svg>
-    </div>
-  );
-}
-
-function UsageSingleDayUserBarChart({ data = [], selectedDate = '', loading = false }) {
-  if (loading) {
-    return <div className="it-usage-chart-empty">Loading daily user credit chart...</div>;
-  }
-
-  if (!data.length) {
-    return <div className="it-usage-chart-empty">No user credit burn found for {formatUsageDate(selectedDate)}.</div>;
-  }
-
-  const width = Math.max(760, 150 + (data.length * 96));
-  const height = 390;
-  const padding = { top: 22, right: 18, bottom: 132, left: 74 };
-  const plotWidth = width - padding.left - padding.right;
-  const plotHeight = height - padding.top - padding.bottom;
-  const maxValue = getUsageChartAxisMax(data.map((item) => Number(item.creditsBurned || 0)), 1);
-  const gap = data.length > 1 ? 16 : 0;
-  const barWidth = Math.max(34, Math.min(58, (plotWidth - (gap * Math.max(data.length - 1, 0))) / Math.max(data.length, 1)));
-  const totalBarsWidth = (barWidth * data.length) + (gap * Math.max(data.length - 1, 0));
-  const startX = padding.left + Math.max((plotWidth - totalBarsWidth) / 2, 0);
-
-  const yTicks = Array.from({ length: 4 }, (_, index) => {
-    const ratio = (3 - index) / 3;
-    return {
-      key: `single-day-user-tick-${index}`,
-      value: maxValue * ratio,
-      y: padding.top + plotHeight - (ratio * plotHeight),
-    };
-  });
-
-  return (
-    <div className="it-usage-scroll-chart">
-      <div className="it-usage-line-chart" role="img" aria-label="Bar chart showing credits burned by user for the selected day">
-        <svg
-          viewBox={`0 0 ${width} ${height}`}
-          preserveAspectRatio="xMinYMin meet"
-          style={{ width: `${width}px`, height: `${height}px` }}
-        >
-          {yTicks.map((tick) => (
-            <g key={tick.key}>
-              <line
-                x1={padding.left}
-                y1={tick.y}
-                x2={width - padding.right}
-                y2={tick.y}
-                className="it-usage-line-grid"
-              />
-              <text x={padding.left - 12} y={tick.y + 4} textAnchor="end" className="it-usage-line-axis-label">
-                {formatUsageNumber(tick.value)}
-              </text>
-            </g>
-          ))}
-
-          <line
-            x1={padding.left}
-            y1={padding.top + plotHeight}
-            x2={width - padding.right}
-            y2={padding.top + plotHeight}
-            className="it-usage-line-axis"
-          />
-
-          {data.map((userEntry, index) => {
-            const creditsBurned = Number(userEntry.creditsBurned || 0);
-            const barHeight = maxValue > 0 ? (creditsBurned / maxValue) * plotHeight : 0;
-            const x = startX + (index * (barWidth + gap));
-            const y = padding.top + plotHeight - barHeight;
-            const labelLines = getUsageAxisLabelLines(userEntry.label, 12, 2);
-
-            return (
-              <g key={`single-day-user-bar-${userEntry.key}-${index}`}>
-                <rect
-                  x={x}
-                  y={y}
-                  width={barWidth}
-                  height={Math.max(barHeight, 0)}
-                  rx="10"
-                  fill={USAGE_USER_CHART_COLORS[index % USAGE_USER_CHART_COLORS.length]}
-                  className="it-usage-day-bar"
-                >
-                  <title>{`${userEntry.label}: ${formatUsageNumber(creditsBurned)} credits on ${formatUsageDate(selectedDate)}`}</title>
-                </rect>
-                <text
-                  x={x + (barWidth / 2)}
-                  y={Math.max(y - 8, padding.top + 10)}
-                  textAnchor="middle"
-                  className="it-usage-line-axis-label"
-                >
-                  {formatUsageNumber(creditsBurned)}
-                </text>
-                <text
-                  x={x + (barWidth / 2)}
-                  y={height - padding.bottom + 20}
-                  textAnchor="middle"
-                  className="it-usage-line-axis-label"
-                  aria-label={userEntry.label}
-                >
-                  {labelLines.map((line, lineIndex) => (
-                    <tspan
-                      key={`${userEntry.key}-label-${lineIndex}`}
-                      x={x + (barWidth / 2)}
-                      dy={lineIndex === 0 ? 0 : 14}
-                    >
-                      {line}
-                    </tspan>
-                  ))}
-                </text>
-              </g>
-            );
-          })}
-        </svg>
-      </div>
-    </div>
-  );
-}
 
 const TOOL_ADMIN_SECTIONS = [
   { key: 'assigned', label: 'Tool' },
@@ -1216,6 +558,16 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
   const [mailboxBusy, setMailboxBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  // Round 11 (BUG-R11-F2-05): the result of "Copy username / password", always shown.
+  const [copyStatus, setCopyStatus] = useState(null);
+  const copyStatusTimerRef = useRef(null);
+  const copyCredential = async (field, value) => {
+    const ok = await copyToClipboard(value);
+    setCopyStatus({ field, ok });
+    if (copyStatusTimerRef.current) clearTimeout(copyStatusTimerRef.current);
+    copyStatusTimerRef.current = setTimeout(() => setCopyStatus(null), ok ? 3000 : 8000);
+  };
+  useEffect(() => () => { if (copyStatusTimerRef.current) clearTimeout(copyStatusTimerRef.current); }, []);
   // The search box itself now lives in the Workspace window header (so it
   // doesn't cost this tab its own header row) and is passed down as a
   // controlled value; fall back to local state when used without it.
@@ -1236,7 +588,20 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
   const [launchResult, setLaunchResult] = useState(null);
   const [toolCredentialsByToolId, setToolCredentialsByToolId] = useState({});
   const [assignmentLoading, setAssignmentLoading] = useState(false);
-  const [assignmentSavingKey, setAssignmentSavingKey] = useState('');
+  // Round 9 (BUG-F2-10): every cell being saved is tracked on its own - with one key,
+  // toggling a second cell re-enabled the first mid-save and its finally cleared the
+  // second's spinner while it was still saving.
+  const [assignmentSavingKeys, setAssignmentSavingKeys] = useState(() => new Set());
+  const markAssignmentSaving = useCallback((key, saving) => {
+    setAssignmentSavingKeys((prev) => {
+      const next = new Set(prev);
+      if (saving) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+  const isAssignmentSaving = (key) => assignmentSavingKeys.has(key);
+  const credentialRefreshSeqRef = useRef({});
   const [assignmentUserPage, setAssignmentUserPage] = useState(0);
   const [showDisabledUsers, setShowDisabledUsers] = useState(false);
   const [sharedCredentialAssignmentPicker, setSharedCredentialAssignmentPicker] = useState(null);
@@ -1331,7 +696,12 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
   }, []);
 
   const refreshToolCredentialCache = useCallback(async (toolId) => {
+    // Round 9 (BUG-F2-10): only the newest refresh per tool is applied - an earlier
+    // one (read before another cell's write) no longer rolls the matrix back.
+    const seq = (credentialRefreshSeqRef.current[toolId] || 0) + 1;
+    credentialRefreshSeqRef.current[toolId] = seq;
     const response = await itToolsAPI.getToolCredentials(toolId);
+    if (credentialRefreshSeqRef.current[toolId] !== seq) return;
     setToolCredentialsByToolId((current) => ({
       ...current,
       [`${toolId}`]: response.credentials || [],
@@ -1684,6 +1054,9 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
 
     const refreshUsage = () => {
       if (usageRefreshControllerRef.current) return usageRefreshControllerRef.current;
+      // PERF-010 (round 10): no background polling from a hidden tab or minimized window;
+      // the focus listener below refreshes as soon as the user is back.
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return null;
       const controller = new AbortController();
       usageRefreshControllerRef.current = controller;
       void itToolsAPI.getUsageReport({
@@ -1716,15 +1089,19 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
         }
       });
       if (activeView === 'credits' && isAdmin) {
+        // BUG-027 (round 10): same abort signal as the usage refresh - changing the
+        // filters aborts it, so an old answer can't overwrite the new filters' rows.
         void itToolsAPI.getLaunchHistory({
           date_from: usageFilters.dateFrom,
           date_to: usageFilters.dateTo,
           user_id: usageFilters.userId || undefined,
+          signal: controller.signal,
         }).then((response) => {
+          if (controller.signal.aborted) return;
           setLaunchHistoryRows(response.rows || []);
           setLaunchHistorySummary(response.summary || EMPTY_LAUNCH_HISTORY_SUMMARY);
         }).catch((err) => {
-          if (isRequestCanceled(err)) return;
+          if (isRequestCanceled(err) || controller.signal.aborted) return;
           if (handleProtectedToolsError(err, WORKPLACE_TOOLS_EMPTY_STATE_FOLLOWUP)) return;
           setError(err?.response?.data?.detail || 'Unable to refresh all tool launch history.');
         });
@@ -2103,130 +1480,10 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
     };
   }, [displayableUsageRows, filteredRecentUsageEvents, filteredUsageRows.length, resolvedCurrentCredits]);
 
-  const usageCharts = useMemo(() => {
-    const dailyMap = new Map();
-    const userMap = new Map();
-    const dailyUserMap = new Map();
-
-    displayableUsageRows.forEach((row) => {
-      const dateKey = toUsageDateKey(row.date);
-      const creditsBurned = Number(row.creditsBurned || 0);
-      const generateClicks = Number(row.generateClicks || 0);
-      const lastEventAt = row.lastEventAt || '';
-      const lastEventTime = getUsageTimestamp(lastEventAt);
-
-      if (dateKey) {
-        const dailyEntry = dailyMap.get(dateKey) || {
-          date: dateKey,
-          creditsBurned: 0,
-          generateClicks: 0,
-        };
-        dailyEntry.creditsBurned += creditsBurned;
-        dailyEntry.generateClicks += generateClicks;
-        dailyMap.set(dateKey, dailyEntry);
-
-        if (!dailyUserMap.has(dateKey)) {
-          dailyUserMap.set(dateKey, new Map());
-        }
-        const perDayUserMap = dailyUserMap.get(dateKey);
-        const userKey = getUsageUserKey(row);
-        if (!perDayUserMap.has(userKey)) {
-          perDayUserMap.set(userKey, {
-            key: userKey,
-            userId: row.userId,
-            userName: row.userName || '',
-            userEmail: row.userEmail || '',
-            creditsBurned: 0,
-          });
-        }
-        const perDayUserEntry = perDayUserMap.get(userKey);
-        perDayUserEntry.creditsBurned += creditsBurned;
-      }
-
-      const userKey = getUsageUserKey(row);
-      if (!userMap.has(userKey)) {
-        userMap.set(userKey, {
-          key: userKey,
-          userId: row.userId,
-          userName: row.userName || '',
-          userEmail: row.userEmail || '',
-          creditsBurned: 0,
-          generateClicks: 0,
-          lastEventAt,
-          lastEventTime,
-        });
-      }
-
-      const userEntry = userMap.get(userKey);
-      userEntry.creditsBurned += creditsBurned;
-      userEntry.generateClicks += generateClicks;
-      if (lastEventTime >= userEntry.lastEventTime) {
-        userEntry.lastEventAt = lastEventAt;
-        userEntry.lastEventTime = lastEventTime;
-      }
-    });
-
-    const requestedDateKeys = getUsageDateRangeKeys(usageFilters.dateFrom, usageFilters.dateTo);
-    const sortedKnownDateKeys = Array.from(dailyMap.keys()).sort((left, right) => left.localeCompare(right));
-    const dailySeries = (requestedDateKeys.length ? requestedDateKeys : sortedKnownDateKeys).map((dateKey) => {
-      const dayEntry = dailyMap.get(dateKey);
-      return {
-        date: dateKey,
-        creditsBurned: Number(dayEntry?.creditsBurned || 0),
-        generateClicks: Number(dayEntry?.generateClicks || 0),
-      };
-    });
-
-    const userSeries = Array.from(userMap.values())
-      .sort((left, right) => {
-        const totalsComparison = compareUsageAggregateTotals(left, right);
-        if (totalsComparison !== 0) return totalsComparison;
-        return getUsageUserLabel(left).localeCompare(getUsageUserLabel(right));
-      })
-      .map((entry) => {
-        const nextEntry = { ...entry };
-        delete nextEntry.lastEventTime;
-        return nextEntry;
-      });
-
-    const userDailySeriesByDate = new Map(
-      dailySeries.map((dayEntry) => {
-        const perDayEntries = Array.from((dailyUserMap.get(dayEntry.date) || new Map()).values())
-          .map((entry) => ({
-            ...entry,
-            label: getUsageUserLabel(entry),
-            shortLabel: getUsageUserLabel(entry).slice(0, 18),
-            creditsBurned: Number(entry.creditsBurned || 0),
-          }))
-          .sort((left, right) => {
-            if (Number(right.creditsBurned || 0) !== Number(left.creditsBurned || 0)) {
-              return Number(right.creditsBurned || 0) - Number(left.creditsBurned || 0);
-            }
-            return getUsageUserLabel(left).localeCompare(getUsageUserLabel(right));
-          });
-        return [dayEntry.date, perDayEntries];
-      })
-    );
-
-    const peakDay = dailySeries.reduce((best, current) => {
-      if (!best || current.creditsBurned > best.creditsBurned) return current;
-      return best;
-    }, null);
-
-    const totalCreditsBurned = dailySeries.reduce((sum, item) => sum + Number(item.creditsBurned || 0), 0);
-
-    return {
-      dailySeries,
-      userSeries,
-      totalCreditsBurned,
-      selectedDayCount: dailySeries.length,
-      averageDailyBurn: dailySeries.length ? totalCreditsBurned / dailySeries.length : 0,
-      peakDay,
-      topUser: userSeries[0] || null,
-      availableDateKeys: dailySeries.map((entry) => entry.date),
-      userDailySeriesByDate,
-    };
-  }, [displayableUsageRows, usageFilters.dateFrom, usageFilters.dateTo]);
+  const usageCharts = useMemo(
+    () => buildUsageCharts(displayableUsageRows, usageFilters.dateFrom, usageFilters.dateTo),
+    [displayableUsageRows, usageFilters.dateFrom, usageFilters.dateTo],
+  );
 
   const usageChartRangeLabel = useMemo(() => {
     if (usageFilters.dateFrom && usageFilters.dateTo) {
@@ -2588,7 +1845,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
       return;
     }
 
-    setAssignmentSavingKey(`${toolId}:${userId}`);
+    markAssignmentSaving(`${toolId}:${userId}`, true);
     setError('');
     setNotice('');
     try {
@@ -2605,7 +1862,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
     } catch (err) {
       setError(err?.response?.data?.detail || `Failed to assign the ${tool.name} ${labels.singular}.`);
     } finally {
-      setAssignmentSavingKey('');
+      markAssignmentSaving(`${toolId}:${userId}`, false);
     }
   };
 
@@ -2619,7 +1876,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
     const toolId = Number(tool.id);
     const userId = Number(user.id);
 
-    setAssignmentSavingKey(`${toolId}:${userId}`);
+    markAssignmentSaving(`${toolId}:${userId}`, true);
     setError('');
     setNotice('');
     try {
@@ -2634,7 +1891,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
     } catch (err) {
       setError(err?.response?.data?.detail || `Failed to remove the ${tool.name} assignment.`);
     } finally {
-      setAssignmentSavingKey('');
+      markAssignmentSaving(`${toolId}:${userId}`, false);
     }
   };
 
@@ -2682,7 +1939,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
       return;
     }
 
-    setAssignmentSavingKey(`${toolId}:${userId}`);
+    markAssignmentSaving(`${toolId}:${userId}`, true);
     setError('');
     setNotice('');
     try {
@@ -2696,7 +1953,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
     } catch (err) {
       setError(err?.response?.data?.detail || 'Failed to update tool access.');
     } finally {
-      setAssignmentSavingKey('');
+      markAssignmentSaving(`${toolId}:${userId}`, false);
     }
   };
 
@@ -2789,7 +2046,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
       icon: tool.icon || 'Globe',
       launch_mode: tool.launchMode || 'manual_credential',
       auto_login_action_url: autoLogin.actionUrl || '',
-      auto_login_method: autoLogin.method || 'POST',
+      auto_login_method: 'POST', // round 9 (SEC-B3-04): POST only
       auto_login_username_field: autoLogin.usernameField || 'email',
       auto_login_password_field: autoLogin.passwordField || 'password',
       description: tool.description || '',
@@ -3307,8 +2564,16 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
           return;
         }
       }
-      if (launchUrl) {
-        window.open(launchUrl, '_blank', 'noopener,noreferrer');
+      if (safeHref(launchUrl)) {
+        // Round 9 (BUG-F2-04): after the slow launch + bridge wait the browser may
+        // block the tab (no user gesture left). With 'noopener' that was invisible,
+        // and the single-seat lock stayed claimed for someone who never got in.
+        // Open without 'noopener' so a block is detectable, then cut the opener.
+        const opened = window.open(safeHref(launchUrl), '_blank');
+        if (!opened) {
+          throw new Error('Your browser blocked the new tab. Allow pop-ups for this dashboard, then launch again.');
+        }
+        try { opened.opener = null; } catch { /* cross-origin already */ }
       }
     } catch (err) {
       setError(err?.response?.data?.detail || err?.message || 'Unable to launch tool.');
@@ -3484,7 +2749,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                     onChange={(e) => updateToolFormField(setToolForm, setError, 'auto_login_method', e.target.value)}
                   >
                     <option value="POST">POST</option>
-                    <option value="GET">GET</option>
+                    {/* Round 9 (SEC-B3-04): no GET - it would put the password in the URL */}
                   </select>
                   <input
                     value={toolForm.auto_login_username_field}
@@ -4131,7 +3396,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                                 type="button"
                                 className={`it-assignment-toggle ${checked ? 'is-checked' : ''}`}
                                 onClick={() => handleToggleAssignment(tool, user)}
-                                disabled={assignmentSavingKey === savingKey || grantBlocked}
+                                disabled={isAssignmentSaving(savingKey) || grantBlocked}
                                 aria-pressed={checked}
                                 title={grantBlocked
                                   ? `${user.name || user.email} is disabled. Enable the account in Admin Queue to give it access.`
@@ -4139,7 +3404,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                                   ? `${checked ? 'Change or remove' : 'Choose'} the ${tool.name} ${getSharedCredentialLabels(tool).singular} for ${user.name || user.email}`
                                   : `${checked ? 'Remove' : 'Grant'} ${tool.name} access for ${user.name || user.email}`}
                               >
-                                {assignmentSavingKey === savingKey ? '...' : checked ? '✓' : ''}
+                                {isAssignmentSaving(savingKey) ? '...' : checked ? '✓' : ''}
                               </button>
                               {assignedSharedCredential && (
                                 <div className="it-assignment-meta">
@@ -4231,13 +3496,13 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                 </p>
               </div>
               <div className="it-admin-actions">
-                <button className="it-primary-btn" type="button" onClick={handleConfirmSharedCredentialAssignment} disabled={!sharedCredentialAssignmentPicker.options?.length || assignmentSavingKey === `${sharedCredentialAssignmentPicker.tool?.id}:${sharedCredentialAssignmentPicker.user?.id}`}>
-                  {assignmentSavingKey === `${sharedCredentialAssignmentPicker.tool?.id}:${sharedCredentialAssignmentPicker.user?.id}` ? 'Saving...' : 'Assign Selected Login'}
+                <button className="it-primary-btn" type="button" onClick={handleConfirmSharedCredentialAssignment} disabled={!sharedCredentialAssignmentPicker.options?.length || isAssignmentSaving(`${sharedCredentialAssignmentPicker.tool?.id}:${sharedCredentialAssignmentPicker.user?.id}`)}>
+                  {isAssignmentSaving(`${sharedCredentialAssignmentPicker.tool?.id}:${sharedCredentialAssignmentPicker.user?.id}`) ? 'Saving...' : 'Assign Selected Login'}
                 </button>
-                <button className="it-secondary-btn" type="button" onClick={closeSharedCredentialAssignmentPicker} disabled={assignmentSavingKey === `${sharedCredentialAssignmentPicker.tool?.id}:${sharedCredentialAssignmentPicker.user?.id}`}>
+                <button className="it-secondary-btn" type="button" onClick={closeSharedCredentialAssignmentPicker} disabled={isAssignmentSaving(`${sharedCredentialAssignmentPicker.tool?.id}:${sharedCredentialAssignmentPicker.user?.id}`)}>
                   Cancel
                 </button>
-                <button className="it-danger-btn" type="button" onClick={handleRemoveSharedCredentialAssignment} disabled={!sharedCredentialAssignmentPicker.currentCredentialId || assignmentSavingKey === `${sharedCredentialAssignmentPicker.tool?.id}:${sharedCredentialAssignmentPicker.user?.id}`}>
+                <button className="it-danger-btn" type="button" onClick={handleRemoveSharedCredentialAssignment} disabled={!sharedCredentialAssignmentPicker.currentCredentialId || isAssignmentSaving(`${sharedCredentialAssignmentPicker.tool?.id}:${sharedCredentialAssignmentPicker.user?.id}`)}>
                   Remove Assignment
                 </button>
               </div>
@@ -4254,16 +3519,23 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
             </div>
             <div className="credential-fields">
               {launchResult.credential.loginIdentifier && (
-                <button type="button" onClick={() => copyToClipboard(launchResult.credential.loginIdentifier)}>
+                <button type="button" onClick={() => copyCredential('username', launchResult.credential.loginIdentifier)}>
                   Copy username
                 </button>
               )}
               {launchResult.credential.password && (
-                <button type="button" onClick={() => copyToClipboard(launchResult.credential.password)}>
+                <button type="button" onClick={() => copyCredential('password', launchResult.credential.password)}>
                   Copy password
                 </button>
               )}
             </div>
+            {copyStatus && (
+              <p className={`credential-copy-status${copyStatus.ok ? '' : ' is-error'}`} role="status" aria-live="polite">
+                {copyStatus.ok
+                  ? `${copyStatus.field === 'password' ? 'Password' : 'Username'} copied.`
+                  : `Couldn't copy the ${copyStatus.field} - nothing was copied, so don't paste. Click on this page, then press the button again.`}
+              </p>
+            )}
           </section>
         )}
 
@@ -4505,7 +3777,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                                   {inputAssets.slice(0, 4).map((asset, index) => (
                                     <a
                                       key={`${event.id}-input-${asset.url}-${index}`}
-                                      href={asset.url}
+                                      href={safeHref(asset.url)}
                                       target="_blank"
                                       rel="noreferrer"
                                       title={asset.url}
@@ -4523,7 +3795,7 @@ export default function Tools({ view = 'tools', searchQuery: externalSearchQuery
                                   {outputAssets.slice(0, 6).map((asset, index) => (
                                     <a
                                       key={`${event.id}-output-${asset.url}-${index}`}
-                                      href={asset.url}
+                                      href={safeHref(asset.url)}
                                       target="_blank"
                                       rel="noreferrer"
                                       title={asset.url}

@@ -28,12 +28,17 @@ const SILENT_EVENT_TYPES = new Set([
   'message_pinned',
   'message_reaction',
 ]);
+// PERF-002: one shared test for "sync-only" events, so the inbox / outbox /
+// notification badges don't refetch on every typing indicator or receipt.
+export const isSilentRealtimeEvent = (eventType) => SILENT_EVENT_TYPES.has(eventType);
+
 const TASK_EVENT_TYPES = new Set([
   'assigned',
   'approved',
   'completed',
   'forwarded',
   'need_improvement',
+  'need_improvement_withdrawn',
   'rejected',
   'started',
   'submitted',
@@ -42,6 +47,11 @@ const TASK_EVENT_TYPES = new Set([
   'workflow_stage_approved',
   'workflow_stage_submitted',
 ]);
+
+// Round 9 (PERF-F3-01): does an event concern task panels (inbox / badges)? A known
+// task event, or anything about a specific task. Direct messages and admin_* echoes
+// used to refetch the whole open inbox on every message.
+export const isTaskRelatedEvent = (payload) => Boolean(payload) && (TASK_EVENT_TYPES.has(payload.eventType) || Boolean(payload.taskId));
 
 // Which sound an event plays (see utils/notificationSoundPlayer.js), or null
 // for a silent popup. Admins pick the sound per kind in Settings -> Notifications.
@@ -110,6 +120,10 @@ const fetchUnreadTotal = async () => {
 
 export default function useBackgroundRealtimeAlerts() {
   const { user } = useAuth();
+  // Round 9 (PERF-F1-11): the effects below only need "who is signed in". Keyed on
+  // the whole user object they re-subscribed, reset the tab title and re-ran the
+  // push / sound setup after every avatar load, profile edit or permission push.
+  const userId = user?.id ?? null;
   const queryClient = useQueryClient();
   const baseTitleRef = useRef('');
   const hiddenAlertCountRef = useRef(0);
@@ -130,7 +144,7 @@ export default function useBackgroundRealtimeAlerts() {
   // so the first chime after page load was often silent. Create/resume it on
   // the first click or key press instead.
   useEffect(() => {
-    if (!user || typeof window === 'undefined') return undefined;
+    if (!userId || typeof window === 'undefined') return undefined;
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (!AudioContextClass) return undefined;
 
@@ -159,14 +173,27 @@ export default function useBackgroundRealtimeAlerts() {
     return () => {
       window.removeEventListener('pointerdown', unlockAudio, { capture: true });
       window.removeEventListener('keydown', unlockAudio, { capture: true });
+      // A running AudioContext is never garbage-collected, so each
+      // logout/login cycle used to leak one (with its audio thread). Close it
+      // here; this cleanup also covers the context playAlertSound creates
+      // lazily, and a fresh one is made on the next user gesture.
+      const ctx = audioContextRef.current;
+      audioContextRef.current = null;
+      if (ctx) {
+        try {
+          if (ctx.state !== 'closed') void ctx.close().catch(() => {});
+        } catch {
+          // no-op
+        }
+      }
     };
-  }, [user]);
+  }, [userId]);
 
   // Whether a web push subscription will show OS notifications for this
   // browser while the tab is hidden (push-sw.js stays quiet while any
   // dashboard tab is visible). Without one, the tab must alert by itself.
   useEffect(() => {
-    if (!user || typeof window === 'undefined') return undefined;
+    if (!userId || typeof window === 'undefined') return undefined;
     let cancelled = false;
 
     const refreshPushStatus = async () => {
@@ -188,10 +215,10 @@ export default function useBackgroundRealtimeAlerts() {
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [user]);
+  }, [userId]);
 
   useEffect(() => {
-    if (!user || typeof window === 'undefined' || typeof document === 'undefined') {
+    if (!userId || typeof window === 'undefined' || typeof document === 'undefined') {
       return undefined;
     }
 
@@ -265,11 +292,11 @@ export default function useBackgroundRealtimeAlerts() {
     };
 
     const refreshTaskLanes = () => {
-      const userKey = user?.id ?? 'anonymous';
+      const userKey = userId ?? 'anonymous';
       ['inbox', 'tracking', 'outbox'].forEach((lane) => {
         queryClient.invalidateQueries({ queryKey: [lane, userKey] });
       });
-      if (user?.id) {
+      if (userId) {
         [
           'inbox',
           'inbox_unread_count',
@@ -277,7 +304,7 @@ export default function useBackgroundRealtimeAlerts() {
           'outbox',
           'outbox_badge',
         ].forEach((panelKey) => {
-          invalidateTaskPanelCache(buildTaskPanelCacheKey(user.id, panelKey));
+          invalidateTaskPanelCache(buildTaskPanelCacheKey(userId, panelKey));
         });
       }
     };
@@ -382,10 +409,10 @@ export default function useBackgroundRealtimeAlerts() {
       window.removeEventListener('focus', handleVisibleAgain);
       restoreTitle();
     };
-  }, [queryClient, user]);
+  }, [queryClient, userId]);
 
   useEffect(() => {
-    if (!user || typeof window === 'undefined' || !('Notification' in window)) {
+    if (!userId || typeof window === 'undefined' || !('Notification' in window)) {
       return undefined;
     }
     if ('serviceWorker' in navigator && 'PushManager' in window) {
@@ -423,5 +450,5 @@ export default function useBackgroundRealtimeAlerts() {
       window.removeEventListener('pointerdown', requestPermission);
       window.removeEventListener('keydown', requestPermission);
     };
-  }, [user]);
+  }, [userId]);
 }

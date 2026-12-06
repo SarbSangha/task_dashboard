@@ -324,15 +324,7 @@ function captureTicket() {
 
   storeTicket(ticket);
   try {
-    const searchParams = new URLSearchParams(window.location.search || '');
-    searchParams.delete('rmw_extension_ticket');
-    searchParams.delete('rmw_tool_slug');
-    const nextSearch = searchParams.toString();
-    window.history.replaceState(
-      null,
-      '',
-      `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
-    );
+    window.history.replaceState(null, '', rmwUrlWithoutLaunchTickets());   // round 11 (SEC-R11-F2-01)
   } catch {}
 
   return ticket;
@@ -537,24 +529,47 @@ function resolveActionUrl(element) {
   }
 }
 
+// SEC-057 / SEC-R11-F2-04 (recheck 2026-12-04): the launch ticket unlocks the launch's
+// credential/OTP/TOTP fetches, so it must never reach a third-party host or a server log.
+// Only the hosts that actually read it back get it (readTicketFromUrl above on the
+// Flow/Labs pages, content-google.js's captureGoogleExtensionTicket on
+// accounts.google.com); any other URL - e.g. an href scraped off the page by
+// resolveActionUrl - is returned unchanged, without the ticket.
+const TICKET_ATTACH_ALLOWED_HOSTS = ['labs.google', 'flow.google.com', 'accounts.google.com'];
+
 function attachExtensionTicket(urlValue, ticket = CTX.ticket || loadStoredTicket()) {
   const resolvedTicket = `${ticket || ''}`.trim();
   if (!urlValue || !resolvedTicket) return urlValue;
 
   try {
     const url = new URL(urlValue, window.location.href);
-    url.searchParams.set('rmw_extension_ticket', resolvedTicket);
+    if (url.protocol !== 'https:' || !TICKET_ATTACH_ALLOWED_HOSTS.includes(url.hostname)) {
+      return urlValue;
+    }
+    // And only in the #fragment, never the query, like appendExtensionLaunchParamsToUrl
+    // (background-main.js): a query string is sent to (and logged by) the server, the
+    // fragment never is. Both readers above check the fragment. The tool slug (not
+    // secret) stays in the query - onOneGoogleFlowOfferPage reads it there.
+    url.searchParams.delete('rmw_extension_ticket');
     url.searchParams.set('rmw_tool_slug', TOOL_SLUG);
+    const hashParams = new URLSearchParams(`${url.hash || ''}`.replace(/^#/, ''));
+    if (!hashParams.get('rmw_extension_ticket')) {
+      hashParams.set('rmw_extension_ticket', resolvedTicket);
+    }
+    url.hash = hashParams.toString();
     return url.toString();
   } catch {
     return urlValue;
   }
 }
 
+// Round 11 (SEC-R11-E-04): exactly https://accounts.google.com. "hostname includes" let
+// https://accounts.google.com.evil.example through, and ".google.com" let user-content hosts
+// (sites.google.com) through - the Labs tab was navigated there WITH the extension ticket.
 function isGoogleAuthUrl(urlValue) {
   try {
     const url = new URL(urlValue, window.location.href);
-    return url.hostname.includes('accounts.google.com') || url.hostname.endsWith('.google.com');
+    return url.protocol === 'https:' && url.hostname === 'accounts.google.com';
   } catch {
     return false;
   }
@@ -592,7 +607,7 @@ function installLabsOpenBridge() {
       const shouldCapture = (value) => {
         try {
           const url = new URL(String(value || ''), window.location.href);
-          return url.hostname.includes('accounts.google.com') || url.hostname.endsWith('.google.com');
+          return url.protocol === 'https:' && url.hostname === 'accounts.google.com';
         } catch {
           return false;
         }
@@ -991,7 +1006,7 @@ function onFlowToolPage() {
 }
 
 function onGooglePage() {
-  return window.location.hostname.includes('accounts.google.com');
+  return window.location.hostname === 'accounts.google.com';  // round 11 (SEC-R11-E-04)
 }
 
 function onOneGoogleFlowOfferPage() {
@@ -2702,27 +2717,62 @@ function readFlowComposerText(el) {
   if (!el) return '';
   let text = '';
   if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') text = el.value || '';
-  else if (el.isContentEditable) text = el.innerText || '';
-  return text.trim();
+  else if (el.isContentEditable || el.getAttribute?.('role') === 'textbox') text = el.innerText || el.textContent || '';
+  return `${text}`.trim();
 }
 
+// User report (2026-12-01): an 'input' event from a prompt box inside a shadow root
+// reaches the document with its target retargeted to the host element, which is not a
+// textarea - composedPath()[0] is the real editor.
 document.addEventListener('input', (event) => {
-  const text = readFlowComposerText(event.target);
+  let target = event.target;
+  try { const path = event.composedPath?.(); if (path && path[0]) target = path[0]; } catch {}
+  const text = readFlowComposerText(target);
   if (text) flowLastPromptText = text.slice(0, 2000);
 }, true);
 
 // Fallback for a prompt that was never typed in this page instance (e.g.
 // restored by Flow itself, or pasted in a way that produced no input event).
+// Looks inside open shadow roots too (user report, 2026-12-01).
+function collectFlowComposerNodes(root, out, depth) {
+  if (!root || depth > 6 || out.length > 200) return;
+  try {
+    for (const node of root.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]')) out.push(node);
+    for (const host of root.querySelectorAll('*')) if (host.shadowRoot) collectFlowComposerNodes(host.shadowRoot, out, depth + 1);
+  } catch {}
+}
+
 function scanFlowComposerText() {
   let best = '';
   try {
-    const nodes = document.querySelectorAll('textarea, [contenteditable="true"]');
+    const nodes = [];
+    collectFlowComposerNodes(document, nodes, 0);
     for (const node of nodes) {
       const text = readFlowComposerText(node);
       if (text.length > best.length) best = text;
     }
   } catch {}
   return best.slice(0, 2000);
+}
+
+// The prompt read from the generate request itself (content-flow-network.js
+// postGeneratePrompt) - the ground truth for this arm cycle, ahead of whatever the
+// composer listener saw (user report, 2026-12-01).
+// batch id -> prompt, from the generate request (fourth user report, 2026-12-01).
+const flowPromptByBatchId = new Map();
+// The newest prompt read from a generate request: { prompt, at }.
+let flowRequestPrompt = null;
+
+function onFlowNetworkPrompt(payload) {
+  const prompt = typeof payload?.prompt === 'string' ? payload.prompt.trim().slice(0, 2000) : '';
+  if (!prompt) return;
+  flowLastPromptText = prompt;
+  flowPromptAtArm = prompt;
+  flowRequestPrompt = { prompt, at: Date.now() };
+  const batchIds = Array.isArray(payload?.batchIds) ? payload.batchIds.filter((id) => typeof id === 'string').slice(0, 20) : [];
+  for (const id of batchIds) flowPromptByBatchId.set(id, prompt);
+  while (flowPromptByBatchId.size > 200) flowPromptByBatchId.delete(flowPromptByBatchId.keys().next().value);
+  console.debug('[RMW Flow Capture] prompt taken from the generate request', { chars: prompt.length, batchIds });
 }
 
 // A video generation's poster (.../image/<id>) and clip (.../video/<id>)
@@ -2902,6 +2952,72 @@ function onFlowGenerationArmed() {
   });
 }
 
+// Flow names a generation with a cut-down title - the prompt's first ~32
+// characters + "..." ("Regenerate frame without stamp i...") - and that title
+// is the row's metadata.displayName. The prompt box held the full text at the
+// Generate click: when the title is the start of it, report the full prompt
+// (Flow's title is kept as rmwFlowTitle). Backend: providers/flow/
+// normalization.py is_cut_title_of keeps a later snapshot from shortening it.
+const FLOW_TITLE_ELLIPSIS_RE = /(?:\.\.\.|…)\s*$/;
+const flowComparable = (text) => `${text || ''}`.replace(/\s+/g, ' ').trim().toLowerCase();
+
+// User report (2026-12-01): newer Flow no longer cuts the prompt's start - it writes a
+// SUMMARY title ("Residential tower and residents ..." for a 100-word prompt that begins
+// "A photorealistic image of a luxury high-rise residential tower ..."), so the prefix test
+// above failed and only the title reached the dashboard. A cut title now also matches when
+// every meaningful word of it occurs in the prompt typed at the Generate click.
+const FLOW_TITLE_STOPWORDS = new Set(('a an the and or of in on at to for with by from is are it its as this that into '
+  + 'over under without their his her them he she we you your our one two some very more').split(' '));
+const flowWords = (text) => flowComparable(text).split(/[^a-z0-9]+/).filter((w) => w.length >= 3 && !FLOW_TITLE_STOPWORDS.has(w));
+// Fourth user report (2026-12-01): Flow's summaries change word forms ("speeding" for
+// "speeds", "racing" for "race car"), so words are compared by stem, and most - not all -
+// of the title's words must be in the prompt.
+const flowStem = (w) => (w.length > 4 ? w.replace(/(ing|ings|ed|es|er|ers|ly|s|e)$/, '') : w);
+const flowWordsMatch = (a, b) => {
+  const x = flowStem(a);
+  const y = flowStem(b);
+  return x === y || (Math.min(x.length, y.length) >= 4 && (x.startsWith(y) || y.startsWith(x)));
+};
+const FLOW_TITLE_MIN_WORD_SHARE = 0.6;
+
+function flowTitleMatchesPrompt(stem, full, { wordsOnly = false } = {}) {
+  if (!stem || !full || full.length <= stem.length) return false;
+  if (!wordsOnly && full.startsWith(stem)) return true;   // the classic cut-off start ("..." titles only)
+  const titleWords = flowWords(stem);
+  if (titleWords.length < 2) return false;                // too little to trust a summary
+  const promptWords = flowWords(full);
+  const found = titleWords.filter((w) => promptWords.some((p) => flowWordsMatch(w, p))).length;
+  return found >= 2 && found / titleWords.length >= FLOW_TITLE_MIN_WORD_SHARE;
+}
+
+// Third user report (2026-12-01): Flow now also writes a short summary title with NO "..."
+// ("Residential tower in Delhi NCR" for a 100-word prompt), so the ellipsis requirement
+// stopped every swap. A title without one is replaced only when the prompt is clearly
+// longer (FLOW_TITLE_MIN_EXTRA_CHARS) and every meaningful word of the title is in it.
+const FLOW_TITLE_MIN_EXTRA_CHARS = 20;
+
+function withFullFlowPrompt(row) {
+  const meta = row && row.metadata;
+  const title = meta && typeof meta.displayName === 'string' ? meta.displayName.trim() : '';
+  if (!title) return row;
+  // 1) Exact: the prompt of the generate request that carried this row's batch id.
+  const bound = typeof meta.batchId === 'string' ? flowPromptByBatchId.get(meta.batchId) : '';
+  if (bound && flowComparable(bound) !== flowComparable(title) && bound.length > title.replace(FLOW_TITLE_ELLIPSIS_RE, '').trim().length) {
+    return { ...row, metadata: { ...meta, displayName: bound.slice(0, 2000), rmwFlowTitle: title, rmwPromptSource: 'request-batch' } };
+  }
+  // 2) Otherwise the title has to match the prompt read at Generate (request or composer).
+  const hasEllipsis = FLOW_TITLE_ELLIPSIS_RE.test(title);
+  const typed = `${flowPromptAtArm || flowLastPromptText || ''}`.trim();
+  const stem = flowComparable(title.replace(FLOW_TITLE_ELLIPSIS_RE, ''));
+  const full = flowComparable(typed);
+  const longEnough = hasEllipsis || full.length >= stem.length + FLOW_TITLE_MIN_EXTRA_CHARS;
+  if (!longEnough || !flowTitleMatchesPrompt(stem, full, { wordsOnly: !hasEllipsis })) {
+    console.debug('[RMW Flow Capture] cut title kept - no matching prompt in the composer', { title, typedChars: typed.length });
+    return row;
+  }
+  return { ...row, metadata: { ...meta, displayName: typed.slice(0, 2000), rmwFlowTitle: title, rmwPromptSource: 'title-match' } };
+}
+
 function onFlowNetworkGenerationMessage(payload) {
   const rows = payload && Array.isArray(payload.rows) ? payload.rows : [];
   const transport = (payload && payload.transport) || 'http';
@@ -2937,7 +3053,7 @@ function onFlowNetworkGenerationMessage(payload) {
     console.debug('[RMW Flow Capture] qualifying row - reporting as live', {
       creationId: evaluation.creationId, settled, isPendingCompletion: Boolean(evaluation.isPendingCompletion),
     });
-    reportFlowGenerationRow(row, { isReconciliation: false });
+    reportFlowGenerationRow(withFullFlowPrompt(row), { isReconciliation: false });
   });
 }
 
@@ -3032,6 +3148,11 @@ function onFlowNetworkMessage(event) {
     return;
   }
 
+  if (data.type === 'FLOW_NETWORK_PROMPT') {
+    onFlowNetworkPrompt(data.payload);
+    return;
+  }
+
   if (data.type === 'FLOW_NETWORK_MEDIA_URL') {
     const mediaId = data.payload?.mediaId ? String(data.payload.mediaId) : '';
     const resolvedUrl = data.payload?.url ? String(data.payload.url) : '';
@@ -3078,3 +3199,22 @@ function start() {
 }
 
 start();
+
+// Round 11 (SEC-R11-F2-01): the launch tickets travel in the #fragment (SEC-057). Cleaning only
+// the query and putting location.hash back left the extension ticket and the 24 h usage ticket
+// in the address bar, the history and any copied URL. Our keys are removed from both; a hash
+// that isn't ours (e.g. #section) is kept as it was.
+function rmwUrlWithoutLaunchTickets() {
+  const keys = ['rmw_extension_ticket', 'rmw_usage_ticket', 'rmw_tool_slug'];
+  const search = new URLSearchParams(window.location.search || '');
+  keys.forEach((key) => search.delete(key));
+  const rawHash = `${window.location.hash || ''}`.replace(/^#/, '');
+  let hash = rawHash;
+  if (keys.some((key) => rawHash.includes(`${key}=`))) {
+    const hashParams = new URLSearchParams(rawHash);
+    keys.forEach((key) => hashParams.delete(key));
+    hash = hashParams.toString();
+  }
+  const query = search.toString();
+  return `${window.location.pathname}${query ? `?${query}` : ''}${hash ? `#${hash}` : ''}`;
+}

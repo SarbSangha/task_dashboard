@@ -49,7 +49,15 @@ def set_thread_muted(db: Session, user_id: int, scope: str, thread_id: int, mute
         .first()
     )
     if muted and not existing:
-        db.add(ChatThreadMute(user_id=user_id, message_scope=scope, thread_id=thread_id))
+        # Round 9 (BUG-B2-02): a double-click inserted twice -> unique conflict 500.
+        from sqlalchemy.exc import IntegrityError
+
+        try:
+            with db.begin_nested():
+                db.add(ChatThreadMute(user_id=user_id, message_scope=scope, thread_id=thread_id))
+                db.flush()
+        except IntegrityError:
+            pass  # the other request already muted it
     elif not muted and existing:
         db.delete(existing)
     db.commit()

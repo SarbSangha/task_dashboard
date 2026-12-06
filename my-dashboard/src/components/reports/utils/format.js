@@ -1,17 +1,25 @@
 // Shared formatting + date helpers for the Reports module.
 
+// Round 9 (BUG-F5-02): the LOCAL calendar date (India time for our users).
+// toISOString() is UTC, so before 05:30 IST "Today" was yesterday and
+// "Last month" came out as Sep 30 - Oct 30.
 export const toISODate = (d) => {
+  if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d)) return d;
   const dt = d instanceof Date ? d : new Date(d);
   if (Number.isNaN(dt.getTime())) return '';
-  return dt.toISOString().slice(0, 10);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
 };
 
 export const presetRange = (preset) => {
   const end = new Date();
   const start = new Date();
   if (preset === 'all') {
-    // All time — start far enough back to include every record from the beginning.
-    return { start: '2000-01-01', end: toISODate(end) };
+    // Round 9 (PERF-F5-06 / PERF-B5-03): the last 2 years (730 days) - the server's
+    // period limit. 2000-01-01 built a ~9,800-day daily series per section (and is
+    // now refused); the platform's data is younger than two years.
+    start.setDate(start.getDate() - 729);
+    return { start: toISODate(start), end: toISODate(end) };
   }
   if (preset === 'today') {
     // start = end = today

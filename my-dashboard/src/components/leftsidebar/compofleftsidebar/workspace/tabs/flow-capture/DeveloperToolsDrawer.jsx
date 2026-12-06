@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { flowCaptureAPI } from '../../../../../../services/api';
 import JsonViewer from './JsonViewer';
 import { formatRelativeTime, normalizeApiError, truncate } from './flowCaptureUtils';
+import { whenVisible } from '../../../../../../utils/visiblePoll'; // PERF-010 (round 10)
 
 // Mirrors envato-capture/DeveloperToolsDrawer.jsx, minus DiagnosticsPanel -
 // Flow has no ingest-stats endpoint (no GET /api/providers/flow/metrics) -
@@ -153,7 +154,7 @@ function LiveCaptureFeed({ active }) {
     };
 
     poll();
-    const timer = window.setInterval(poll, LIVE_FEED_POLL_MS);
+    const timer = window.setInterval(whenVisible(poll), LIVE_FEED_POLL_MS);
     return () => {
       cancelled = true;
       window.clearInterval(timer);

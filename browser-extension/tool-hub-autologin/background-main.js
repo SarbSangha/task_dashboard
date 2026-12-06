@@ -11,19 +11,21 @@ const USAGE_EVENT_RETRY_ALARM = 'retryPendingUsageEvents';
 const USAGE_EVENT_RETRY_QUEUE_LIMIT = 200;
 const USAGE_EVENT_RETRY_MAX_ATTEMPTS = 8;
 const USAGE_EVENT_RETRY_BATCH_LIMIT = 20;
+// Exact dashboard / API hosts only (see content-dashboard.js). A hosting
+// suffix like *.onrender.com or *.workers.dev must never be trusted: anyone
+// can create a free page there and point the extension, with the user's real
+// session token, at their own server.
 const DASHBOARD_HOSTS = new Set([
   'dashboard.ritzmediaworld.in',
   'dashboard.ritzmediaworld.com',
+  'task-dashboard-fg5d.onrender.com',
+  'task-dashboard-1-um9m.onrender.com',
   'localhost',
   '127.0.0.1',
-  '192.168.1.15',
 ]);
-const DASHBOARD_HOST_SUFFIXES = [
-  '.ritzmediaworld.in',
-  '.ritzmediaworld.com',
-  '.onrender.com',
-  '.workers.dev',
-];
+// Local development hosts (this computer only) are the only ones allowed over
+// plain http. The office LAN IP 192.168.1.15 is no longer trusted (SEC-004).
+const DASHBOARD_LOCAL_HOSTS = new Set(['localhost', '127.0.0.1']);
 const FLOW_HOME_URL = 'https://labs.google/fx';
 const FLOW_DIRECT_ROUTE_URL = 'https://labs.google/fx/tools/flow';
 const CREDENTIAL_CONTINUATION_LIMIT = 6;
@@ -405,12 +407,15 @@ function normalizeHostname(value) {
   }
 }
 
+// '' unless the value is an allow-listed dashboard/API origin, so a page can
+// never point the extension (and the session token) at another server.
 function normalizeApiBase(value) {
   const raw = `${value || ''}`.trim();
   if (!raw) return '';
 
   try {
     const url = new URL(raw);
+    if (!isAllowedApiBase(url.origin)) return '';
     return `${url.origin}`.replace(/\/+$/, '');
   } catch {
     return '';
@@ -432,11 +437,14 @@ function toCookieUrl(value) {
   }
 }
 
-function buildAuthCookieCandidateUrls(apiBase, dashboardUrl) {
+// The session cookie is read ONLY for the (allow-listed) server the token will
+// be sent to. Reading it for other hosts (the page URL, DEFAULT_API_BASE) is
+// what let a look-alike page receive the real dashboard session.
+function buildAuthCookieCandidateUrls(apiBase, _dashboardUrl) {
   const seen = new Set();
   const urls = [];
 
-  [apiBase, dashboardUrl, DEFAULT_API_BASE].forEach((value) => {
+  [apiBase].filter((value) => isAllowedApiBase(value)).forEach((value) => {
     const nextUrl = toCookieUrl(value);
     if (!nextUrl || seen.has(nextUrl)) {
       return;
@@ -513,7 +521,12 @@ async function syncAuthContext(message = {}) {
     if (`${stored.sessionToken || ''}`.trim() !== sessionToken) {
       nextValues.sessionToken = sessionToken;
     }
-    nextValues.sessionTokenSyncedAt = Date.now();
+    // PERF-005 (round 10): the dashboard syncs every few seconds; refresh the "last
+    // confirmed" stamp at most once a minute (or when the token changes) instead of
+    // writing chrome.storage on every tick.
+    if (nextValues.sessionToken || Date.now() - Number(stored.sessionTokenSyncedAt || 0) >= 60 * 1000) {
+      nextValues.sessionTokenSyncedAt = Date.now();
+    }
   } else if (`${stored.sessionToken || ''}`.trim()) {
     removeKeys.push('sessionToken');
     removeKeys.push('sessionTokenSyncedAt');
@@ -548,13 +561,36 @@ function isAllowedDashboardUrl(value) {
   try {
     const url = new URL(`${value || ''}`);
     const hostname = `${url.hostname || ''}`.toLowerCase();
-    if (DASHBOARD_HOSTS.has(hostname)) return true;
-    if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(hostname)) return true;
-    return DASHBOARD_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
+    if (!DASHBOARD_HOSTS.has(hostname)) return false;
+    return url.protocol === 'https:' || (url.protocol === 'http:' && DASHBOARD_LOCAL_HOSTS.has(hostname));
   } catch {
     return false;
   }
 }
+
+// The API server follows the same exact-host rule as the dashboard page.
+function isAllowedApiBase(value) {
+  return isAllowedDashboardUrl(value);
+}
+
+// One-time clean-up: an older build accepted any *.onrender.com /
+// *.workers.dev page, so a stored apiBase may point at a stranger's server.
+// Reset it and drop the token that may have been sent there (the user's
+// dashboard tab re-syncs a fresh one within seconds).
+async function sanitizeStoredApiBase() {
+  const stored = await chrome.storage.local.get(['apiBase', 'sessionTokenByApiBase']);
+  const storedApiBase = `${stored.apiBase || ''}`.trim();
+  if (storedApiBase && !isAllowedApiBase(storedApiBase)) {
+    await chrome.storage.local.set({ apiBase: DEFAULT_API_BASE });
+    await chrome.storage.local.remove(['sessionToken', 'sessionTokenSyncedAt']);
+  }
+  const byBase = stored.sessionTokenByApiBase || {};
+  const kept = Object.fromEntries(Object.entries(byBase).filter(([base]) => isAllowedApiBase(base)));
+  if (Object.keys(kept).length !== Object.keys(byBase).length) {
+    await chrome.storage.local.set({ sessionTokenByApiBase: kept });
+  }
+}
+runSafeStartupTask(sanitizeStoredApiBase);
 
 function isLoginContinuationPage(toolSlug, pageUrl, hostname) {
   const allowedHosts = TOOL_LOGIN_CONTINUATION_HOSTS[normalizeToolSlug(toolSlug)] || [];
@@ -1579,12 +1615,9 @@ function appendExtensionLaunchParamsToUrl(launchUrl, toolSlug, extensionTicket =
 
   try {
     const url = new URL(rawUrl);
-    if (ticket && !url.searchParams.get('rmw_extension_ticket')) {
-      url.searchParams.set('rmw_extension_ticket', ticket);
-    }
-    if (usageTicket && !url.searchParams.get('rmw_usage_ticket')) {
-      url.searchParams.set('rmw_usage_ticket', usageTicket);
-    }
+    // SEC-057 (round 10): launch tickets only in the #fragment below - a query string
+    // is sent to (and logged by) the third-party tool's servers; the fragment never is.
+    // Every content script reads the fragment. The tool slug (not secret) stays in the query.
     if (normalizedSlug && !url.searchParams.get('rmw_tool_slug')) {
       url.searchParams.set('rmw_tool_slug', normalizedSlug);
     }
@@ -1751,6 +1784,12 @@ async function cleanupToolSessionForClosedTab(tabId) {
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(['apiBase', 'sessionToken']);
+  if (stored.apiBase && !isAllowedApiBase(stored.apiBase)) {
+    // Never send the token to a non-allow-listed server (see sanitizeStoredApiBase).
+    await sanitizeStoredApiBase();
+    stored.apiBase = DEFAULT_API_BASE;
+    stored.sessionToken = '';
+  }
   const apiBase = (stored.apiBase || DEFAULT_API_BASE).replace(/\/+$/, '');
   let sessionToken = (stored.sessionToken || '').trim();
 
@@ -1825,7 +1864,7 @@ async function fetchWithRetry(url, options, { attempts = 3, baseDelayMs = 400 } 
 
 async function fetchCredential(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const normalizedToolSlug = normalizeToolSlug(message.toolSlug);
   const providedExtensionTicket = `${message.extensionTicket || ''}`.trim();
   let directLaunch = await getActiveLaunch(tabId, message.toolSlug);
@@ -2088,7 +2127,7 @@ async function checkSingleSeatSessionStatus(message) {
 
 async function fetchOtp(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -2136,7 +2175,7 @@ async function fetchOtp(message, senderTabId = 0, openerTabId = 0) {
 
 async function fetchOtpBaseline(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -2176,7 +2215,7 @@ async function fetchOtpBaseline(message, senderTabId = 0, openerTabId = 0) {
 
 async function fetchAuthLink(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -2682,7 +2721,24 @@ function scheduleUsageRetry(delayMs = 60 * 1000) {
   setTimeout(() => flushPendingUsageEvents().catch(() => {}), Math.max(5000, delayMs));
 }
 
+// BUG-005 (round 10): the usage-event retry queue's read-modify-writes run under one lock,
+// and a flush merges its results into the LATEST queue - it used to write back the list it
+// read before uploading, deleting every report enqueued during the upload.
+let usageRetryQueueLock = Promise.resolve();
+
+function withUsageRetryQueueLock(task) {
+  const run = usageRetryQueueLock.then(() => task());
+  usageRetryQueueLock = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+let usageRetryFlushInFlight = null;
+
 async function enqueueUsageEventRetry(payload, error) {
+  return withUsageRetryQueueLock(() => enqueueUsageEventRetryLocked(payload, error));
+}
+
+async function enqueueUsageEventRetryLocked(payload, error) {
   const now = Date.now();
   const queue = await readUsageRetryQueue();
   const key = usageRetryKey(payload) || `usage_${now}_${Math.random().toString(36).slice(2)}`;
@@ -2709,28 +2765,36 @@ async function enqueueUsageEventRetry(payload, error) {
   return queuedItem;
 }
 
-async function flushPendingUsageEvents() {
+function flushPendingUsageEvents() {
+  // One flush at a time (alarm + timer + startup could overlap and post the same items twice).
+  if (!usageRetryFlushInFlight) {
+    usageRetryFlushInFlight = flushPendingUsageEventsOnce().finally(() => { usageRetryFlushInFlight = null; });
+  }
+  return usageRetryFlushInFlight;
+}
+
+async function flushPendingUsageEventsOnce() {
   const queue = await readUsageRetryQueue();
   if (!queue.length) return { attempted: 0, remaining: 0 };
 
   const settings = await getSettings();
   const now = Date.now();
-  const remaining = [];
+  const outcome = new Map(); // key -> the item's new state, or null when it is done
   let attempted = 0;
 
   for (const item of queue) {
     if (attempted >= USAGE_EVENT_RETRY_BATCH_LIMIT || Number(item.nextAttemptAt || 0) > now) {
-      remaining.push(item);
       continue;
     }
 
     attempted += 1;
+    outcome.set(item.key, null);
     try {
       await postUsageEvent(settings, item.payload);
     } catch (error) {
       const attempts = Number(item.attempts || 0) + 1;
       if (attempts < USAGE_EVENT_RETRY_MAX_ATTEMPTS && isRetryableUsageEventError(error)) {
-        remaining.push({
+        outcome.set(item.key, {
           ...item,
           attempts,
           lastError: `${error?.message || error || 'Usage event retry failed'}`.slice(0, 500),
@@ -2740,7 +2804,16 @@ async function flushPendingUsageEvents() {
     }
   }
 
-  await writeUsageRetryQueue(remaining);
+  const remaining = await withUsageRetryQueueLock(async () => {
+    const latest = await readUsageRetryQueue();
+    const merged = [];
+    for (const item of latest) {
+      if (!outcome.has(item.key)) { merged.push(item); continue; }
+      const next = outcome.get(item.key);
+      if (next) merged.push(next);
+    }
+    return writeUsageRetryQueue(merged);
+  });
   const nextDueAt = remaining.reduce((min, item) => {
     const nextAttemptAt = Number(item.nextAttemptAt || 0);
     return nextAttemptAt > 0 ? Math.min(min, nextAttemptAt) : min;
@@ -2877,7 +2950,7 @@ async function tryFetchChatgptTotpFromFlow(settings, message, openerTabId = 0) {
 
 async function fetchTotp(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -2924,7 +2997,7 @@ async function getActiveKlingLaunch(tabId) {
 }
 
 async function handleKlingFetchMyActiveTasksMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveKlingLaunch(tabId);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveKlingLaunch(openerTabId);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -2936,8 +3009,11 @@ async function handleKlingFetchMyActiveTasksMessage(message, senderTabId = 0, op
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
     // Tells the backend to validate the ticket against the Kling tool row
     // instead of defaulting to Freepik (see tasks_router.py's
     // _resolve_generation_gate_tool) - without this a perfectly valid Kling
@@ -2950,7 +3026,7 @@ async function handleKlingFetchMyActiveTasksMessage(message, senderTabId = 0, op
     const response = await fetch(`${settings.apiBase}/api/tasks/my-active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {
@@ -2964,7 +3040,7 @@ async function handleKlingFetchMyActiveTasksMessage(message, senderTabId = 0, op
 }
 
 async function handleKlingFetchActiveClientsMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveKlingLaunch(tabId);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveKlingLaunch(openerTabId);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -2976,8 +3052,11 @@ async function handleKlingFetchActiveClientsMessage(message, senderTabId = 0, op
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
     // See the identical comment in handleKlingFetchMyActiveTasksMessage above.
     params.set('tool_slug', 'kling-ai');
 
@@ -2987,7 +3066,7 @@ async function handleKlingFetchActiveClientsMessage(message, senderTabId = 0, op
     const response = await fetch(`${settings.apiBase}/api/clients/active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {
@@ -3004,7 +3083,7 @@ async function handleKlingFetchActiveClientsMessage(message, senderTabId = 0, op
 // the generation it belongs to (backend utils/kling_trade_credits.py).
 async function syncKlingLedger(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -3035,7 +3114,7 @@ async function syncKlingLedger(message, senderTabId = 0, openerTabId = 0) {
 // Kling's credit balance -> backend "credits left" (backend utils/kling_balance.py).
 async function syncKlingBalance(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -3067,7 +3146,7 @@ async function syncKlingBalance(message, senderTabId = 0, openerTabId = 0) {
 
 async function reportUsageEvent(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;

@@ -1,0 +1,692 @@
+[
+ {
+  "id": "PERF-B3-01",
+  "verdict": "partly",
+  "reason": "Real improvement: per-worker BoundedSemaphore(1) with 30 s wait then 503 (rmw_data_export_router.py:1286-1297, used at 1353 and 1732); unused JSON/Text columns + User.avatar deferred (843-898); one 150k-row budget per workbook (1253-1259). Records view uses _filtered_sheet_query, not _query_rows, so the defer analysis cannot cause lazy loads there. Smoke test green. Left (and fix_note says so): _build_workbook still uses full-mode Workbook() (1248) and keeps all sheets' ORM rows in sheet_results (1268) until the summary is written, then copies BytesIO -> bytes -> excel_safe (1276-1280). An unfiltered export of a busy tool can still hold up to 150k rows x ~20 cols (~3M openpyxl cells) plus the ORM rows in one worker.",
+  "repair": "Build with Workbook(write_only=True) (summary sheet needs aggregates only - compute them per sheet and drop rows after writing) or lower RMW_EXPORT_MAX_TOTAL_ROWS default; use yield_per when writing."
+ },
+ {
+  "id": "PERF-B5-11",
+  "verdict": "partly",
+  "reason": "Connection part fixed: all reads (tasks, _task_rows, kpis, filter text, capped history in 1000-id chunks) happen before db.close() at task_report_router.py:622, and nothing after it touches the session (task_text/rows precomputed at 592/601). Deferred metadata_json/current_assignee_ids_json/approver_ids_json (588) are not read by _task_rows (335-369) so no lazy loads. Shares the RMW export slot (565-568, 503 when busy). History capped at TASK_EXPORT_MAX_HISTORY_ROWS=200k (605). Left (fix_note says so): full-mode Workbook() at 630 with up to 50,000 tasks x 21 cols (result/description up to 32,000 chars each kept in task_text at 601) plus up to 200,000 history rows, then BytesIO + copy - memory blow-up is reduced but not closed.",
+  "repair": "Use Workbook(write_only=True) (WriteOnlyCell for header styles / late fill; summary sheet written first from aggregates) or lower TASK_EXPORT_CAP / history cap defaults; truncate result/description in SQL (substr) instead of loading full text."
+ },
+ {
+  "id": "PERF-B5-03",
+  "verdict": "fixed",
+  "reason": "check_period_bounds (utils/usage_intelligence/service.py:111-121) refuses years outside 2000-2100 and spans > 731 days with 400; called by resolve_period (163) and reports_router._resolve_period (109-111) before any series is built. Ran locally: start=1000-01-01&end=9998-12-31 -> HTTPException 400; 2024-01-01..2025-12-31 -> ok. Credit Report ReportFilters.build/shifted also go through resolve_period, so the bound applies there too (intended). Side note (BUG-B5-02 territory, not this finding): end=0001-01-05 with no start still raises OverflowError at service.py:156 (e - timedelta(days=29)) before the bound check - same at reports_router.py:106.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B6-26",
+  "verdict": "partly",
+  "reason": "check_workbook_size now sums every zip member and refuses >100:1 ratios above 50 MB (services/sheets/public_export.py:166-171) - correct for parse_workbook (190-191). But check_workbook_size is only called from parse_workbook. The ranking parser loads the same bytes with no check: services/sheets/ranking.py:283 load_workbook(io.BytesIO(data), data_only=True). inspect_sheet calls parse_ranking_workbook(data) at services/sheets/__init__.py:50 BEFORE parse_workbook (52), and poll_sheet for KEYWORD_RANKING sheets (__init__.py:103-104) never calls the check at all. So the finding's own trigger (Add Sheets -> inspect_sheet on a sheet with a multi-GB sharedStrings.xml) still reaches load_workbook unchecked, as does polling a tracked ranking sheet.",
+  "repair": "Call check_workbook_size(data) once right after fetch_workbook_bytes (or at the top of parse_ranking_workbook as well as parse_workbook), so every load_workbook in services/sheets is preceded by it."
+ },
+ {
+  "id": "REL-B6-10",
+  "verdict": "fixed",
+  "reason": "db_migrations.py:1558-1584 runs _ensure_postgres_schema in engine.begin() with SET LOCAL lock_timeout (MIGRATION_LOCK_TIMEOUT_MS, default 10 s, min 1 s) as the first statement, retries up to 3x on 55P03/'lock timeout' (OperationalError) with backoff, then re-raises; ensure_operational_schema (1590) is the only caller (run_db_migrations.py:76 and main.py:591 both go through it). _ensure_postgres_schema has no inner except that would swallow the timeout. Any single lock wait - and hence the queue of later SELECTs behind a waiting ALTER - is now bounded to ~10 s. Smoke test shows the retry path ('[migrations] a table was busy (lock timeout) - retrying (1/2)'). Not done (optional in the fix): per-step transactions / CONCURRENTLY; Base.metadata.create_all before it still has no lock_timeout but only creates missing tables.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B3-03",
+  "verdict": "fixed",
+  "reason": "routers/ai_library_router.py:902-910: every use of /preview/{token} resolves data['by'] to a User and refuses (404) unless is_active, not is_deleted, has_feature_access(viewer,'ai_library') (same check as require_ai_library_access, utils/permissions.py:104-124) and _viewable_upload(db, u, viewer) still returns the record - all before the Drive stream. Un-share, grant removal and deactivation now take effect immediately. Tokens already in circulation carry 'by', so no break. Remaining by design: while B still has access the URL is still a multi-use bearer link for the hour (fix marked that as optional).",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B3-03",
+  "verdict": "fixed",
+  "reason": "utils/safe_compare.equal_secret encodes str with utf-8/surrogateescape and compares bytes (never raises). _decode_ticket uses it at routers/it_tools_router.py:1692, so 'a.\u00c3\u00a9' now returns 400 'Invalid launch ticket' instead of TypeError 500; payload is only parsed after a valid signature. Also applied in reports_router.py:4071/4077 (asset links), services/telegram_alerts.py:440, auth.py:619. Remaining compare_digest sites already use bytes (sheet_activity_router.py:51, utils/file_access.py:76, notification_bus.py:74). grep shows no text compare_digest left.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B4-04",
+  "verdict": "fixed",
+  "reason": "providers/sync_cursor_common.create_cursor_safely: 404 'Unknown tool account' when the credential does not exist (FK case), INSERT inside db.begin_nested() + flush, on IntegrityError re-selects the winner's row (unique case), then commit/refresh. Used by get_or_create_cursor in heygen/sync.py:41, freepik/sync.py:38, envato/sync.py:28, higgsfield/sync.py:35 - the only SyncCursor constructors left in providers/. Callers (the four router.py sync/cursor endpoints and report_sync_progress) keep the same signature/return type. Smoke test green.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B6-29",
+  "verdict": "fixed",
+  "reason": "Both in-repo locations now send HSTS: render.yaml:70-72 (static site /*: Strict-Transport-Security max-age=31536000) and backend/main.py:1087 in _SPA_HEADERS (used by _spa_index, 1091-1092). No includeSubDomains is a deliberate, documented choice. Caveat, outside the repo: HANDOFF.md:30 says production is 2 uvicorn workers behind nginx on a droplet; if nginx serves the SPA itself, neither header reaches browsers. FIX_LOG.md:154 notes this, but HANDOFF.md section 10 (line 401, the 'add to nginx' checklist) still lists only X-Frame-Options/CSP - add 'add_header Strict-Transport-Security \"max-age=31536000\" always;' there so it is not forgotten.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B1-08",
+  "verdict": "fixed",
+  "reason": "utils/avatar_urls.py:118-128: the rescan compares _key_of(value) with the wanted key and keeps the match in a local 'found', re-remembered after the scan and returned directly - it can no longer be evicted during its own scan. MAX_CACHED raised to AVATAR_CACHE_MAX default 1000 (min 100) at line 32, so other keys looked up in the 60 s rescan window stay cached as long as the company has <=1000 photos (residual only above that, acceptable for a low). No caller signature change (avatar_router still calls avatar_image(db, key)).",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B5-12",
+  "verdict": "partly",
+  "reason": "Duplicate part fixed: Usage Intelligence _load_generation_facts drops dedupe.drop_ids and re-attributes kept rows to the starter via a CASE on id (utils/usage_intelligence/service.py:703-728, rules from utils/credit_report/dedupe.py:160-173 = same find_recorded_twice call as the Credit Report); /reports/kling/accounts filters ~id.in_(kling_duplicate_event_ids(...)) (routers/reports_router.py:1464-1470). The same CASE object is used in SELECT and GROUP BY so the bind params render identically. Left (fix_note says so, and it was part of the finding's fix): Usage Intelligence still counts func.count(ITPortalToolUsageEvent.id) over every Kling event type as 'generations' (service.py:715), with no event_type == KLING_GENERATION_EVENT filter, whereas kling_accounts counts generations with gen_filter (reports_router.py:1454, 1474). So UI generation counts still exceed the Credit Report / Kling accounts page for the same period.",
+  "repair": "In _load_generation_facts count generations as func.count(ITPortalToolUsageEvent.id).filter(ITPortalToolUsageEvent.event_type == KLING_GENERATION_EVENT) (and success/fail likewise), keeping credits summed over all non-dropped rows as the Credit Report does."
+ },
+ {
+  "id": "SEC-B1-07",
+  "verdict": "fixed",
+  "reason": "PasswordChangeRequestPayload now requires current_password (routers/auth_router.py:723-728) and request_password_change verifies it before creating the request (1549-1551, 400 otherwise). The only other creator of a password_change request is PUT /password (1785), which already checks the current password. Frontend: requestPasswordChange (my-dashboard/src/services/api.js:623) is defined but no .jsx calls it, so no UI breaks. Password policy aligned to min 8 in schemas.UserCreate:10, PasswordUpdate:45, ResetPasswordRequest:58, auth_router.UserRegister:703. Smoke test checks both.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B1-10",
+  "verdict": "partly",
+  "reason": "New writes are closed: _normalize_avatar (routers/auth_router.py:553-568) accepts only data:image/(jpeg|jpg|png|webp|gif); /avatar (1282) and /profile (1338-1346) use it, the re-sent current-photo link is matched by hash (571-578); no other code assigns User.avatar. avatar_url (utils/avatar_urls.py:56-60) now returns None for any stored non-data value other than /api/avatars/... . But the fix_note's 'never hands an old stored external / // value to browsers' is not true everywhere: GET /api/auth/department/{department_name}/users returns the raw column - routers/auth_router.py:1416 \"avatar\": user.avatar - without avatar_url, and there is no migration clearing old non-data avatars (db_migrations.py has no avatar step). A user who stored 'https://attacker.example/p.gif' or '//attacker.example/x' before the fix still has it sent to every logged-in colleague who opens a department user list (the finding names department users as a sink). (Same line also ships full base64 photos.)",
+  "repair": "Use avatar_url(user.avatar) at routers/auth_router.py:1416 (and for consistency 1266/1300), or add a one-off migration: UPDATE users SET avatar = NULL WHERE avatar IS NOT NULL AND avatar NOT ILIKE 'data:image/%'."
+ },
+ {
+  "id": "SEC-B2-03",
+  "verdict": "fixed",
+  "reason": "routers/archive_router.py:370-375: DELETE /api/archive/tasks/{id}/permanent now returns 403 unless current_user.is_admin or has_any_role(admin/super_admin), before any lookup; the creator-only path is gone. Deletion is still logged (393-401). No frontend caller, so no UI impact; restore stays creator-only.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B3-06",
+  "verdict": "fixed",
+  "reason": "_resolve_usage_event_user_by_id now refuses is_deleted OR not is_active (routers/it_tools_router.py:2901-2906); it is the user resolver for both usage tickets (2943) and extension tickets (2962), which _resolve_usage_event_actor uses - so /api/clients/active (clients_router.py:65), /extension/usage-event, balance/subscription posts and session/status all stop for a deactivated user. /launch/{ticket} checks is_active and is_deleted (6327-6329). Other _decode_ticket sites (1836, 3231, 4803, 4937) also require a session current_user whose id must match the ticket (sessions are revoked on deactivate); 1616 only picks the tool. deactivate_user clears ITPortalTool.active_session_* for tools locked by the user (admin_router.py:407-414) before the commit.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B4-02",
+  "verdict": "fixed",
+  "reason": "resolve_chatgpt_credential (providers/chatgpt/capture.py:61-75) and resolve_claude_credential (providers/claude/capture.py:61-75) now delegate to routers.it_tools_router._resolve_usage_event_credential (1211-1237), which honours an explicit id only if it is the caller's own / linked company account / launched in the last 24 h, else falls back to the caller's resolved credential. Capture routes pass the first event's credential_id as the hint (chatgpt/router.py:67-72, claude/router.py:68-73); the health pings at chatgpt/router.py:170-175 and claude/router.py:179-184 go through the same resolver (store resolved id, never payload.credential_id). Signatures unchanged.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B4-04",
+  "verdict": "fixed",
+  "reason": "All 8 routers that call record_health_ping (chatgpt:173, claude:182, envato:320, epidemicsound:411, freepik:249, heygen:233, higgsfield:232, splice:320) now always call resolve_<provider>_credential(..., explicit_credential_id=payload.credential_id) and store credential.id or None (e.g. providers/heygen/router.py:228-241). Each resolver delegates to _resolve_usage_event_credential (checked in every providers/<p>/capture.py), so another person's / another tool's id falls back to the caller's own credential. Remaining raw payload.credential_id uses (envato:352, freepik:285, heygen:268, higgsfield:267) are the sync-cursor endpoints, the separately accepted SEC-050, as the fix_note states.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B4-06",
+  "verdict": "fixed",
+  "reason": "providers/capture_access.py:23-34: the early return now covers only owner_user_id == user.id or is_admin; an unowned row (owner None) falls through to _resolve_tool_credential(db, tool_id, user.id) and 403s for someone not assigned to the tool (and for tool_id None). All 6 call sites listed (elevenlabs/router.py:276, suno:327, envato:232, epidemicsound:242 and 326, splice:234) pass the row's tool_id/owner unchanged, so assigned teammates on a shared account still push media.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B6-23",
+  "verdict": "fixed",
+  "reason": "utils/safe_fetch.ip_is_public (54-68) is an is_global allow-list with IPv4-mapped and NAT64 (64:ff9b::/96) unwrapped; used by the mirror peer check _peer_is_public (81) and by credit_report/output_media._public_host (94-97) - no deny-list copies left in routers/utils/services/providers. Ran locally: 100.100.100.200, 100.64.0.1, ::ffff:10.0.0.1, 64:ff9b::a9fe:a9fe, 192.0.0.8, 169.254.169.254, fe80::1%eth0 -> False; 8.8.8.8, 2606:4700::1 -> True.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B1-05",
+  "verdict": "fixed",
+  "reason": "auth.py:141-147: when Redis is required, a failed connect/ping now raises RuntimeError('Redis is unavailable') from exc, so every failure path out of _get_redis_client is RuntimeError (cooldown 166, lock busy 178, missing URL 128, connect 147) and _redis_get_for_session's except RuntimeError (226) applies the CHK-002 outage fallback. No caller catches redis-specific exception types from _get_redis_client (grep for RedisError/ConnectionError in auth.py and auth_router.py finds none), so nothing relied on the old type. The probing request still pays the 2 s connect timeout once per cooldown (inherent).",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B1-07",
+  "verdict": "fixed",
+  "reason": "routers/admin_router.py:332-339 and routers/auth_router.py:1688-1696: on an expired pending password the handler sets pending_password.status='expired' (+consumed_at), req.status='rejected' with a review note (reviewed_at/by were already set at admin_router.py:313-315), db.commit(), then raises 400. The outer except HTTPException -> db.rollback() now has nothing to undo, so the request leaves the pending list and the user can submit a new one. The user row's FOR UPDATE lock is released by that commit. Smoke test covers it.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B2-05",
+  "verdict": "fixed",
+  "reason": "routers/tasks_router.py:1953-1965 _status_filter maps a value ('submitted') or a name ('SUBMITTED') to TaskStatus, else 400; both sinks use it and skip 'all' (inbox 5565-5566, all-tasks 5813-5814). The column now always receives an enum member, so no StatementError/LookupError 500. No other Task.status == <raw query string> left in routers.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B2-11",
+  "verdict": "fixed",
+  "reason": "routers/archive_router.py:41-53: the creator filter ArchivedTask.task_data['creatorId'].as_integer() == current_user.id is applied in SQL before count(), offset and limit, so total and pages are the caller's own archives. task_data is a JSON column (models_new.py:1635) and creatorId is always written from Task.creator_id (an int or null, models_new.py:422), so the CAST cannot fail on stored data. The leftover Python check at line 61 is now redundant but harmless. Response shape unchanged. Smoke test: own week-old archive on page 1 after 60 others.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B3-05",
+  "verdict": "partly",
+  "reason": "tool_balance._number (utils/tool_balance.py:48-57) now rejects non-finite values and > MAX_REASONABLE_BALANCE, which closes the Suno trigger (suno_balance.py:66-75 int(visuals) etc.) and every parser built on _number; all callers already treated > MAX as invalid, so no behaviour loss. But the Kling balance parser has its own number helpers that were not touched: utils/kling_balance._credits (44-49) does float() with only a >=0 check, and _when (52-60) calls datetime.utcfromtimestamp outside any try. Ran locally: parse_kling_points({'total':500,'points':[{'balance':500,'amount':'Infinity','type':'member'}]}) returns a pot with \"granted\": Infinity (invalid JSON for Postgres, the finding's second impact); a pot balance of 'Infinity' with a finite data.total also passes (total check at 104 only looks at total); _when('Infinity') -> OverflowError and _when(1e20) -> OSError, uncaught -> 500 from POST /api/it-tools/extension/kling/balance (it_tools_router.py:3926), reachable with a usage/extension ticket.",
+  "repair": "In utils/kling_balance.py: _credits -> return None unless math.isfinite(value) and 0 <= value/100 <= MAX_REASONABLE_BALANCE; _when -> require math.isfinite(value) and wrap utcfromtimestamp in try/except (OverflowError, OSError, ValueError) returning None."
+ },
+ {
+  "id": "BUG-B3-09",
+  "verdict": "partly",
+  "reason": "rmw_data_export_router._parse_date (643-653) now 400s for years outside 2000-2100, which covers parse_tool_filters (671-672) and so every admin tool export/records/preview path (/{tool_key}, /{tool_key}/rows, /{tool_key}/preview -> _filtered_sheet_query/_query_rows). But the Kling export in the same router, GET /api/rmw-data/kling (rmw_data_export_router.py:1339-1358), does not use _parse_date: it takes KlingFilterParams (generation_records_router.py:460, date_from/date_to: Optional[date] = Query(None), _validate at 518-532 has no year bound) and applies dates in apply_kling_filters at generation_records_router.py:624-627 (datetime.combine(f.date_to + timedelta(days=1), ...) - IST_OFFSET). GET /api/rmw-data/kling?date_to=9999-12-31 (or date_from=0001-01-01) still raises OverflowError -> 500; the same holds for the Kling records list using KlingFilterParams (generation_records_router.py:710).",
+  "repair": "Add the same 2000-2100 year check to KlingFilterParams._validate (generation_records_router.py:518-532) for date_from/date_to (400), so the Kling export and Kling records list are covered too."
+ },
+ {
+  "id": "BUG-B4-03",
+  "verdict": "partly",
+  "reason": "All listed paths are fixed: _int catches OverflowError and clamps to int4 (providers/claude_code/otlp.py:108-113); _float_or_none drops non-finite (116-123); _nanos_to_utc wraps fromtimestamp (139-142); _dicts skips non-dict items at resourceLogs/scopeLogs/logRecords (102-105, 184-187); RecursionError -> 400 in the body read (router.py:168) and around parse_logs (router.py:239-242). But one more OverflowError path in the same parser is still uncaught: _iso_to_utc (otlp.py:145-154) catches only ValueError, and parsed.astimezone(timezone.utc) overflows for an aware timestamp at the edge of the range. Ran locally: _iso_to_utc('0001-01-01T00:00:00+05:00') and ('9999-12-31T23:00:00-05:00') -> OverflowError; parse_logs on a record whose event.timestamp attribute is '0001-01-01T00:00:00+05:00' -> OverflowError, which _receive_logs_sync (router.py:239-242, catches RecursionError only) lets through as a 500. event.timestamp is checked first (otlp.py:192), so any token holder can send it.",
+  "repair": "In _iso_to_utc catch (ValueError, OverflowError) around both fromisoformat and astimezone (return None), and optionally reject years outside 2000-2100 so it falls back to timeUnixNano / now."
+ },
+ {
+  "id": "LEAK-B2-01",
+  "verdict": "fixed",
+  "reason": "Every except-Exception in routers/archive_router.py (86, 134, 216, 273, 307, 355, 413) and routers/drafts_router.py (224, 256, 285, 381, 420) now returns a fixed detail; str(e) only goes to the server print. Each has an 'except HTTPException: raise' before it, so deliberate 401/403/404/400s pass through unchanged. approvals.py is not mounted (main.py:975-977), so leaving it is correct. Draft save/update still answer 400 (not 500) on unexpected errors, same status as before - only the text changed.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B5-02",
+  "verdict": "fixed",
+  "reason": "backend/routers/reports_router.py:109-111 and utils/usage_intelligence/service.py:163 call check_period_bounds (service.py:111-121) before any datetime arithmetic; years <2000 / >2100 and spans >731 days raise HTTPException 400, so 0001-01-01 / 9999-12-31 no longer reach timedelta overflow. Frontend 'All time' preset was moved to 730 days (my-dashboard/src/components/reports/utils/format.js:17-22) so it stays inside the cap; credit_report facts.shifted() only shifts to a comparable earlier window.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B5-10",
+  "verdict": "fixed",
+  "reason": "backend/routers/task_report_router.py:545-552 _history_ist treats naive timestamps as UTC and converts to IST; used for the 'When (IST)' column at :714. timezone imported at :20, IST defined at :46. None handled.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B6-06",
+  "verdict": "fixed",
+  "reason": "backend/utils/edge_cache.py:29-47: off-loop callers (FastAPI threadpool, which runs via anyio.to_thread so the loop token is set) now hop to the loop with anyio.from_thread.run_sync(_schedule, ...) - it waits only for the scheduling hop, not the purge; _schedule (:21-25) keeps tasks in module-level _PENDING with add_done_callback(discard). Threads not started by anyio still skip, but now with a debug log instead of silently; that matches the old behaviour for scripts.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B6-08",
+  "verdict": "regression",
+  "reason": "The 31st->28th drift is fixed, but backend/utils/tool_renewal_service.py:410 sets anchor_day = max(renewal_date.day, purchase_date.day), so any account whose purchase day is later than its billing day gets its renewal moved to the purchase day. This happens whenever renewal_date was set on its own: the admin edits it (it_tools_router.py:5259-5260) or the subscription sync writes the tool's nextChargeDate without touching purchase_date (utils/tool_subscription.py:454-458). I checked in the venv: MONTHLY renewal 2026-03-05, purchase 2026-01-31, today 2026-03-06 -> stores renewal 2026-04-30 (it was 2026-04-05 before the fix). YEARLY renewal 2026-03-10, purchase 2025-03-25 -> 2027-03-25 (it should be 2027-03-10). The wrong date is saved and drives renewal alerts and days-left.",
+  "repair": "Use the purchase day only when the renewal date looks like a month-end clamp: anchor_day = purchase_date.day if (purchase_date and purchase_date.day > renewal_date.day and renewal_date.day == monthrange(renewal_date)[1]) else renewal_date.day. Add a smoke case with a mid-month billing day earlier than the purchase day."
+ },
+ {
+  "id": "CHK-ALL-03",
+  "verdict": "fixed",
+  "reason": "backend/database_config.py:304-316: the semaphore is now taken in the do_connect dialect event before dialect.connect, and given back if connect raises. It is released on pool 'close' (:318-323; NullPool closes on check-in) and on close_detached (:325-337). A saturated limiter raises ConnectionPoolSaturatedError without opening a pooler connection; it is not a DBAPI error, so SQLAlchemy does not wrap it, and main.py:929 still maps it to 503. round9_lows_smoke CHK-ALL-03 checks (tests/round9_lows_smoke.py:662-703) pass. Minor note, not a regression: if a pool 'connect' / first_connect listener raises after do_connect has succeeded, the record never closes, so that slot leaks. The local _set_session_timeouts listener swallows its errors; only dialect.initialize on the first connect could raise.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B4-01",
+  "verdict": "partly",
+  "reason": "The write side is closed. backend/providers/chatgpt/media.py:299-300 returns early when the asset id matches another user's row, the position fallback is scoped to the caller (:231), and the conversation link is limited to the caller's own or unowned conversations (:190-192). The read-back the finding describes still works: store_media_asset returns the other user's row unchanged, and providers/chatgpt/router.py:279 sends CaptureMediaOut(data=asset.to_dict()), which includes url, sourceUrl, thumbnailUrl, prompt, altText, conversationId and userId (models.py:691-716). Trigger: user B POSTs /capture/media with provider_asset_id equal to A's asset id and gets A's stored file URL and prompt back.",
+  "repair": "For a foreign row, return 409/403 instead of the row, or a minimal stub (id, status) with no url, prompt or source fields. Do not call to_dict() on someone else's asset in capture_media."
+ },
+ {
+  "id": "SEC-B4-05",
+  "verdict": "fixed",
+  "reason": "All three capture upload paths now store through the allow-list sanitiser: providers/chatgpt/attachments.py:78-80, providers/chatgpt/media.py:171-173 and providers/claude/attachments.py:81-83. They call routers.upload._safe_stored_content_type (upload.py:500-510), which keeps only known inert types and turns text/html, image/svg+xml, XML and JS into application/octet-stream. A data:text/html payload named report.png is no longer served as a live page. One leftover from the finding's impact was not changed: these paths still store a permanent public R2 URL instead of a key presigned on read (media.py:175). That is a secondary hardening item; the active-content trigger itself is closed.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B1-10",
+  "verdict": "fixed",
+  "reason": "backend/routers/direct_signin_router.py:215-229: the insert now runs in a savepoint (begin_nested plus flush). A unique conflict rolls back only the savepoint, then re-reads the grant; under READ COMMITTED the new statement sees the other request's committed row, and the code updates that row. Any other IntegrityError, where the re-read finds nothing, is re-raised. The rest of the update, audit and commit path is unchanged.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B2-06",
+  "verdict": "fixed",
+  "reason": "backend/routers/tasks_router.py:2109-2124: mark_seen now loads every (task, user) row, updates the oldest and deletes the rest. :2127-2135 _dedupe_views keeps the latest view per (task, user), and all three 'seen by' readers use it (:3084, :3311, :8476). The first-open race can still insert two rows, since there is no unique index (the fix_note says so), but nobody sees them twice and the next mark_seen folds them. If two mark_seen calls delete the same extra row at once, SQLAlchemy only warns about the 0-row DELETE (no version_id_col), so there is no new crash.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B3-02",
+  "verdict": "fixed",
+  "reason": "backend/routers/extension_release_router.py:102-108 _lock_current_flag takes pg_advisory_xact_lock (utils/db_locks.py:15-21) before the clear-then-set in both publish (:260-264) and make-current (:326-329). The UPDATE that runs after the lock gets a fresh READ COMMITTED snapshot, so it clears the row the other transaction just committed. Both readers now ORDER BY uploaded_at DESC (:113-114 zip, :123-125 version.json), so even rows that are already duplicated resolve to the same release. Remaining gap, not part of this finding: publish's 'newer than current' check (:255-257) runs before the lock.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B3-07",
+  "verdict": "fixed",
+  "reason": "backend/routers/it_tools_router.py:2686-2699: _normalize_lifecycle_timestamp rejects non-finite values and also catches OverflowError. :2791-2802 _clean_lifecycle_event turns stage/source/transport into short strings (or None) and capturedAt into an int or None, so the key tuples are always hashable. Stored lifecycleEvents are cleaned on every merge (:2806-2810), which means rows already poisoned now merge without error. Client-sent lifecycleEvents/lifecycleTimings are never copied (:2861-2862). No JS in the repo sends a plural lifecycleEvents, so no producer loses data. The smoke checks at tests/round9_lows_smoke.py:805-815 pass.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B3-10",
+  "verdict": "partly",
+  "reason": "The race is fixed: backend/routers/extension_release_router.py:420-433 inserts in a savepoint and, on IntegrityError, re-reads with db.get (the savepoint rollback expunges the pending object, so this hits the database) and updates that row. The second half of the finding (title and trigger) is untouched: :435 still runs row.user_id = current_user.id unconditionally, so any signed-in user who POSTs /installs/report with another browser's install_id takes that install over. The admin's forced update for the real owner is then no longer delivered through /installs/command. The fix_note does not mention this half.",
+  "repair": "Only reassign user_id when the row has no owner, the owner is the caller, or last_seen_at is stale (for example, older than N days). Better: bind install ids to a server-issued secret returned on the first report and required on later ones."
+ },
+ {
+  "id": "BUG-B4-08",
+  "verdict": "partly",
+  "reason": "Fixed parts: csv.Error now becomes UsageCsvError and a 400 (backend/providers/cursor/csv_import.py:94-97). _number drops non-finite values such as 'nan' and '1e400' (:63-64). Prompt sync skips out-of-range ts (router.py:88-94, 304-307) and clamps steps/tokens to int4 (router.py:323-326). Still broken: the CSV path does not clamp. _int (csv_import.py:68-70) returns any finite float, for example '3000000000' or '1e12'. upload_usage_csv writes it straight into the Integer columns input_tokens/output_tokens/cache_read_tokens/cache_write_tokens (router.py:417-420; models.py:166-169), so db.commit() at router.py:428 raises DataError (integer out of range) and returns a 500. Trigger: admin uploads a Cursor CSV with one token cell of 3000000000. That 'huge number' case is in the finding's trigger.",
+  "repair": "In csv_import._int, clamp to 0..2_147_483_647 (or skip the row and count it in skipped). Alternatively, catch sqlalchemy DataError around the commit in upload_usage_csv and return a 400."
+ },
+ {
+  "id": "BUG-B4-09",
+  "verdict": "fixed",
+  "reason": "backend/providers/heygen/asset_mirror.py:277-313 pages through failed/skipped rows by keyset (id DESC, batches of 500) and tests 're-captured' per row. It stops once `limit` rows are re-queued or 20k rows have been scanned, so re-captured rows older than the newest 200 dead rows are now reached. With force=True it still re-queues up to `limit`. Rows flipped to pending are behind the id cursor, so autoflush between batches cannot pick them up twice. The only cost: one request may load up to 20k ORM rows in an admin-only call.",
+  "repair": ""
+ },
+ {
+  "id": "PERF-B2-03",
+  "verdict": "fixed",
+  "reason": "backend/routers/tasks_router.py:2084-2089: the after_commit hook calls notification_dispatcher.enqueue_many. That method (:304-340) publishes the bus copies and then hands every local put to the loop in a single call_soon_threadsafe(_put_all), with no per-item result_future.result(timeout=5). The N x 5 s worst case is gone, and drops are still counted. The outbox path keeps its exact-return _enqueue_local (:347-380). Not done, and secondary: notification_bus.publish still globs and stats the bus folder once per recipient (utils/notification_bus.py:230-260). The peer-port cache the finding also suggested was not added, but that is local filesystem work on a few files, not a blocking wait.",
+  "repair": ""
+ },
+ {
+  "id": "PERF-B4-07",
+  "verdict": "partly",
+  "reason": "backend/providers/capture_access.py:36-55 find_capture_event first tries the indexed key (provider, the caller's credential_id, client_event_id). When that misses, it falls back to the old filter on client_event_id alone, ordered by id desc, across all users (:55). The miss is normal: the push often arrives before the download_click event has committed, and the extension retries on download_not_found (envato/splice/epidemicsound routers, the 'not landed yet' branches). Users with no assigned credential also miss. Each of those pushes and retries still scans the table, and the fallback can still resolve to another user's or credential's event with the same client_event_id. No index on client_event_id was added.",
+  "repair": "Add an index on client_event_id (or (client_event_id, id)) to the envato/splice/epidemicsound capture-event tables. Restrict the fallback to the caller's own events (user_id or credential), or drop it."
+ },
+ {
+  "id": "SEC-B3-07",
+  "verdict": "partly",
+  "reason": "The detail and search responses are fixed. backend/routers/generation_records_router.py:1055-1057 (GET /{id}) and :751-753 (search cards) cut metadata down to PUBLIC_METADATA_KEYS (adminCredits/adminVideo/source, :692) unless _can_see_full_metadata (:695-699: admin or owner). The other _generation_detail_payload callers (:1496, 1518, 1587, 1612) are require_admin routes. The finding's main impact still holds through a sibling endpoint: GET /filters (:179-191) is require_user, and its payload includes 'accounts', built by _kling_account_and_stats (:221-269). That is every distinct metadata klingAccountLabel, usually the company Kling login email, with counts and credits. Trigger: any signed-in employee calls GET /api/generations/filters and reads data.accounts[].value.",
+  "repair": "In get_generation_filters, return the accounts list (or the raw labels) only to admins. For other users, drop it or replace each label with an opaque alias that the account filter (:416) also accepts. The shared build cache would need a separate admin variant."
+ },
+ {
+  "id": "BUG-B2-02",
+  "verdict": "fixed",
+  "reason": "backend/utils/chat_reactions.py:11-36 upsert_reaction inserts in a savepoint. On IntegrityError it re-reads the row and updates the emoji, so the request that commits last sets the emoji. DM (routers/direct_messages_router.py:857-860) and group (routers/groups_router.py:1144-1147) reactions both use it. set_thread_muted (utils/chat_threads.py:51-60) swallows a racing duplicate insert, because the other request already muted the thread.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B2-10",
+  "verdict": "fixed",
+  "reason": "backend/routers/buffer_router.py:462-464 takes pg_advisory_xact_lock on ('buffer-purpose', lower(name)) before the purpose lookup. The lock is held to the caller's commit, so the second download sees the first one's committed purpose under READ COMMITTED, and the row match below runs under the same lock. The lookup orders by id asc (:468), so existing duplicates resolve to the oldest. Outside this finding: the manual POST /sheet/purposes (:542-556) still creates a same-named purpose without a check.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B5-08",
+  "verdict": "fixed",
+  "reason": "backend/routers/credit_rates_router.py:155-158 rejects non-finite packageCredits/packageRupees with a 400 before any arithmetic. :172-174 rejects a paid package whose rate rounds to 0.0000, so it can no longer be stored as a real Rs 0 cost. This endpoint is the only runtime writer of ToolCreditRate; live_sheet.py:880-899 is demo seeding with constants. Leftover outside the finding: a finite but huge value (for example 1e20) still overflows NUMERIC(12,4) and returns a 500 rather than a 400.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B6-04",
+  "verdict": "fixed",
+  "reason": "backend/database_config.py:216-222: the NullPool limiter cap is now max(DB_LIMITER_MIN (default 4, minimum 2), pool_size + max_overflow). A request that holds one slot and then opens a second connection (lazy_tables.create_tables via engine.begin()) no longer waits on itself, and the process is no longer limited to one connection. The smoke check at tests/round9_lows_smoke.py:1007-1010 passes. Remaining edge, not fixed: create_tables still opens a separate connection. If 4+ cold requests hit _ensure_table at the same moment, all slots are held and each waits for a fifth, so they 503 after DB_POOL_TIMEOUT until one succeeds and _table_ready is set. This is transient, unlike the old permanent failure. The floor also overrides an operator's explicit DB_POOL_SIZE=1 (DB_LIMITER_MIN=2 is the escape hatch).",
+  "repair": ""
+ },
+ {
+  "id": "LEAK-B6-05",
+  "verdict": "partly",
+  "reason": "Fixed parts: my-dashboard/cloudflare/worker.js:176-191 sweeps expired entries on every write and caps the Map at 500 entries, evicting the oldest, so the map is bounded. The fix_note's 'bodies over 512 KB not cached' does not work. The guard at :177 is `typeof data === 'string' && data.length > MEM_CACHE_MAX_BODY_CHARS`, but both callers pass parsed JSON objects: :218 `const data = await response.json()` then writeMemCache at :232, and the KV path at :252-254 uses get(..., {type:'json'}). So the check never triggers and large /api/tasks/all or /api/tasks/assets bodies are still cached. Worst case is 500 entries x body size within the 30 s TTL; a few hundred KB-to-MB bodies can still approach the 128 MB isolate limit.",
+  "repair": "Measure the serialized size: compute `const body = JSON.stringify(data)` once (it is already done for the KV put at :225) and skip writeMemCache when body.length > MEM_CACHE_MAX_BODY_CHARS. Optionally also cap the total cached characters."
+ },
+ {
+  "id": "SEC-B6-25",
+  "verdict": "partly",
+  "reason": "The IP-spoofing trigger is closed. backend/routers/auth_router.py:168-178 uses X-Forwarded-For only when the socket peer is loopback, private or listed in TRUSTED_PROXY_IPS (:181-191). A direct hit on :8000 from a public address is now rate-limited by its real peer IP. Private and loopback peers (local nginx, Render's LB) still read XFF, and no other code reads XFF. The finding's own file is unchanged: backend/ecosystem.config.cjs:10-11 still binds uvicorn to --host 0.0.0.0, so where :8000 is reachable, clients still bypass nginx TLS (session cookie over plain HTTP) and client_max_body_size. The fix_note says this openly ('deployment change, not made').",
+  "repair": "Change ecosystem.config.cjs to '--host', '127.0.0.1' (nginx is local) and add --proxy-headers --forwarded-allow-ips=127.0.0.1, or document a firewall rule that blocks :8000."
+ },
+ {
+  "id": "SEC-B6-27",
+  "verdict": "fixed",
+  "reason": "backend/scripts/telegram_relay_worker.js:24-36 captures the numeric bot id from the path. It returns 503 when ALLOWED_BOT_ID is unset and 404 for any other bot, so third parties can no longer use the relay for their own tokens, and setup step 3b documents the variable. As the fix_note says, this is a template, so the deployed Worker must be redeployed. Residual that code cannot fix: rejected requests still count as Worker invocations, so raw flooding of the URL can still use up the free-plan quota.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B5-04",
+  "verdict": "regression",
+  "reason": "The security part works. backend/routers/reports_router.py:4006-4011 and :4058-4062 put a signed exp into new links (it returns 410 once past), :4078 logs each hit, and :4097-4099 redirects only to https hosts on the allowlist. But the allowlist (:4021 Kling suffixes plus R2 plus REPORT_ASSET_EXTRA_HOSTS, which is unset by default) is applied to every provider, not just Kling. The links come from _prompt_asset_links (:3766, :4687), which serves prompts reports for any provider (the tool filter, _report_tool_provider :3245). An output that was not mirrored to R2 and is not one of our /api/files links now returns 404 'This output is not available' where it used to redirect. That covers every Higgsfield and Envato record (neither is in _MIRRORED_GENERATION_MODELS at :3987) and every Freepik/HeyGen/Flow/Suno/ElevenLabs record whose mirror is pending or failed, since their canonical_asset_url is on the provider's own CDN. Trigger: a prompts report with tool=higgsfield, then click an output link. Also weaker than the fix_note suggests: legacy never-expiring links stay valid by default (REPORT_ASSET_LEGACY_LINKS defaults to '1', :4076), and with no SECRET_KEY/REPORT_LINK_SECRET the HMAC key is still the public constant 'report-asset:' (:4009).",
+  "repair": "Allowlist per provider: add the CDN hosts each provider actually serves outputs from (Higgsfield, Envato, Freepik/Pikaso, HeyGen, Flow, Suno, ElevenLabs) to _REPORT_ASSET_HOST_SUFFIXES, or derive them from each provider's known asset host list. Alternatively, proxy or stream unmirrored outputs instead of redirecting. Refuse to sign or verify links when the secret is empty."
+ },
+ {
+  "id": "SEC-B3-04",
+  "verdict": "fixed",
+  "reason": "Save: backend/routers/it_tools_router.py:387-391 refuses any method other than POST, and :410-412 refuses a non-https auto_login_action_url. Launch: _render_auto_login_page (:1859-1867) hard-codes method POST even for a stored GET config and refuses a non-https action URL, including the login_url/website_url fallback. The admin form dropped the GET option and always sends POST (my-dashboard/.../workspace/Tools.jsx:2811, 3510-3515). Side effect, which is intended: a tool that already has an http action URL now fails to launch, and the edit form re-sends that URL so any save returns 400 until an admin fixes the address. The error message says what to do.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B2-05",
+  "verdict": "fixed",
+  "reason": "backend/utils/notification_bus.py:53-75: datagrams are HMAC-SHA256 signed with a key derived from SECRET_KEY. _BusProtocol.datagram_received (:116-127) drops anything unsigned or forged before parsing, so local processes cannot inject events. :167-171 creates the folder with mode 0700, and _directory_is_private (:78-87) disables the bus if the folder is not owned by our uid or is group/other-writable. An attacker who pre-creates the folder (or a symlink to their own folder) therefore cannot plant a fake peer port file to receive DMs. The size limit accounts for the 65-byte MAC prefix (:91). Residuals: the HMAC key falls back to a constant when SECRET_KEY is unset (dev only), and the folder check is a no-op on Windows (per-user temp).",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F1-04",
+  "verdict": "fixed",
+  "reason": "my-dashboard/src/services/api.js:455-462 response interceptor converts any array detail to a string via formatValidationDetail (keeps detailRaw) before any caller sees it, so all raw `data?.detail ||` render sites using the shared `api` client get a string. ResetPassword.jsx:66-68 (plain axios) formats it; ForgotPassword.jsx does not render detail. AIHubHome.jsx:650 renders pushDetail only when typeof string. Existing Array.isArray(detail) branches (Register.jsx:180, AssignTaskModal.jsx:1452, ProfileSettingPanel.jsx:122, AuthContext.jsx:219/327, telegramOptions.js:48) all fall through to a string branch, so no regression. Residual (not part of the 422 trigger): non-array object details are still passed through raw, and CustomDialogs has no string guard.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F2-02",
+  "verdict": "partly",
+  "reason": "Stale-response half is closed: workspaceTabData.js:347 sets latestDepartmentRef per call and :364 drops a response whose department is no longer the latest; selectDepartment (:518, :541) and loadCompanyDirectory (:436) skip persistCompanyCache on null, so neither a stale nor a failed result is cached. Remaining failure path: selectDepartment(B) for a department NOT in the cache (:525-542) calls setSelectedDepartment(B) but never clears members, and on failure loadDepartmentMembers returns null at :366 without setMembers or any error state. Trigger: view department A, click uncached department B while getUsersByDepartment times out/500s -> chip shows B, list still shows A's members (CompanyTab.jsx:184-189), with no error message. That is the 'wrong people shown under a department' impact, just through the failure path. The suggested error flag was not added.",
+  "repair": "In loadDepartmentMembers on __failed (when still the latest department): if there is no cached list for that department, setMembers([]) and set a departmentError state (e.g. 'Could not load members - retry'); CompanyTab shows that state instead of the old list or 'No members found'."
+ },
+ {
+  "id": "BUG-F2-05",
+  "verdict": "fixed",
+  "reason": "GenerationProjectsTab.jsx:185-186 adds ungroupedSeqRef/detailSeqRef; fetchUngrouped (:189, :197, :208) and fetchProjectDetail (:220, :231, :243) apply success and error only when seq is still the latest, so a slower project A or page no longer overwrites B. CaptureCenterTab.jsx:199-229 fetchAudits uses the same guard for data, error and the loading flag. Minor edge, not a regression: in CaptureCenterTab a non-silent fetch superseded by a silent one (handleRunReconcile :244 while a page load is still in flight, with auditOffset already 0) leaves auditsLoading true, because only the newest non-silent call clears it (:226). This is unlikely since reconcile is far slower than a page fetch.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F2-07",
+  "verdict": "fixed",
+  "reason": "useConversationSearch.js:124-126 debounces the three advanced filters (300 ms); loadAdvancedResults (:129-153) depends only on the debounced values and drops out-of-order answers with advancedTokenRef (results, error and loading flag). capture_version is sent only when /^\\d+$/ matches (:131-132), so NaN/422 is gone. response.data || [] at :144. Minor leftovers, not regressions: isAdvancedSearchActive (:57) uses the raw values, so the first keystroke fires one request before the debounce lands, and that request carries no advanced filter (it is superseded by the token). A non-numeric capture version is silently dropped instead of showing a validation message, so it lists events without that filter.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F2-10",
+  "verdict": "fixed",
+  "reason": "Tools.jsx:1243-1252 replaces the single key with a Set (markAssignmentSaving add/delete, isAssignmentSaving); every saver (:2610/2627, :2641/2656, :2704/2718) adds and removes only its own key, and the cell (:4161) and picker buttons (:4261-4267) check membership. refreshToolCredentialCache (:1347-1358) keeps a per-tool sequence in credentialRefreshSeqRef, and an earlier refresh that resolves late is dropped. All three callers pass a Number toolId, so the keys match. Edge only: if the newest refresh rejects, a successful older one has already been dropped, so the matrix keeps its pre-save list until the next load.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F3-07",
+  "verdict": "fixed",
+  "reason": "TaskChatPanel.jsx:300-337: a scroll listener on the nearest scrollable ancestor tracks wasNearBottomRef (<120 px). The auto-scroll effect now fires only when the panel just opened (justOpenedRef, reset on taskId/isOpen/activeTab at :305-308), after your own send (scrollAfterSendRef set at :361 before setComments), or when the last comment id changed while near the bottom. A background refresh that returns the same last comment no longer moves a reader who has scrolled up. A new comment from someone else while scrolled up also leaves the reader where they are, as intended.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F4-05",
+  "verdict": "partly",
+  "reason": "Main trigger closed: ChatWindow.jsx:79-80 marks the failed userMessage notSent, :51 filters notSent out of the history, and :246 sets maxLength={4000} to match MAX_MESSAGE_CHARS (assistant_router.py:46). The second path named in the finding is still open: a bot reply longer than MAX_ANSWER_CHARS. The frontend still sends assistant turns uncapped (ChatWindow.jsx:50-53), the backend never truncates the reply it returns (assistant_router.py:251 returns the model text as is), and ChatTurn.content has max_length=40000 (:84). Trigger: one answer over 40k chars (e.g. a long link list) makes every later request a 422. It is now worse than before: each failed question is marked notSent and dropped, so the over-long answer never ages out of the last 20 turns, and the chat stays broken until the window is reloaded.",
+  "repair": "Cap assistant turns before sending (ChatWindow.jsx history map: content: m.type === 'user' ? m.text : m.text.slice(0, 40000)), and/or truncate the reply server-side to MAX_ANSWER_CHARS in assistant_router.py before returning it."
+ },
+ {
+  "id": "BUG-F4-08",
+  "verdict": "fixed",
+  "reason": "KlingGenerationDrawer.jsx:41-45: when the same id is re-sent, only isFavorite is merged into detail, so a favourite toggle (KlingTab.jsx:202/214) no longer replaces the fetched detail or the claim/tag changes. Claim/revoke (:155-158, :172-175) and tag add/remove (:90-92, :106-108) now call onGenerationUpdated, which KlingTab.jsx:231-233 merges into the list row by id. Nit: tag add/remove build nextTags from the render-time `detail` closure, not prev, so two overlapping tag saves can drop one in the list copy. That is cosmetic and was not part of the trigger.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F5-04",
+  "verdict": "partly",
+  "reason": "The described trigger is closed: loadMore captures id = requestRef.current (TaskReportPanel.jsx:260) and drops the page if a filter/sort change bumped it (:264, :268, :270); the first-page effect resets loadingMore (:242). The first-page effect (:238-254) does not reset nextOffset, though the suggested fix asked for that, and the 'Show more' button stays visible and enabled during the refresh (:541-547, only loading is shown as is-refreshing at :472). Trigger: load 2 pages (nextOffset=100), change the department, then click 'Show more' before the new first page lands. loadMore takes the NEW id, fetches the new filter at offset 100, and once page 1 lands it appends rows 100-149 after rows 0-49 and sets nextOffset=150. Rows 50-99 are silently skipped, and the 'N left' count is wrong.",
+  "repair": "In the first-page effect add setNextOffset(null) next to setLoadingMore(false) (or disable the Show more button while loading is true)."
+ },
+ {
+  "id": "BUG-F5-05",
+  "verdict": "fixed",
+  "reason": "ScheduledReports.jsx:12-15 fmtDate now formats with timeZone: 'UTC', and its only use is the 'Next run (UTC)' cell (:285), so 08:00 UTC shows as 8:00. create() (:157-158) rejects an empty, non-numeric or >23 hour with a message before Number(form.hourUtc) is sent (:168).",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F5-10",
+  "verdict": "fixed",
+  "reason": "ReportHistory.jsx:23-24 keeps in-flight exports in a Set; doExport (:37-53) returns early if the key is already busy, adds its own key and deletes only its own key in finally. Buttons are disabled per key with isBusy (:96, :100). A then B then A no longer re-enables A, and A finishing no longer re-enables B. Different reports/formats can still export in parallel, which is acceptable: the trigger was duplicates of the same export.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F5-11",
+  "verdict": "fixed",
+  "reason": "CreditRatesAdmin.jsx:32-41 submit rejects a blank credits field and non-finite or <=0 credits, rejects a blank rupees field with an explicit message, rejects non-finite or negative rupees (so 1e400 -> Infinity is caught), and asks for window.confirm before saving a Rs 0 package. The mutation (:17-22) still sends the same packageCredits/packageRupees numbers.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F5-12",
+  "verdict": "fixed",
+  "reason": "GenerationPricesAdmin.jsx:43-52 submit rejects credits.trim()==='' before Number(), keeps the whole-number check (Infinity fails Number.isInteger), requires a start date, and asks for confirmation for a 0-credit price. An untouched empty field can no longer re-price everything at 0.",
+  "repair": ""
+ },
+ {
+  "id": "PERF-F1-11",
+  "verdict": "fixed",
+  "reason": "useBackgroundRealtimeAlerts.js:126 derives userId; the push-status effect (:147/177), sound effect (:183/205), subscribe/baseline effect (:208/399) and notification-permission effect (:402/440) are now keyed on userId, and the file has no other `user.` reads, so no stale field is used. InboxButton.jsx:28/78 is keyed on inboxCacheKey/unreadCacheKey, which are built from user.id. fetchUnreadCount reads `user` only as a truthiness check, and that does not change for the same id. Avatar patches and permission or profile refreshes no longer tear these effects down.",
+  "repair": ""
+ },
+ {
+  "id": "PERF-F3-01",
+  "verdict": "fixed",
+  "reason": "useBackgroundRealtimeAlerts.js:54 isTaskRelatedEvent = TASK_EVENT_TYPES has the eventType OR the payload has a taskId. InboxPanel.jsx:374 and InboxButton.jsx:63 now ignore everything else, so direct_message, group_message and admin_* echoes no longer refetch. Backend check: every task notification goes through create_notification (backend/routers/tasks_router.py:2053-2064), which always sends taskId, so no inbox-relevant event is filtered out. The other non-chat events (user_feature_access_changed, extension_release_published, notification_test, admin_* from services/admin_workflow_service.py:97) do not change the inbox. Focus and onOpen still refresh.",
+  "repair": ""
+ },
+ {
+  "id": "PERF-F4-01",
+  "verdict": "fixed",
+  "reason": "Backend: POST /api/tasks/notifications/read-all (routers/tasks/tracking_router.py:30, registered before /notifications/{id}/read) -> tasks_router.py:8632-8656 mark_all_notifications_read runs one UPDATE scoped to user_id == current_user and is_read == False, optionally filtered by ids (max 1000), then one commit and two invalidations. Dashboard: api.js:1251-1252 markNotificationsRead(ids) posts {ids}; NotificationCenter.jsx:205-219 calls it once with the visible unread ids (at most 200, under the 1000 cap), marks only those ids locally and reloads on error; the button is disabled while markingAll (:270). The request and response shapes agree. round9_lows_smoke.py PERF-F4-01 check passes (whole suite: 228 ok, 0 failures).",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F1-06",
+  "verdict": "fixed",
+  "reason": "Leftside.jsx:580-604 gates OnceOpened open and the panel isOpen with canViewAdminQueue (admin-queue) and isAdmin (reports, task-report), the same conditions as the sidebar buttons (:450, :460). The bounce effect (:233-254, which waits for authLoading/authUser) now sends admin-queue without view_admin_queue and reports/task-report without isAdmin back to /dashboard, with both flags in its deps. A non-admin typing the URL no longer mounts the panel or fires its admin calls. Nobody loses access: those buttons were already admin/permission-only.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-F1-05",
+  "verdict": "fixed",
+  "reason": "AuthContext.jsx:345-381: push cleanup and endSession now run in parallel, each capped at 4 s, and then authAPI.logout() runs. Local state is cleared only on success or a 401 (:372-378). Any other failure returns {success:false, message} and the user stays signed in, so the UI no longer claims a logout while the HttpOnly cookie still works. SettingSidebar.jsx:103-106 (the only caller) shows the 'Logout failed' alert. Side effects of a failed logout, not regressions versus before, when everything was cleared: the browser push subscription has already been removed, the activity session marked OFFLINE, and the local task draft cleared (:347). authAPI.logout's finally (api.js:557-559) also drops the stored X-Session-Id token, so the still-signed-in tab keeps working through the cookie only. A retry of Log out still works.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-F5-01",
+  "verdict": "fixed",
+  "reason": "reportTemplate.js:804-817 brand parts esc()'d, navy/gold must match /^#[0-9a-f]{3,8}$/i, logo must be data:image/(png|jpe?g|gif|webp);base64; footer uses esc(brand) (:968). ReportBuilder.jsx:420-431 openTab now writes only a static wrapper and puts the report in <iframe sandbox=\"allow-scripts allow-modals\" srcdoc=...> with & and \" escaped (opaque origin). The esc() removals in row builders (:318-392) are correct because simpleTableHtml (:176) escapes every non-{html} cell, so this also removes double-escaping. Minor: an SVG logo (input accept=image/* at ReportBuilder.jsx:561) is now silently replaced by the default mark.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F2-06",
+  "verdict": "partly",
+  "reason": "The unmount trigger is closed: BufferPurposeSheet.jsx:70-88 flushAll() sends each pending entry via bufferAPI.updateRow on unmount, pagehide and visibilitychange=hidden instead of only clearing timers. Not done: the per-row serialisation that the finding's impact/fix asked for. flushRowSave (:145-158) still fires updateRow with no per-row promise chain. Trigger: type in a cell, wait >600 ms (debounced flush A in flight on a slow link), type again and blur (flush B). If B lands before A, the server keeps the older text, while the UI shows the newer. The pagehide path also uses a normal axios XHR (no keepalive/sendBeacon), so on a real tab close the request can be cancelled.",
+  "repair": "Keep a per-row promise chain (rowChainRef.get(rowId) ?? Promise.resolve()).then(() => bufferAPI.updateRow(...)) so saves for a row land in order. For pagehide use fetch(..., {keepalive:true}) (with credentials and the session header) instead of axios."
+ },
+ {
+  "id": "BUG-F2-09",
+  "verdict": "partly",
+  "reason": "Late responses are now dropped. The 7 GenerationDetailPanels use loadTokenRef (e.g. heygen-capture/GenerationDetailPanel.jsx:37-59, including the owner .then), and ConversationDetailPanel.jsx:40-123 checks isStale(id) in all 5 loaders. Still open: the previous item's state is never cleared when the id changes, which the fix asked for. In every GenerationDetailPanel, load() keeps the old `generation`, and the render shows it while B loads (heygen :66 `if (loading && !generation)` only shows Loading when generation is null). So A's card, including AdminCardActions edit/delete (heygen :148-155), stays on screen and can be used while B is selected. ConversationDetailPanel also keeps A's conversationDetail/messages/media until B's answers arrive, so handleExport (:155-176) can export A's data named chatgpt-conversation-<B>.json. Also, the owner `.catch(() => setOwner(null))` (heygen :52 and the others) is not token-guarded: a late failure for A clears B's owner.",
+  "repair": "In each GenerationDetailPanel load(), call setGeneration(null) next to setOwner(null) when the id differs from the loaded one (or in the generationId effect), and guard the owner .catch with the token. In ConversationDetailPanel's conversationId effect, reset conversationDetail/conversationMessages/timelineEvents/attachments/media before starting the loaders."
+ },
+ {
+  "id": "BUG-F4-01",
+  "verdict": "fixed",
+  "reason": "AssignTaskModal.jsx:502-503 adds latest*DepartmentRequestRef, set at the start of loadDepartmentUsers (:507) and loadApproverDepartmentUsers (:556), including the empty and cached paths. setDepartmentUsers/setApproverDepartmentUsers (:528, :577), the error toast (:538, :587) and setLoading*(false) (:542, :591) only run when the response is for the latest department. The cache is still filled for late answers. Re-selecting A while A's first request is pending is still correct (same department).",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F4-06",
+  "verdict": "fixed",
+  "reason": "AssignTaskModal.jsx:761 isDirtyNow = useMemo(buildDirtySnapshot(formData) !== initialFormSnapshotRef.current, [formData, isOpen]). It reads current state, so a single paste flips isDirty in that render and attaches beforeunload (:764-774). The Save Draft button uses isDirtyNow (:2610). Every place that writes initialFormSnapshotRef (:666, :685, :1061, :1509) also calls setFormData with a new object, so the memo never compares against a stale snapshot. hasFormData() (ref-based) is still used only in async callbacks (:1071, :1470, :1522), which is correct.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F4-04",
+  "verdict": "fixed",
+  "reason": "KlingTab.jsx:144 bumps searchGenerationRef each time the first-page effect runs (every filter/search/sort/collection change). loadMoreGenerations captures it (:177) and returns before touching generations/hasMore/nextOffset if it changed (:182), so A's page 2 can no longer merge into B or reset B's offset. The finally still clears loadMoreInFlightRef/loadingMore. Minor: there is no AbortController on load-more, so the stale request finishes in the background and holds loadMoreInFlightRef until it does. That only delays B's next load-more; nothing is mixed.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F4-07",
+  "verdict": "regression",
+  "reason": "The stale-page drop and id de-dupe work (ToolRecordsTab.jsx:243-251). But the finally now clears loadingMore only when the token still matches: `if (requestId === requestRef.current) setLoadingMore(false);` (:256), and nothing else ever resets loadingMore. The first-page effect (:221-238) bumps requestRef but does not touch loadingMore. Trigger: click 'Show more' on sheet A, then switch to sheet B (or change a filter/sort) before it returns. loadingMore stays true for good, so B's 'Show more' button (:437-441) is disabled and reads 'Loading\u2026', and loadMore() exits early at :241. Sheet B can never load past page 1 until the tab remounts. Before the fix the finally always cleared it.",
+  "repair": "Always call setLoadingMore(false) in the finally (it is not data from the old sheet), or reset setLoadingMore(false) in the first-page effect when it bumps requestRef. Keep the setRows/setNextOffset/setError guards."
+ },
+ {
+  "id": "BUG-F4-09",
+  "verdict": "fixed",
+  "reason": "TrackingPanel.jsx:415 and :423 apply the success and the error update only when prev.open && prev.task?.id === task.id && prev.mode === mode; otherwise they return prev. A slow answer for A can no longer fill or reopen B's modal or flip B's loading. Remaining edge (harmless): close and reopen the SAME task in the same mode, and the first response can land first. Its targets are the same set, so nothing is wrong.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F5-09",
+  "verdict": "fixed",
+  "reason": "SheetActivityPanel.jsx:186 finally now calls `if (requestRef.current === id) setLoading(false)` with no !silent check. A silent poll that takes over as the newest request clears the loading flag left by the filter load it superseded. A silent load that starts while nothing is loading only sets loading=false again, which does nothing. The data/error guards (:176, :184) are unchanged.",
+  "repair": ""
+ },
+ {
+  "id": "PERF-F4-02",
+  "verdict": "partly",
+  "reason": "The main cost is closed. TaskWorkflow.jsx:206-208 builds taskWorkflowKey from id:updatedAt:workflowEnabled:status:workflowStage, and the load effect (:257) depends on it, so a tracking refetch that only swaps object identity no longer calls GET /workflow. The backend task dict carries updatedAt and workflowStage (backend/models_new.py:426,435). Not done: the second half of the finding (title and fix), the duplicate refetch on each status action. useTaskActions.js:113-116 still invalidates every scope, and TrackingPanel.jsx:283-286 onSettled still runs invalidateTrackingCaches() (3 invalidations) plus `await refetch()`. The optimistic patch (TrackingPanel.jsx:265-268) also sets a client updatedAt, so one action now produces 2 workflow loads (optimistic key, then server key). Side effect to note: add_comment (backend/routers/tasks_router.py:8288-8375) does not bump task.updated_at, so a stage comment from someone else no longer shows up in an open workflow modal on a tracking refresh. It appears on reopen or on the user's own action.",
+  "repair": "Drop invalidateTrackingCaches() and `await refetch()` from TrackingPanel's useUpdateTaskStatus onSettled (the hook already invalidates tracking/inbox/outbox). Optionally leave updatedAt out of the optimistic patch. If live stage comments matter, bump task.updated_at in add_comment when stage_id is set, or move the workflow to useQuery(['workflow', id]) invalidated by the task_comment event."
+ },
+ {
+  "id": "PERF-F5-08",
+  "verdict": "fixed",
+  "reason": "GlobalFilters.jsx:209-249 CustomRangeInputs keeps draftStart/draftEnd and calls onChange only when the changed value is a full YYYY-MM-DD in 2015..next year and start <= end. Typed intermediates 0002/0020/0202 never reach ReportsPanel's queryFilters (ReportsPanel.jsx:118-127), and a cleared field no longer sends start=''. Wider spans (e.g. 2015 to today) still get through on the client, but the backend now refuses more than 731 days with a 400 and a readable message (backend/utils/usage_intelligence/service.py:108-122), which matches the verifier's note. Minor UX: an end date picked before the start shows in the input but is silently not applied (no message). The draft and the applied filter differ until the next valid pick.",
+  "repair": ""
+ },
+ {
+  "id": "PERF-F5-06",
+  "verdict": "fixed",
+  "reason": "format.js:17-23 presetRange('all') is now today-729 days..today (730 days inclusive), within the backend MAX_PERIOD_DAYS=731 (usage_intelligence/service.py:108,121). The label is honest: 'All Time (2 yrs)' (GlobalFilters.jsx:13). The daily series is at most 730 points instead of ~9,800. The only other presetRange callers (ReportsPanel.jsx:94-98, :164) use 15d/30d or pass the same 730-day window to aiWorkbook, so the dashboard and backend agree. Not checkable from code: the claim that no data is older than 2 years. If there is older data, 'All Time' no longer includes it, but the label says so.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-F4-02",
+  "verdict": "fixed",
+  "reason": "The fix_note chose the 'make it honest' option, and the code does what it says. LoginSecurityPanel.jsx:19-29 messages now say the switch applies 'From your next sign-in' and tell users to log out to end this session. The row hint (:62) and footer tip (:44) match. Login.jsx:13-15 now initialises the Remember-me checkbox from localStorage 'keepLoggedIn', so the switch does have an effect. Nothing clears the key on logout (only Login.jsx and KeepLoggedInManager touch it), so the preference survives until the next sign-in. The UI no longer claims the current 30-day session was shortened.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F3-04",
+  "verdict": "partly",
+  "reason": "The main fix works. GroupMessagePanel.jsx:1449-1482 loadOlderMessages sends before_message_id=min(loaded ids) to groupAPI/directMessageAPI.listMessages (api.js:1312, :1396 now pass params), and both backends accept it (groups_router.py:941-953, direct_messages_router.py:641-661, pagination.hasMore). Rows are prepended with de-dupe, the buttons show at :3676/:3793, and mergeServerMessages (:133-151) keeps the older rows across refreshes. Hole: the `exhausted` flag is sticky per thread for the whole mount, and noteHasMore (:1446-1448) ignores later hasMore=true once it is set. Trigger: in group A, click 'Load older' until the button disappears (exhausted:true at :1476). Switch to group B for more than GROUP_MESSAGES_CACHE_TTL_MS (90 s, :53) and come back. The expired cache leads to setMessages([]) (:1738-1740) and a fresh newest-50 load with hasMore=true, but noteHasMore keeps exhausted, so no button appears and messages older than 50 are unreachable again until the panel remounts. Second path: :1474-1477 marks the thread exhausted even when !stillHere, so if the user switches threads while the last older page loads, that page is dropped and the button is hidden for good.",
+  "repair": "Mark exhausted only when stillHere, and clear exhausted when the thread's rows are replaced by a fresh newest page (e.g. in noteHasMore, when the current messages' oldest id >= the server page's oldest id, accept hasMore). Simpler: drop the exhausted flag and derive the button from the last response's hasMore for the oldest loaded page."
+ },
+ {
+  "id": "LEAK-F1-08",
+  "verdict": "fixed",
+  "reason": "Idle-close timer (api.js:1717-1734) now nulls onopen/onmessage/onerror/onclose before close(), clears the heartbeat interval, then sets realtimeSocket=null, the same as restartRealtimeSocket (:1544-1564). socket.onclose (:1665-1666) also returns early unless realtimeSocket === socket, so even an undetached old socket can't clear the new socket's heartbeat, broadcast 'close' or bump realtimeFailedOpens. The only two places that replace realtimeSocket without its own onclose (restart, idle) both detach first, so no path depends on a non-current socket's onclose to reconnect. No regression found.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F1-10",
+  "verdict": "fixed",
+  "reason": "api.js:25-36 getStoredSessionToken, :38-54 storeSessionToken and :66-75 clearStoredSessionToken each wrap all localStorage/sessionStorage access in try/catch (returning '' or doing nothing). So the request interceptor, the login token mirror, the 401 confirm check (:510-523) and the realtime protocol builder no longer throw when site data is blocked. Login.jsx:14 (initial read) and :68 (keepLoggedIn write) are guarded, AuthContext.jsx:263-267 was already guarded, and clearLocalTaskDraft (:58-64) is wrapped. Unguarded storage left: draftAPI.loadLatestDraft (api.js:1784) and the KeepLoggedInManager hooks, both off the auth path.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F1-07",
+  "verdict": "fixed",
+  "reason": "driveResumableUpload.js:120-138: a 308 now reads confirmed = nextOffsetFromRange(range) ?? 0 and never jumps to `end`. retries resets only when confirmed > offset (:126-130). A 308 that does not advance counts against MAX_RETRIES with exponential backoff and then throws (:132-137), so the tight infinite loop is gone. Small wording mismatch in the fix_note: a Range-less 308 resets offset to 0 ('Drive has nothing'), not 'offset unchanged'. That matches Google's protocol and the finding's own fix, so the behaviour is right. The progress bar can jump back to 0 in that case. queryOffset (:90) already used ?? 0.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-F2-04",
+  "verdict": "fixed",
+  "reason": "Tools.jsx:3329-3338 now calls window.open(url, '_blank') without 'noopener', so a blocked popup returns null and throws. The catch (:3340-3350) then calls itToolsAPI.releaseToolSession when claimedSingleSeatLock, so the lock is no longer kept for a user who never got a tab. opener is nulled synchronously right after open, before the tool page can load, so it cannot reach window.opener. Notes, not regressions: (1) 'noreferrer' was dropped, so the tool site now gets the dashboard origin as Referer (default strict-origin-when-cross-origin policy). (2) The tab is still often blocked after the slow launch plus the 2.5 s bridge wait; the user gets a clear error and the lock is freed, but the placeholder-tab approach that would avoid the block was not used. (3) If launchUrl exists but fails safeHref, no tab opens, nothing throws, and the lock stays claimed (admin-configured URL, unlikely).",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B2-07",
+  "verdict": "fixed",
+  "reason": "backend/utils/chat_forward.py build_forward_metadata keeps only sourceMode + up to 50 int messageIds, filters group messages by caller's active memberships and DMs by sender/recipient == caller, derives label/senderName/createdAt from DB; used at direct_messages_router.py:1086 and groups_router.py:1461. Frontend GroupMessagePanel.jsx:2767 already sends sourceMode + messageIds, so the badge keeps working. Body text is still client-written plain text (inherent), but the 'Forwarded from' badge (MessageRow.jsx:330) is now server-derived.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B5-01",
+  "verdict": "partly",
+  "reason": "Password-recovery path closed: backend/routers/report_distribution_router.py:400-406 drops passwordEnc when host/port/username/useTls differ from the stored row unless a new password is typed, and :407-408 refuses a password over plain SMTP (not TLS, not 465). Env fallback is not leaked (load_config uses DB row password only once DB host is set, utils/report_email.py:58-76). But the second half of the trigger is untouched: POST /settings/email/test still returns detail = f'SMTP error: {exc}' verbatim (report_email.py:199, router :441-444), so an admin can still point host:port at internal addresses and read connection errors (port probing). fix_note says 'Fixed' without mentioning this.",
+  "repair": "In send_test_email return a generic message (e.g. 'Could not connect / authenticate') and keep str(exc) only in the audit row; optionally reject private/loopback hosts via utils/url_safety when saving SMTP settings."
+ },
+ {
+  "id": "SEC-B5-02",
+  "verdict": "fixed",
+  "reason": "report_distribution_router.py:59-90 ScheduleIn: cadence Literal, hourUtc 0-23, weekday 0-6, dayOfMonth 1-31, recipients list[EmailStr] max 25 with optional REPORT_RECIPIENT_DOMAINS, formats de-duplicated and limited to SCHEDULE_FORMATS. email-validator is in requirements and the venv. Frontend ScheduledReports.jsx:163-174 sends only daily/weekly/monthly and pdf/xlsx/pptx/csv; 422 list details are flattened by api.js:459. Recipients still share one To: header (Bcc not adopted) but it is bounded to 25.",
+  "repair": ""
+ },
+ {
+  "id": "REL-B5-07",
+  "verdict": "fixed",
+  "reason": "report_distribution_router.py:292-306: except block now db.rollback() first, then refresh/audit/commit inside its own try with rollback fallback, so the next iteration's claim UPDATE (:283) runs on a clean session. The commit inside _run_one_schedule (:317) that flushes the previous schedule's result is inside the try. Residual: the last schedule's success writes are committed at :307 outside any try, so a DB drop at that exact moment still raises (manual run 500), but the 'one bad schedule stalls the rest' trigger is closed.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B5-03",
+  "verdict": "fixed",
+  "reason": "backend/utils/report_render.py:84-90: navy/gold accepted only if they match ^#[0-9a-fA-F]{3,8}$ (else defaults), whole wordmark escaped (_esc on prefix and last word), logo accepted only as data:image/(png|jpeg|gif|webp);base64 and escaped (:92-96). Frontend reportTemplate.js:815 already used the same data-URL rule, and ReportBuilder uploads produce data URLs, so no logo regression. All other branding fields were already _esc'd.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B5-05",
+  "verdict": "fixed",
+  "reason": "backend/routers/reports_router.py:5092-5100: department is reduced to [A-Za-z0-9_-] (max 60, fallback 'Department') before going into Content-Disposition, so quotes/semicolons cannot add filename*= and non-ASCII cannot raise UnicodeEncodeError. The other Content-Disposition headers in the file (:1363, :6009, :6050) are built from dates or renderer-produced names.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B6-21",
+  "verdict": "partly",
+  "reason": "backend/routers/sheets_router.py:620-624 now applies the optional SHEET_ACTIVITY_SPREADSHEETS allow-list. That only blocks spreadsheets outside the list (and does nothing when the env var is unset, it is optional per sheet_activity_router.py:41/85). The stated trigger - an editor of one company ranking sheet reading the shared WEBHOOK_SECRET from Script Properties and posting RankingReportIn with ANOTHER registered ranking sheet's spreadsheetId - still works, because both IDs are by definition in the allow-list and the secret is shared. Invariant 'a spreadsheet can only report about itself' is still not enforced. fix_note labels it 'Fixed' while admitting per-sheet signing was skipped.",
+  "repair": "Issue a per-sheet secret (HMAC(master_secret, spreadsheetId) or a random token stored on TrackedSheet), have RankingLog.gs send it, and verify it against report.spreadsheetId in receive_ranking_results; keep the allow-list as an extra layer."
+ },
+ {
+  "id": "SEC-B6-22",
+  "verdict": "partly",
+  "reason": "my-dashboard/cloudflare/worker.js:148-153 adds the User-Agent to the session hash, and :226-230 caps KV expirationTtl at 60 s (memCache already capped at 30 s, :191). That closes the 'stolen token used from a different browser' variant and shrinks the window from 300 s to 60 s. Still open: handleCachedGet (:243-266) answers HIT-MEM/HIT-KV without any origin check, and nothing purges a session's keys on logout or deactivation, so the trigger 'admin deactivates A / A logs out on a shared PC, then the token is replayed from the same browser (or with a copied User-Agent, which is not secret)' still returns cached /api/tasks/all, /api/groups/users etc. for up to 60 s. Prefix purges by the backend (edge_cache.py) still work since the key prefix is unchanged.",
+  "repair": "Either revalidate on hit (cheap origin session check cached per session for ~10 s) or make per-session purge possible: put the session hash first in the key (e.g. `${sessionHash}:${namespace}:...`) and have logout / deactivate / revoke call queue_edge_cache_purge with that session prefix."
+ },
+ {
+  "id": "SEC-B6-11",
+  "verdict": "fixed",
+  "reason": "backend/scripts/reset_admin_password.py:31-45 rejects any argv and reads the password twice with getpass (mismatch and <8 chars refused). Rest of the logic unchanged. Cosmetic only: the module docstring (:9-10) still shows the old `reset_admin_password.py \"NewAdminPass@1234\"` usage, which now exits with a usage error and would still put the password in shell history if someone follows it.",
+  "repair": ""
+ },
+ {
+  "id": "PERF-B6-09",
+  "verdict": "partly",
+  "reason": "As the fix_note says, partly: backend/utils/buffer_feed.py:460 sets the per-source fetch depth to min(2000, max(300, offset+limit)); still ~7 queries and up to 7x2000 ORM objects per page, Python filter/sort, counts/total approximate, self-uploads still global (:371-379). Extra concrete gap in the 'older items are reachable' claim: total is computed from the same capped fetch, and BufferExplorerBody.jsx handleLoadMore stops when items.length >= total. With one non-empty source holding >312 rows (and no self-uploads), the request at offset 288 fetches cap 312, returns total=312, the list then holds 312 items, so 312 >= 312 and paging stops - items older than #312 are still never shown. With several non-empty sources total exceeds the loaded count and paging continues up to 2000.",
+  "repair": "Return an explicit hasMore (true when any source returned exactly cap rows, or offset+limit < total) and use it in BufferExplorerBody instead of items.length >= total, or compute total/counts with per-source COUNT queries; full fix remains a UNION ALL ... ORDER BY created_at LIMIT/OFFSET (or keyset) in SQL."
+ },
+ {
+  "id": "SEC-B1-03",
+  "verdict": "partly",
+  "reason": "ensure_super_admin now needs an active account (backend/services/role_service.py:91-96) and register (auth_router.py:892-895) / approved email change (auth_router.py:478-481) refuse the reserved address. But is_reserved_super_admin_email (role_service.py:121-124) only looks at os.getenv('SUPER_ADMIN_EMAIL'), while startup seeds from `os.getenv('SUPER_ADMIN_EMAIL') or admin_email` (main.py:664, admin_email = DEFAULT_ADMIN_EMAIL). backend/.env.example only defines DEFAULT_ADMIN_EMAIL, so in the documented setup `configured` is empty, nothing is reserved, and the original trigger still works: super admin changes own email -> employee registers (inactive) or gets an approved email change to DEFAULT_ADMIN_EMAIL -> once active, next restart grants is_admin + admin + super_admin. Previous holder is still never revoked (fix_note admits).",
+  "repair": "In is_reserved_super_admin_email use the same effective address as startup: configured = (SUPER_ADMIN_EMAIL or DEFAULT_ADMIN_EMAIL).strip().lower() (share one helper with main.py:664); optionally in ensure_super_admin refuse/log when the email resolves to a user other than the existing super_admin holder."
+ },
+ {
+  "id": "SEC-B1-08",
+  "verdict": "fixed",
+  "reason": "backend/routers/upload.py:484-510 _safe_stored_content_type is now an allow-list (images minus svg, video/*, audio/*, pdf, text/plain/csv, json, archives, office/odf families, fonts); everything else (application/rss+xml, atom+xml, text/xsl ...) becomes application/octet-stream. It is applied in _build_attachment_record (:274) which feeds presign single PUT (:627 signs attachment['mimetype'] and returns it as the PUT header :636), multipart (:591), POST /upload (:537) and the ChatGPT/Claude capture uploads. Frontend api.js:285 PUTs with the server-signed Content-Type, so no signature mismatch. Objects stored before the fix keep their old type (not retro-fixed).",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B4-08",
+  "verdict": "fixed",
+  "reason": "backend/providers/chatgpt/media.py:90-101 _AllowlistRedirectHandler re-checks every redirect Location with _host_is_server_fetchable (https + SERVER_FETCHABLE_MEDIA_HOSTS) and raises otherwise; fetch_remote_media_bytes (:104-127) now opens through _MEDIA_OPENER, and the raised HTTPError is swallowed by the existing except -> None (row stays pending as before). It is the only server-side fetch in the ChatGPT/Claude providers (:387).",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B5-06",
+  "verdict": "fixed",
+  "reason": "backend/routers/credit_report_router.py:337-341 /seed-demo now requires require_admin (plus the existing ENABLE_DEMO_SEED + localhost/task_dashboard* checks). backend/utils/credit_report/live_sheet.py:773-787 demo users use @demo.example.invalid and get_password_hash(secrets.token_urlsafe(32)), so no known password and no company-domain login. Note only: demo accounts created by an earlier run (old company-domain emails, old shared password) are not removed or reset by the new code - relevant only to databases already seeded.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B4-11",
+  "verdict": "fixed",
+  "reason": "backend/routers/upload.py:111-137 _build_r2_client returns a cached client keyed by the R2 settings, built once under a lock with its own boto3.session.Session() (no default-session race); every caller (upload.py routes, providers/chatgpt/attachments.py:74, chatgpt/media.py:167, claude/attachments.py:77) gets it, none closes it. utils/r2_storage.shared_client creation is double-checked under a lock (:156-165). Minor note: the shared client keeps botocore's default max_pool_connections=10, so bursts above 10 concurrent R2 calls open/discard extra connections (urllib3 'pool is full' warnings) rather than fail.",
+  "repair": ""
+ },
+ {
+  "id": "BUG-B5-04",
+  "verdict": "fixed",
+  "reason": "backend/utils/usage_intelligence/service.py:141 resolve_period now defaults today = (datetime.utcnow() + LOCAL_TZ_OFFSET).date() (LOCAL_TZ_OFFSET = 330 min, :55), matching reports_router's IST day. No other date.today()/datetime.now() remains in the usage_intelligence package.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B4-07",
+  "verdict": "partly",
+  "reason": "As the fix_note says (partly): backend/providers/heygen/normalization.py:579-594 and backend/providers/freepik/normalization.py:474-493 compute other_owners_row (resolved row, different event.user_id) and then only fill credential_id / linked_task / linked_client when empty, so B can no longer re-book A's credits to B's task/client. Still open from the trigger: B's event with a newer provider updated_at still overwrites A's title/prompt/video_url fields (heygen normalization.py:560-561 setattr loop, metadata merge :563-571), which flows into GenerationRecord.canonical_asset_url / prompt_text (:701-703) - the URL the asset mirror then fetches.",
+  "repair": "When other_owners_row is true, restrict the field merge to provider-state fields (status, credits, provider timestamps, progress) and skip prompt/script/title and the video/download/preview URLs (or only fill them when currently empty); same in freepik normalization."
+ },
+ {
+  "id": "SEC-B5-08",
+  "verdict": "fixed",
+  "reason": "backend/utils/credit_report/workbook_summary.py:366-369 put() sets data_type='s' for str values starting with = + - @. Verified locally that a write-only WriteOnlyCell with data_type='s' round-trips '=HYPERLINK(...)' as a string (data_type s). The other write-only writers already guard text: Page.cell :186-187, workbook.py:301-305, dashboard_workbook.py:521-523.",
+  "repair": ""
+ },
+ {
+  "id": "REL-B4-10",
+  "verdict": "fixed",
+  "reason": "backend/main.py:265 (report-schedules), :277 (notification-outbox), :349 (sheets-poll), :374 (telegram-alerts) now pass no_overlap=True. services/job_lease.py:90-117: while the earlier thread of that job is still in _RUNNING the new cycle returns `skipped` and renews the lease (until ttl_seconds), so a 20 s wait_for timeout no longer starts a second dispatch over the same 'pending' outbox rows; _RUNNING is cleared in finally. Not done (outside the stated trigger): atomic row claim / per-row commit in dispatch_notification_outbox_batch, so a process crash mid-batch can still re-send that batch, and a run stuck longer than ttl (300 s for the outbox) lets another worker take the lease.",
+  "repair": ""
+ },
+ {
+  "id": "REL-B2-04",
+  "verdict": "fixed",
+  "reason": "backend/main.py:374 telegram-alerts now uses singleton_job(..., ttl_seconds=1200, no_overlap=True): when asyncio.wait_for gives up after 120 s and the loop calls again 300 s later, job_lease.py:92-103 sees the previous thread still running and skips (renewing the singleton lease, so another worker cannot start either for up to 1200 s), so the second cycle that re-sent the digest no longer starts. Per-destination progress writes are not added (fix_note says so); a run stuck past 1200 s or a crash mid-delivery could still duplicate, which is outside the stated trigger.",
+  "repair": ""
+ },
+ {
+  "id": "REL-B2-09",
+  "verdict": "partly",
+  "reason": "As the fix_note says (partly): backend/utils/notification_bus.py:134-138/184-189 requests SO_RCVBUF = NOTIFICATION_BUS_RCVBUF (default 4 MB). On Linux an unprivileged setsockopt(SO_RCVBUF) is silently capped at net.core.rmem_max (default 212992, kernel doubles it to ~416 KB), and nothing in the repo raises rmem_max (no sysctl/deploy step found) or uses SO_RCVBUFFORCE, so on a default droplet the buffer only grows ~2x, not ~20x. publish() still sends one datagram per member in a tight loop (:~208), there is no batching or ack, and kernel drops are still invisible in status().",
+  "repair": "Document/apply `sysctl -w net.core.rmem_max=8388608` (and persist it) in the deploy steps, log the effective getsockopt(SO_RCVBUF) at startup, and batch many user ids per datagram (or move cross-worker fan-out to Redis pub/sub) for the real fix; optionally expose /proc/net/udp drops in status()."
+ },
+ {
+  "id": "SEC-B6-28",
+  "verdict": "fixed",
+  "reason": "backend/services/assistant_tools.py:264-270 _match_person escapes backslash, % and _ via _like_literal (:276-277) and uses ilike(..., escape=backslash) on name/email/employee_id, and returns nothing for fewer than 2 non-wildcard characters; _match_client (:289) escapes the same way. 'person %' / 's_%' no longer match everyone. Residual by design: needsChoice still lists up to 10 name+email pairs, so walking 2-letter substrings can still list staff to a caller who already has company-wide spend access (fix_note does not claim otherwise).",
+  "repair": ""
+ },
+ {
+  "id": "LEAK-B5-13",
+  "verdict": "fixed",
+  "reason": "backend/routers/credit_report_router.py:80 module-level threading.Lock and :96-103 double-checked creation of _report_engine inside the lock; threading imported (:14). Two first exports at once now share one engine, no orphan pool.",
+  "repair": ""
+ },
+ {
+  "id": "SEC-B5-09",
+  "verdict": "partly",
+  "reason": "Supply-chain half done: backend/utils/credit_report/dashboard_workbook.py:127-139 pins vbaProject.bin to sha256 259bd465... (matches the shipped file, checked locally) and :2493 embeds only via pinned_vba_project(), so a swapped binary refuses to embed (test round9_lows_smoke.py:1333-1343). Note the pin lives in the same repo, so it catches accidental/partial tampering, not someone who can edit both files. The other half of the trigger is unchanged and the fix_note says so: every dashboard export is still an .xlsm by default (credit_report_router.py:377) telling users to enable macros, and the VBA project is not signed.",
+  "repair": "Default the dashboard export to the macro-free .xlsx variant and offer .xlsm only on explicit request (query flag / second button); sign the VBA project with a company code-signing cert if the .xlsm stays."
+ },
+ {
+  "id": "BUG-B3-08",
+  "verdict": "partly",
+  "reason": "Lost-update closed: admin writers lock the card (generation_records_router.py:1346-1355 for_update, used at :1482, :1518, :1542, :1575, :1608) and capture re-reads the matched card with refresh(with_for_update=True) on Postgres (generation_backfill.py:540-550), so capture now merges onto the committed adminCredits/adminVideo. New problem: the two sides take the same two row locks in opposite order. Capture (it_tools_router.py ~4455-4565, Kling status update of an existing event = 'tool_usage_updated') UPDATEs the usage event and flushes at :4565 (row lock on ITPortalToolUsageEvent), then sync_generation_record_from_usage_event locks the GenerationRecord. PUT/DELETE /{id}/credits (:1561-1631) locks the GenerationRecord first, then UPDATEs the same usage event at commit. Trigger: admin corrects credits on a running Kling job while the extension posts a status update -> Postgres deadlock, one side aborted with DeadlockDetected (500 to the admin or a dropped capture update) where before there was no error. Also generation_recovery.import_generation_recovery_audit now holds FOR UPDATE on every card it touches until its single commit (generation_recovery.py:656/818), blocking captures/admin edits on those cards for the whole import.",
+  "repair": "Use one lock order everywhere: in set_generation_credits / reset_generation_credits read source_usage_event_id first, lock the usage event (with_for_update) BEFORE locking the GenerationRecord (or lock both in one ordered statement), matching capture's event-then-card order; or catch DeadlockDetected/OperationalError and retry once. Optionally commit per item in the recovery import so card locks are short."
+ }
+]

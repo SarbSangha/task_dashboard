@@ -1,0 +1,33 @@
+## Auth & Sessions | layer=backend | criticality=high | loc=3386
+backend/utils/db_counters.py
+backend/utils/login_hash.py
+backend/utils/safe_compare.py
+backend/auth.py
+backend/routers/auth_router.py
+backend/services/otp_mail_service.py
+backend/services/role_service.py
+backend/services/totp_service.py
+backend/utils/credential_crypto.py
+backend/utils/session_user.py
+
+## Direct Sign-in | layer=backend | criticality=high | loc=379
+backend/routers/direct_signin_router.py
+
+## Admin & Roles | layer=backend | criticality=high | loc=3099
+backend/routers/admin_router.py
+backend/routers/mailbox_admin_router.py
+backend/routers/provider_card_admin_router.py
+backend/routers/server_errors_router.py
+backend/routers/state_machines_router.py
+backend/services/admin_workflow_service.py
+backend/services/feature_access_service.py
+backend/utils/server_errors.py
+
+## File Upload & Storage | layer=backend | criticality=high | loc=1799
+backend/utils/file_access.py
+backend/routers/avatar_router.py
+backend/routers/upload.py
+backend/services/google_drive_service.py
+backend/utils/avatar_urls.py
+backend/utils/r2_storage.py
+

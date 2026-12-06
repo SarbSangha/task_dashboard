@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import './KlingCardMenu.css';
 
+import { safeHref } from '../../../../../utils/safeUrl';
 const MENU_MARGIN = 8;
 const FALLBACK_MENU_WIDTH = 220;
 const FALLBACK_MENU_HEIGHT = 220;
@@ -119,7 +120,7 @@ export default function KlingCardMenu({
             <a
               role="menuitem"
               className="kling-card-menu-item"
-              href={generation.canonicalAssetUrl}
+              href={safeHref(generation.canonicalAssetUrl)}
               target="_blank"
               rel="noreferrer"
               onClick={onClose}
@@ -132,7 +133,7 @@ export default function KlingCardMenu({
             <a
               role="menuitem"
               className="kling-card-menu-item"
-              href={generation.canonicalAssetUrl}
+              href={safeHref(generation.canonicalAssetUrl)}
               download
               onClick={onClose}
             >

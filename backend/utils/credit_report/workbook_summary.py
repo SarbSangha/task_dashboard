@@ -367,6 +367,8 @@ def _write_chart_data(ws, v: ManagementView) -> dict:
         cells = []
         for i, value in enumerate(values):
             c = WriteOnlyCell(ws, value=value)
+            if isinstance(value, str) and value[:1] in ("=", "+", "-", "@"):
+                c.data_type = "s"  # round 9 (SEC-B5-08): a name like =HYPERLINK(...) stays text, never a formula
             if i and isinstance(value, (int, float)):
                 c.number_format = CHART_LABEL_FMT
             cells.append(c)

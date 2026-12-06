@@ -768,6 +768,52 @@ def test_capture_batch_commits_and_isolates_duplicates() -> None:
     print("ok  capture batch commits durably and isolates in-batch duplicates")
 
 
+def test_teammate_cannot_replace_owners_prompt_or_redirect_output() -> None:
+    """Round 10 (SEC-B4-07): on a shared account a teammate's event for someone else's
+    (owned) video refreshes status and the signed link on the same host, but can't
+    replace the prompt or point the output at another site."""
+    with SessionLocal() as db:
+        teammate = User(email="teammate@example.com", name="Teammate", hashed_password="x", is_active=True, is_deleted=False)
+        db.add(teammate)
+        db.flush()
+        first = _snapshot(video_id="v-owned", status="processing", updated_at="2026-07-03T10:00:00+00:00",
+                          video_url="https://files.heygen.ai/video/v-owned.mp4?sig=old")
+        first["scriptText"] = "owner's real script"
+        gen = normalize_capture_event(db, _capture(db, first))
+        db.flush()
+        _assert(gen.owner_user_id == USER_ID, "the first capture owns the video")
+
+        def teammate_event(payload):
+            ev = _capture(db, payload)
+            ev.user_id = teammate.id
+            db.flush()
+            return normalize_capture_event(db, ev)
+
+        hostile = _snapshot(video_id="v-owned", status="completed", updated_at="2026-07-03T11:00:00+00:00",
+                            video_url="https://evil.example/v-owned.mp4")
+        hostile["scriptText"] = "teammate's replacement"
+        teammate_event(hostile)
+        db.flush()
+        _assert(gen.script_text == "owner's real script", f"prompt replaced: {gen.script_text!r}")
+        _assert(gen.video_url.startswith("https://files.heygen.ai/"), f"output re-pointed: {gen.video_url!r}")
+        _assert(gen.status == "completed", "provider state (status) still refreshes")
+        _assert(gen.owner_user_id == USER_ID, "ownership unchanged")
+
+        refresh = _snapshot(video_id="v-owned", status="completed", updated_at="2026-07-03T12:00:00+00:00",
+                            video_url="https://files.heygen.ai/video/v-owned.mp4?sig=new")
+        teammate_event(refresh)
+        db.flush()
+        _assert(gen.video_url.endswith("sig=new"), f"a fresh signed link on the same host is accepted: {gen.video_url!r}")
+
+        own = _snapshot(video_id="v-owned", status="completed", updated_at="2026-07-03T13:00:00+00:00")
+        own["scriptText"] = "owner edited the script"
+        normalize_capture_event(db, _capture(db, own))
+        db.flush()
+        _assert(gen.script_text == "owner edited the script", "the owner's own event still updates the prompt")
+        db.rollback()
+    print("ok  a teammate's event can't replace the owner's prompt or point the output at another site")
+
+
 if __name__ == "__main__":
     test_capture_status_tracks_provider_status()
     test_stale_snapshot_does_not_erase_stored_columns()
@@ -789,4 +835,5 @@ if __name__ == "__main__":
     test_parse_dt_converts_offsets_to_utc()
     test_backfill_repairs_a_pre_fix_row()
     test_capture_batch_commits_and_isolates_duplicates()
+    test_teammate_cannot_replace_owners_prompt_or_redirect_output()
     print("\nall heygen normalization smoke checks passed")

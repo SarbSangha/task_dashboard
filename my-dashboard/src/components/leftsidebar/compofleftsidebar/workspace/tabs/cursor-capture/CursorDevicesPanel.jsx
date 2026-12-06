@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { API_URL, cursorCaptureAPI } from '../../../../../../services/api';
 import { copyTextToClipboard, normalizeApiError } from './cursorCaptureUtils';
+import { whenVisible } from '../../../../../../utils/visiblePoll'; // PERF-010 (round 10)
 
 /**
  * People & devices: only an admin connects a computer to the tracker. They
@@ -68,7 +69,7 @@ export default function CursorDevicesPanel() {
   useEffect(() => {
     if (!codeLive || connectedWithCode) return undefined;
     const tick = window.setInterval(() => setNow(Date.now()), 1000);
-    const poll = window.setInterval(loadDevices, 5000);
+    const poll = window.setInterval(whenVisible(loadDevices), 5000);
     return () => { window.clearInterval(tick); window.clearInterval(poll); };
   }, [codeLive, connectedWithCode, loadDevices]);
 

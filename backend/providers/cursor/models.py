@@ -43,7 +43,7 @@ from sqlalchemy import (
     Text,
 )
 
-from database_config import Base
+from database_config import Base, Money
 from utils.datetime_utils import serialize_utc_datetime
 
 
@@ -168,7 +168,7 @@ class CursorUsageEvent(Base):
     cache_read_tokens = Column(Integer, nullable=False, default=0)
     cache_write_tokens = Column(Integer, nullable=False, default=0)
     # Null when the export says "Included"/blank instead of an amount.
-    cost_cents = Column(Float)
+    cost_cents = Column(Money)
     cloud_agent_id = Column(String(160))
     automation_id = Column(String(160))
 

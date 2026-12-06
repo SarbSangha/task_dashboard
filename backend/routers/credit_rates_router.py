@@ -13,13 +13,14 @@ only manages the rate rows the costing reads.
 """
 
 import json
+import math
 from datetime import date, datetime, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import defer, Session
 
 from database_config import get_operational_db
 from models_new import ITPortalTool, ITPortalToolCredential, ITPortalToolUsageEvent, ToolCreditRate, User
@@ -75,6 +76,7 @@ def _kling_account_label_map(db: Session) -> dict:
                 md = None
         if isinstance(md, dict):
             label = md.get("klingAccountLabel")
+            label = label if isinstance(label, str) else None  # round 11 (BUG-R11-B3-07s): client metadata
             if label:
                 label_map[cid] = label
     return label_map
@@ -149,9 +151,11 @@ def upsert_credit_rate(
 
     Pricing is entered as a package; rate_per_credit = packageRupees / packageCredits.
     """
-    if payload.packageCredits is None or payload.packageCredits <= 0:
+    # Round 9 (BUG-B5-08): JSON NaN / Infinity passed the <= 0 / < 0 checks and a NaN
+    # rate turned every rupee figure that used it into NaN.
+    if payload.packageCredits is None or not math.isfinite(payload.packageCredits) or payload.packageCredits <= 0:
         raise HTTPException(status_code=400, detail="packageCredits must be greater than 0")
-    if payload.packageRupees is None or payload.packageRupees < 0:
+    if payload.packageRupees is None or not math.isfinite(payload.packageRupees) or payload.packageRupees < 0:
         raise HTTPException(status_code=400, detail="packageRupees must be 0 or greater")
 
     tool_id = None
@@ -167,6 +171,8 @@ def upsert_credit_rate(
 
     effective_from = payload.effectiveFrom or datetime.utcnow().date()
     rate_per_credit = round(payload.packageRupees / payload.packageCredits, 4)
+    if payload.packageRupees > 0 and rate_per_credit == 0:
+        raise HTTPException(status_code=400, detail="That package works out below ₹0.0001 per credit - check the numbers")
     currency = (payload.currency or "INR").strip().upper()[:8]
 
     # Close the prior open row for this key so only the new row is active going forward.
@@ -315,7 +321,7 @@ def _flow_accounts(db: Session) -> list:
     # their owner instead of "Account #74"; and say who signs in through a
     # shared login, so an admin can tell the accounts apart.
     user_ids = {c.user_id for c in creds if c.user_id}
-    names = {u.id: u.name or u.email for u in db.query(User).filter(User.id.in_(user_ids)).all()} if user_ids else {}
+    names = {u.id: u.name or u.email for u in db.query(User).options(defer(User.avatar)).filter(User.id.in_(user_ids)).all()} if user_ids else {}
     linked_users = {}
     for c in creds:
         if c.linked_credential_id and c.user_id in names:

@@ -51,14 +51,36 @@ const ReportBuilderV2 = () => {
   const dashboard = activeDashboardId ? dashboardsById[activeDashboardId] : null;
   const isHome = !dashboard;
 
-  const setParam = useCallback((patch) => {
+  const setParam = useCallback((patch, { replace = false } = {}) => {
     const next = new URLSearchParams(params);
     Object.entries(patch).forEach(([k, v]) => {
       if (v === null || v === undefined || v === '' || v === 'all' || v === false) next.delete(k);
       else next.set(k, v === true ? '1' : v);
     });
-    setParams(next, { replace: false });
+    setParams(next, { replace });
   }, [params, setParams]);
+
+  // Round 11 (BUG-R11-F5-06): the search box is local while typing and goes to the URL only
+  // after a pause, REPLACING the entry - every keystroke used to be a router navigation and a
+  // Back step (25 presses of Back to leave after typing a 25-letter search).
+  const [searchInput, setSearchInput] = useState(search);
+  const searchInputRef = useRef(search);
+  useEffect(() => {
+    // the URL changed from elsewhere (Reset, Back, a deep link): show it in the box
+    if (search !== searchInputRef.current) {
+      searchInputRef.current = search;
+      setSearchInput(search);
+    }
+  }, [search]);
+  useEffect(() => {
+    if (searchInput === search) return undefined;
+    const id = setTimeout(() => {
+      searchInputRef.current = searchInput;
+      setParam({ search: searchInput }, { replace: true });
+      if (searchInput) track('search', { q: searchInput });
+    }, 300);
+    return () => clearTimeout(id);
+  }, [searchInput, search, setParam]);
 
   const goHome = () => { setParams(new URLSearchParams()); track('home_open'); };
 
@@ -133,7 +155,7 @@ const ReportBuilderV2 = () => {
   const FilterBar = (
     <div className="rbv2-filters" role="search">
       <input className="rbv2-search" type="search" aria-label="Search questions, metrics and tags"
-        placeholder="Search questions, metrics, tags…" value={search} onChange={(e) => { setParam({ search: e.target.value }); if (e.target.value) track('search', { q: e.target.value }); }} />
+        placeholder="Search questions, metrics, tags…" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} />
       <select aria-label="Filter by audience" value={fAudience} onChange={(e) => { setParam({ aud: e.target.value }); track('filter_changed', { audience: e.target.value }); }}>
         <option value="all">All audiences</option>
         {AUDIENCES.map((a) => <option key={a} value={a}>{a.replace(/_/g, ' ')}</option>)}

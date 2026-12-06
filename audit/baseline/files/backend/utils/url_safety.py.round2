@@ -1,0 +1,51 @@
+"""URL scheme checks for links that end up as <a href>, window.location or an
+iframe src in the dashboard (SEC-015 / SEC-029 in AUDIT_REPORT.md).
+
+Two strengths:
+- has_script_scheme(): True for javascript:, vbscript: and data: links (after
+  the same whitespace/control-character clean-up a browser does). Use it for
+  links people type into tasks and chats: plain "www.site.com/x" or relative
+  values keep working, only executable schemes are refused.
+- safe_web_url(): returns the value only if it is an http(s) URL, else None.
+  Use it for URLs that must be real web addresses (captured output links).
+"""
+
+import re
+from typing import Optional
+from urllib.parse import urlsplit
+
+_SCRIPT_SCHEMES = {"javascript", "vbscript", "data"}
+# Browsers drop ASCII tab/newline anywhere in a URL and C0 controls/space at the ends.
+_INNER_STRIP = re.compile(r"[\t\n\r]")
+
+
+def _browser_clean(value) -> str:
+    text = _INNER_STRIP.sub("", str(value or ""))
+    return text.strip("".join(chr(c) for c in range(0x21)))
+
+
+def _scheme(value) -> str:
+    cleaned = _browser_clean(value)
+    match = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*):", cleaned)
+    return match.group(1).lower() if match else ""
+
+
+def has_script_scheme(value) -> bool:
+    return _scheme(value) in _SCRIPT_SCHEMES
+
+
+def safe_web_url(value) -> Optional[str]:
+    text = str(value or "").strip()
+    if not text or _scheme(text) not in {"http", "https"}:
+        return None
+    try:
+        if not urlsplit(_browser_clean(text)).netloc:
+            return None
+    except ValueError:
+        return None
+    return text
+
+
+def strip_script_url(value):
+    """None for an executable-scheme link, the value unchanged otherwise."""
+    return None if has_script_scheme(value) else value

@@ -4,6 +4,7 @@ import axios from 'axios';
 import { useTheme } from '../../context/ThemeContext';
 import { useCustomDialogs } from '../common/CustomDialogs';
 import PasswordInput from './PasswordInput';
+import { formatValidationDetail } from '../../services/api';
 import './Login.css';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -43,8 +44,8 @@ export function ResetPassword() {
     e.preventDefault();
     setError('');
 
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters');
+    if (password.length < 8) {
+      setError('Password must be at least 8 characters');
       return;
     }
 
@@ -62,7 +63,9 @@ export function ResetPassword() {
       await showAlert('Password reset successfully! Please login.', { title: 'Success' });
       navigate('/login');
     } catch (err) {
-      setError(err.response?.data?.detail || 'Invalid or expired token');
+      const detail = err.response?.data?.detail;
+      // Round 9 (BUG-F1-04): a 422 detail is a list - never render it raw.
+      setError(Array.isArray(detail) ? formatValidationDetail(detail) : (typeof detail === 'string' && detail) || 'Invalid or expired token');
     } finally {
       setLoading(false);
     }
@@ -164,7 +167,7 @@ export function ResetPassword() {
               onChange={(e) => setPassword(e.target.value)}
               required
               disabled={loading}
-              minLength={6}
+              minLength={8}
               placeholder="••••••••"
               autoComplete="new-password"
             />

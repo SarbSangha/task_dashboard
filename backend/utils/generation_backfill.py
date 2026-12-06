@@ -246,6 +246,45 @@ def _asset_source_tier(source: object) -> int:
     return ASSET_SOURCE_TIER_PAGE
 
 
+_KLING_AUDIO_RE = re.compile(r"(?:\.(?:mp3|wav|m4a|aac|ogg)(?:[?#]|$)|/minimax_tts/|[_/-]tts[_/-]|/audio[._-])", re.I)
+_KLING_VIDEO_EXT_RE = re.compile(r"\.(?:mp4|webm|mov|m4v)(?:[?#]|$)", re.I)
+_KLING_IMAGE_EXT_RE = re.compile(r"\.(?:png|jpe?g|webp|gif|avif)(?:[?#:]|$)", re.I)
+_KLING_VIDEO_HOST_RE = re.compile(r"^https?://v\d+-kling\.klingai\.com/bs2/", re.I)
+_KLING_IMAGE_PATH_RE = re.compile(r"^https?://s\d+-kling\.klingai\.com/kimg/|/kimg/", re.I)
+_RENDITION_RE = re.compile(r"_(\d{3,4})p_", re.I)
+
+ASSET_KIND_ORDER = {"video": 0, "image": 1, "other": 2, "audio": 3}
+
+
+def _asset_kind(item: dict) -> str:
+    """video | image | audio | other. Kling's labels are unreliable: its
+    history rows list a finished video as several renditions
+    (`..._540p_v2_<hash>`, `..._720p_hd_v2_<hash>` on v15-kling.../bs2/)
+    with no .mp4 and type "media", and a lip-sync job's voice track as
+    "media" too. Where Kling stores a file says what it is: images on
+    s1x-kling.../kimg/, videos and audio on v1x-kling.../bs2/."""
+    url = _normalize_text(item.get("url"))
+    asset_type = _normalize_text(item.get("assetType")).lower()
+    if _KLING_AUDIO_RE.search(url):
+        return "audio"
+    if asset_type == "video" or _KLING_VIDEO_EXT_RE.search(url):
+        return "video"
+    if _KLING_IMAGE_PATH_RE.search(url) or _KLING_IMAGE_EXT_RE.search(url) or asset_type == "image":
+        return "image"
+    if _KLING_VIDEO_HOST_RE.search(url):
+        return "video"
+    return "other"
+
+
+def _video_quality_rank(url: str) -> int:
+    """Among one job's videos (lower = better): a real .mp4 first, then the
+    highest rendition (1080p before 720p before 540p), then anything else."""
+    if _KLING_VIDEO_EXT_RE.search(url):
+        return -100_000
+    match = _RENDITION_RE.search(url)
+    return -int(match.group(1)) if match else 0
+
+
 def _canonical_asset_choices(metadata: dict) -> list[str]:
     """Output URLs a record could show, best first (see _ranked_asset_choices)."""
     return [url for url, _tier in _ranked_asset_choices(metadata)]
@@ -253,9 +292,18 @@ def _canonical_asset_choices(metadata: dict) -> list[str]:
 
 def _ranked_asset_choices(metadata: dict) -> list[tuple[str, int]]:
     """(url, source tier) for each output a record could show, best first:
-    most trustworthy source, then videos before images."""
+      1. a video from a source that names this job (Kling history row, or an
+         API response about this one job) - the best rendition first
+      2. then by source trust: an image (cover / first frame) from this job's
+         own history row beats a video read off the page, which is often a
+         different job being replayed (see _asset_source_tier)
+      3. within a tier: video, image, other, audio (a voice track is never
+         the output to show)
+    Before 2026-11-25 rule 1 didn't exist and "video" meant only assets
+    labelled video or ending .mp4, so a job's history renditions ranked like
+    images and a card could show its first frame or its audio instead."""
     media_assets = metadata.get("mediaAssets") if isinstance(metadata.get("mediaAssets"), list) else []
-    best: dict[str, tuple[int, int]] = {}
+    best: dict[str, tuple] = {}
     for item in media_assets:
         if not isinstance(item, dict):
             continue
@@ -284,8 +332,15 @@ def _ranked_asset_choices(metadata: dict) -> list[tuple[str, int]]:
         # role-tagged output URL back to "no preview" even though the real
         # link had already been captured - confirmed against a real captured
         # row whose only mediaAssets entry was rejected here.
-        asset_type = _normalize_text(item.get("assetType")).lower()
-        rank = (_asset_source_tier(item.get("source")), 0 if asset_type == "video" else 1)
+        kind = _asset_kind(item)
+        tier = _asset_source_tier(item.get("source"))
+        trusted_video = kind == "video" and tier <= ASSET_SOURCE_TIER_API
+        rank = (
+            0 if trusted_video else 1,
+            tier,
+            ASSET_KIND_ORDER[kind],
+            _video_quality_rank(url) if kind == "video" else 0,
+        )
         if url not in best or rank < best[url]:
             best[url] = rank
     # Within a tier, prefer a genuinely video-typed asset over a cover/thumbnail
@@ -293,7 +348,7 @@ def _ranked_asset_choices(metadata: dict) -> list[tuple[str, int]]:
     # s15-kling.klingai.com and output videos on v15-kling.klingai.com, so an
     # alphabetical sort alone would pick the thumbnail. The URL itself is only
     # the final tie-break, for a stable order.
-    return [(url, rank[0]) for url, rank in sorted(best.items(), key=lambda item: (item[1], item[0]))]
+    return [(url, rank[1]) for url, rank in sorted(best.items(), key=lambda item: (item[1], item[0]))]
 
 
 def _canonical_asset_key(asset_url: str) -> str:
@@ -483,6 +538,19 @@ def _generation_tables_available(session: Session) -> bool:
 
 
 def _find_generation_record_for_candidate(
+    session: Session,
+    candidate: BackfillCandidate,
+) -> Optional[GenerationRecord]:
+    """Round 9 (BUG-B3-08): the found card is re-read with a row lock, so this
+    capture update works on the committed values and an admin's concurrent credit /
+    video edit (which locks the card too) is never overwritten by a stale copy."""
+    record = _find_generation_record_for_candidate_unlocked(session, candidate)
+    if record is not None and session.get_bind().dialect.name == "postgresql":
+        session.refresh(record, with_for_update=True)
+    return record
+
+
+def _find_generation_record_for_candidate_unlocked(
     session: Session,
     candidate: BackfillCandidate,
 ) -> Optional[GenerationRecord]:

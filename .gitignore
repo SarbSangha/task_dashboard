@@ -64,3 +64,12 @@ my-dashboard/dist.*/
 
 # Claude Code local machine state (settings.local.json is per-developer)
 .claude/
+
+# Runtime data must never be committed (LEAK-003, AUDIT_REPORT.md): local
+# databases hold user password hashes / encrypted tool credentials, and the
+# uvicorn logs contain session tokens. Already-tracked copies still need:
+#   git rm --cached backend/*.sqlite backend/*.db task_db.sqlite backend/uvicorn-*.log "backend/uploads/*"
+*.db
+backend/uvicorn-*.log
+*.log
+audit/raw/

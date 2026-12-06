@@ -47,6 +47,7 @@ from providers.heygen.sync import get_or_create_cursor, report_sync_progress
 from utils.permissions import require_admin
 
 router = APIRouter(prefix="/api/providers/heygen", tags=["heygen"])
+from utils.db_errors import is_transient_db_error  # round 9 fix-check
 logger = logging.getLogger("heygen_router")
 
 
@@ -118,30 +119,54 @@ def capture_events(
             credential_id = credential.id if credential else None
             resolution_cache[cache_key] = (current_user, credential_id, None)
 
-        outcome = ingest_capture_event(
-            db,
-            tool=tool,
-            credential_id=credential_id,
-            user=current_user,
-            event_type=item.event_type,
-            client_event_id=item.client_event_id,
-            video_id=item.video_id,
-            project_id=item.project_id,
-            payload=item.payload,
-            capture_version=item.capture_version,
-            extension_version=item.extension_version,
-            browser=item.browser,
-            tab_id=item.tab_id,
-            session_id=item.session_id,
-            extension_session_id=item.extension_session_id,
-            event_date=item.event_date,
-            task_id=item.linked_task_id,
-            client_id=item.linked_client_id,
-            ownership_confidence=_ownership_confidence(
-                is_reconciliation=item.is_reconciliation,
-                has_ticket=bool(item.usage_ticket or item.extension_ticket),
-            ),
-        )
+        # Round 9 (REL-B4-02): one bad event (e.g. an int too big for its column,
+        # a NUL byte JSONB can't store) used to 500 the whole 200-event batch;
+        # the extension retried it forever and its queue stayed blocked. Each
+        # event gets its own savepoint: a failure rolls back only that event
+        # (earlier events of the uncommitted chunk are kept) and is answered
+        # 'rejected', the other events still succeed - same as ChatGPT/Claude.
+        try:
+            with db.begin_nested():
+                outcome = ingest_capture_event(
+                    db,
+                    tool=tool,
+                    credential_id=credential_id,
+                    user=current_user,
+                    event_type=item.event_type,
+                    client_event_id=item.client_event_id,
+                    video_id=item.video_id,
+                    project_id=item.project_id,
+                    payload=item.payload,
+                    capture_version=item.capture_version,
+                    extension_version=item.extension_version,
+                    browser=item.browser,
+                    tab_id=item.tab_id,
+                    session_id=item.session_id,
+                    extension_session_id=item.extension_session_id,
+                    event_date=item.event_date,
+                    task_id=item.linked_task_id,
+                    client_id=item.linked_client_id,
+                    ownership_confidence=_ownership_confidence(
+                        is_reconciliation=item.is_reconciliation,
+                        has_ticket=bool(item.usage_ticket or item.extension_ticket),
+                    ),
+                )
+        except Exception as exc:
+            # Fix-check (round 9): a TRANSIENT database problem (lost connection,
+            # timeout, deadlock, aborted transaction) must fail the whole batch
+            # (500) so the extension retries it - 'rejected' events are dropped
+            # by the extension for good. Only a bad-data error rejects one event.
+            if is_transient_db_error(exc):
+                raise
+            logger.exception("heygen capture event ingest failed, rejecting this event only client_event_id=%s", item.client_event_id)
+            results.append(
+                CaptureEventResult(
+                    client_event_id=item.client_event_id,
+                    status="rejected",
+                    reason="internal error while storing this event - see server logs",
+                )
+            )
+            continue
         if outcome.status == "created" and outcome.event is not None:
             newly_created_events.append(outcome.event)
         results.append(
@@ -200,9 +225,13 @@ def report_capture_health(
     if not current_user:
         return CaptureHealthOut(success=False, data={"reason": "heygen tool is not configured"})
 
-    credential_id = payload.credential_id
-    if tool and not credential_id:
-        credential = resolve_heygen_credential(db, tool_id=tool.id, user_id=current_user.id)
+    # Round 9 (SEC-B4-04): the client's credential_id is only a hint, checked like
+    # every capture report (the caller's own / launched account) - never stored raw.
+    credential_id = None
+    if tool:
+        credential = resolve_heygen_credential(
+            db, tool_id=tool.id, user_id=current_user.id, explicit_credential_id=payload.credential_id,
+        )
         credential_id = credential.id if credential else None
 
     record = record_health_ping(
@@ -235,20 +264,23 @@ def report_sync_cursor(
     called by anything in this pass (see sync.py's module docstring) but
     left fully wired for when a listing endpoint is confirmed."""
     tool = resolve_heygen_tool(db)
-    run_by_user_id = None
-    credential_id = payload.credential_id
-    if tool:
-        try:
-            actor = resolve_heygen_actor(
-                request=request, db=db, tool=tool,
-                usage_ticket=payload.usage_ticket, extension_ticket=payload.extension_ticket,
-            )
-            run_by_user_id = actor.id
-            if not credential_id:
-                credential = resolve_heygen_credential(db, tool_id=tool.id, user_id=actor.id)
-                credential_id = credential.id if credential else None
-        except HTTPException:
-            run_by_user_id = None
+    if not tool:
+        raise HTTPException(status_code=400, detail="This tool is not configured")
+    # SEC-050 (round 10): the caller must be identified (session or extension ticket -
+    # resolve_*_actor raises 401 otherwise) and the credential must be one they may
+    # report for (their own / launched, the capture rule). Anyone could overwrite any
+    # credential's reconciliation cursor before.
+    actor = resolve_heygen_actor(
+        request=request, db=db, tool=tool,
+        usage_ticket=payload.usage_ticket, extension_ticket=payload.extension_ticket,
+    )
+    run_by_user_id = actor.id
+    credential = resolve_heygen_credential(
+        db, tool_id=tool.id, user_id=actor.id, explicit_credential_id=payload.credential_id,
+    )
+    credential_id = credential.id if credential else None
+    if payload.credential_id and credential_id != payload.credential_id:
+        raise HTTPException(status_code=403, detail="You can't report progress for that account")
 
     if not credential_id:
         raise HTTPException(status_code=400, detail="Could not resolve a HeyGen credential for this sync report")

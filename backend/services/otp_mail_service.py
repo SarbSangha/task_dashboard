@@ -1,12 +1,13 @@
 import email
 import imaplib
 import logging
+import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.message import Message
-from email.utils import parsedate_to_datetime
+from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Optional
 from urllib.parse import urlparse
@@ -16,6 +17,73 @@ logger = logging.getLogger(__name__)
 
 _GMAIL_IMAP_HOST = "imap.gmail.com"
 _GMAIL_IMAP_PORT = 993
+
+
+# ---- Round 11 (CHK-R11-A-01): bounded mailbox work ---------------------------------------------
+# Every tool launch's OTP / magic-link wait opened its own Gmail session for up to 60 s on the
+# event loop's DEFAULT executor (shared with web push and every background sweep). A launch rush
+# hit Gmail's per-account limit (15 sessions) - answered with a misleading "update the app
+# password" - and starved the background work. Now: at most IMAP_MAX_SESSIONS_PER_MAILBOX
+# sessions per mailbox at once (others wait IMAP_MAILBOX_WAIT_SECONDS, then MailboxBusy -> 503
+# "busy, retry"), on a dedicated pool of IMAP_MAX_THREADS threads.
+import threading as _threading
+from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
+
+
+def _env_int(name: str, default: int, minimum: int) -> int:
+    try:
+        return max(minimum, int((os.getenv(name) or "").strip() or default))
+    except ValueError:
+        return default
+
+
+class MailboxBusy(RuntimeError):
+    """Too many sessions on this mailbox right now (ours, or Gmail's own limit) - retry shortly."""
+
+
+_MAILBOX_SLOTS: dict = {}
+_MAILBOX_SLOTS_LOCK = _threading.Lock()
+_IMAP_EXECUTOR = _ThreadPoolExecutor(max_workers=_env_int("IMAP_MAX_THREADS", 16, 2), thread_name_prefix="imap")
+
+
+def _mailbox_slot(email_address: str):
+    key = (email_address or "").strip().lower()
+    with _MAILBOX_SLOTS_LOCK:
+        slot = _MAILBOX_SLOTS.get(key)
+        if slot is None:
+            slot = _MAILBOX_SLOTS[key] = _threading.BoundedSemaphore(_env_int("IMAP_MAX_SESSIONS_PER_MAILBOX", 3, 1))
+    return slot
+
+
+class _MailboxSession:
+    """One slot of this mailbox for the length of a `with` block (raises MailboxBusy)."""
+
+    def __init__(self, email_address: str):
+        self.slot = _mailbox_slot(email_address)
+
+    def __enter__(self):
+        if not self.slot.acquire(timeout=_env_int("IMAP_MAILBOX_WAIT_SECONDS", 20, 1)):
+            raise MailboxBusy("This mailbox is busy with other sign-ins - try again in a few seconds.")
+        return self
+
+    def __exit__(self, *exc):
+        self.slot.release()
+        return False
+
+
+def is_too_many_connections(exc: BaseException) -> bool:
+    """Gmail's own 'Too many simultaneous connections' refusal (not a bad password)."""
+    text = str(exc).lower()
+    return "too many simultaneous" in text or "too many connections" in text or "[limit]" in text
+
+
+async def run_imap(fn, *args, **kwargs):
+    """Run a mailbox function on the dedicated IMAP pool (never the default executor)."""
+    import asyncio
+    import functools
+
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_IMAP_EXECUTOR, functools.partial(fn, *args, **kwargs))
 
 
 def _decode_mime_header(value: str) -> str:
@@ -286,6 +354,16 @@ def _uid_int(uid: bytes | str | int) -> int:
         return 0
 
 
+def _imap_timeout_seconds() -> float:
+    """Round 9 (CHK-ALL-02 / REL-B1-04): a socket timeout on every Gmail IMAP
+    connection. Without one, a stalled connection pinned a thread of the shared
+    32-thread default executor forever (mailbox_admin_router already had one)."""
+    try:
+        return max(5.0, float(os.getenv("IMAP_TIMEOUT_SECONDS") or 20))
+    except ValueError:
+        return 20.0
+
+
 def _message_datetime(value: str) -> Optional[datetime]:
     if not value:
         return None
@@ -324,8 +402,9 @@ def latest_otp_uid_from_gmail(
     since_dt = cutoff_dt - timedelta(days=1)
 
     mail = None
+    session = _MailboxSession(email_address).__enter__()   # round 11 (CHK-R11-A-01)
     try:
-        mail = imaplib.IMAP4_SSL(_GMAIL_IMAP_HOST, _GMAIL_IMAP_PORT)
+        mail = imaplib.IMAP4_SSL(_GMAIL_IMAP_HOST, _GMAIL_IMAP_PORT, timeout=_imap_timeout_seconds())
         mail.login(email_address, app_password)
         mail.select("INBOX")
 
@@ -357,10 +436,29 @@ def latest_otp_uid_from_gmail(
                 mail.logout()
             except Exception:
                 pass
+        session.__exit__(None, None, None)
 
 
-def _header_text(message: Message, *names: str) -> str:
-    return " ".join(_decode_mime_header(value) for name in names for value in (message.get_all(name) or [])).lower()
+def _header_addresses(message: Message, *names: str) -> list:
+    """The actual e-mail addresses in these headers, lowercased - not the raw
+    header text, so a display name or a neighbouring address never matches
+    (SEC-NEW-02)."""
+    values = [value for name in names for value in (message.get_all(name) or [])]
+    return [addr.strip().lower() for _display, addr in getaddresses(values) if addr and "@" in addr]
+
+
+def _sender_address_matches(message: Message, sender_filter: str) -> bool:
+    wanted = sender_filter.strip().lower()
+    addresses = _header_addresses(message, "From", "Sender")
+    if "@" in wanted:
+        return wanted in addresses
+    # A bare-domain filter ("openai.com") must match the address's domain or a
+    # subdomain of it (ChatGPT codes come from noreply@tm.openai.com), never a
+    # mere substring ("evil-notopenai.com").
+    return any(
+        addr.rsplit("@", 1)[-1] == wanted or addr.rsplit("@", 1)[-1].endswith("." + wanted)
+        for addr in addresses
+    )
 
 
 def _message_matches(
@@ -377,11 +475,11 @@ def _message_matches(
     back other tools' mail too. Every candidate is checked here against the
     sender and subject filters, and - when given - the login the code is for,
     so one account never gets another's code."""
-    if sender_filter and sender_filter.strip().lower() not in _header_text(message, "From", "Sender"):
+    if sender_filter and not _sender_address_matches(message, sender_filter):
         return False
     if subject_pattern and subject_pattern.strip().lower() not in _decode_mime_header(message.get("Subject", "")).lower():
         return False
-    if recipient and recipient.strip().lower() not in _header_text(
+    if recipient and recipient.strip().lower() not in _header_addresses(
         message, "To", "Cc", "Delivered-To", "X-Original-To", "X-Forwarded-To"
     ):
         return False
@@ -458,10 +556,14 @@ def fetch_otp_from_gmail(
     pattern = otp_regex or r"\b(\d{4,8})\b"
     deadline = time.monotonic() + max(0, poll_timeout_seconds)
     after_uid_int = _uid_int(after_uid or 0)
+    # Round 11 (CHK-R11-A-01): a UID already checked (wrong sender / recipient, no code, too
+    # old) is never downloaded again in this wait - it used to be re-fetched in full every poll.
+    checked_uids: set = set()
 
     mail = None
+    session = _MailboxSession(email_address).__enter__()
     try:
-        mail = imaplib.IMAP4_SSL(_GMAIL_IMAP_HOST, _GMAIL_IMAP_PORT)
+        mail = imaplib.IMAP4_SSL(_GMAIL_IMAP_HOST, _GMAIL_IMAP_PORT, timeout=_imap_timeout_seconds())
         mail.login(email_address, app_password)
         mail.select("INBOX")
 
@@ -492,7 +594,8 @@ def fetch_otp_from_gmail(
             )
             if message_uids:
                 recent_message_ids = sorted(
-                    (uid for uid in message_uids if _uid_int(uid) > after_uid_int),
+                    (uid for uid in message_uids
+                     if _uid_int(uid) > after_uid_int and _uid_int(uid) not in checked_uids),
                     key=_uid_int,
                     reverse=True,
                 )[: max(1, max_messages)]
@@ -521,6 +624,7 @@ def fetch_otp_from_gmail(
                     fetch_status, raw = _uid_fetch(mail, msg_id, "(BODY.PEEK[] INTERNALDATE)")
                     if fetch_status != "OK" or not raw or not raw[0]:
                         continue
+                    checked_uids.add(_uid_int(msg_id))
 
                     message = email.message_from_bytes(raw[0][1])
                     message_dt = _internal_datetime(raw[0][0]) or _message_datetime(message.get("Date", ""))
@@ -560,6 +664,28 @@ def fetch_otp_from_gmail(
                 mail.logout()
             except Exception:
                 pass
+        session.__exit__(None, None, None)
+
+
+_AUTH_LINK_HEADER_FIELDS = "(INTERNALDATE BODY.PEEK[HEADER.FIELDS (DATE FROM SENDER SUBJECT TO CC DELIVERED-TO X-ORIGINAL-TO X-FORWARDED-TO)])"
+
+
+def _auth_link_from_message(message: Message, compiled_pattern, auth_link_host: Optional[str]) -> Optional[str]:
+    links = [link for link in _extract_links(message) if (link or "").lower().startswith("https://")]
+    for link in links:
+        if not _link_host_matches(link, auth_link_host):
+            continue
+        if compiled_pattern:
+            match = compiled_pattern.search(link)
+            if not match:
+                continue
+            if match.groups():
+                candidate = (match.group(1) or "").strip()
+                if candidate.lower().startswith("https://"):
+                    return candidate
+            return link
+        return link
+    return None
 
 
 def fetch_auth_link_from_gmail(
@@ -570,14 +696,39 @@ def fetch_auth_link_from_gmail(
     otp_sender_filter: Optional[str] = None,
     otp_subject_pattern: Optional[str] = None,
     max_age_seconds: int = 300,
+    recipient: Optional[str] = None,
+    not_before_dt: Optional[datetime] = None,
+    *,
+    poll_timeout_seconds: int = 0,
+    poll_interval_seconds: int = 5,
+    max_messages: int = 25,
 ) -> Optional[str]:
+    """Round 9 (SEC-B1-06): the same protections the OTP fetch has - the email
+    must match the sender / subject filters and (when given) be addressed to the
+    login it is for, and arrive after the launch (`not_before_dt`); only https
+    links are returned. Before, with a shared inbox one user could be handed
+    another account's magic link, and with no link host set any scheme came back.
+
+    Round 11 (SEC-R11-B1-05): this downloaded EVERY message since yesterday in full on each
+    of up to 12 polls (a new IMAP login each time) and dropped old ones only after the
+    download - tens of MB per launch on a busy shared inbox. Now ONE session polls until
+    `poll_timeout_seconds`; each poll looks at the newest `max_messages` UIDs only, reads
+    their headers first (date, sender, subject, recipients), stops at the first message
+    older than the cutoff, downloads a body only for a matching candidate, and never looks
+    at the same UID twice."""
     cutoff_dt = datetime.now(timezone.utc) - timedelta(seconds=max_age_seconds)
+    if not_before_dt is not None:
+        cutoff_dt = max(cutoff_dt, not_before_dt.astimezone(timezone.utc))
     since_dt = cutoff_dt - timedelta(days=1)
     compiled_pattern = re.compile(auth_link_pattern, re.IGNORECASE) if (auth_link_pattern or "").strip() else None
+    deadline = time.monotonic() + max(0, poll_timeout_seconds)
+    checked_uids: set = set()
+    too_old_floor = 0          # UIDs at or below this are older than the cutoff (UIDs only grow)
 
     mail = None
+    session = _MailboxSession(email_address).__enter__()
     try:
-        mail = imaplib.IMAP4_SSL(_GMAIL_IMAP_HOST, _GMAIL_IMAP_PORT)
+        mail = imaplib.IMAP4_SSL(_GMAIL_IMAP_HOST, _GMAIL_IMAP_PORT, timeout=_imap_timeout_seconds())
         mail.login(email_address, app_password)
         mail.select("INBOX")
 
@@ -587,44 +738,36 @@ def fetch_auth_link_from_gmail(
             since_dt=since_dt,
         )
         logger.debug("[AUTH LINK IMAP] search=%s", criteria)
-
-        status, data = mail.search(None, criteria)
-        if status != "OK" or not data or not data[0]:
-            logger.info("[AUTH LINK IMAP] No matching emails found for %s", email_address)
-            return None
-
-        message_ids = data[0].split()
-        for msg_id in reversed(message_ids):
-            fetch_status, raw = mail.fetch(msg_id, "(RFC822)")
-            if fetch_status != "OK" or not raw or not raw[0]:
-                continue
-
-            message = email.message_from_bytes(raw[0][1])
-            message_dt = _message_datetime(message.get("Date", ""))
-            if message_dt and message_dt < cutoff_dt:
-                continue
-
-            links = _extract_links(message)
-            logger.debug("[AUTH LINK IMAP] found %s link candidates for %s", len(links), email_address)
-
-            for link in links:
-                if not _link_host_matches(link, auth_link_host):
+        downloaded = 0
+        while True:
+            uids = sorted((uid for uid in _standard_uid_search(mail, criteria)
+                           if _uid_int(uid) > too_old_floor and _uid_int(uid) not in checked_uids),
+                          key=_uid_int, reverse=True)[: max(1, max_messages)]
+            for uid in uids:                                   # newest first
+                checked_uids.add(_uid_int(uid))
+                status, head = _uid_fetch(mail, uid, _AUTH_LINK_HEADER_FIELDS)
+                if status != "OK" or not head or not head[0] or not isinstance(head[0], tuple):
                     continue
-                if compiled_pattern:
-                    match = compiled_pattern.search(link)
-                    if not match:
-                        continue
-                    if match.groups():
-                        candidate = (match.group(1) or "").strip()
-                        if candidate.startswith("http://") or candidate.startswith("https://"):
-                            logger.info("[AUTH LINK IMAP] Auth link extracted for %s", email_address)
-                            return candidate
-                    logger.info("[AUTH LINK IMAP] Auth link extracted for %s", email_address)
+                header_message = email.message_from_bytes(head[0][1])
+                message_dt = _internal_datetime(head[0][0]) or _message_datetime(header_message.get("Date", ""))
+                if message_dt and message_dt < cutoff_dt:
+                    too_old_floor = max(too_old_floor, _uid_int(uid))
+                    break                                      # everything after this one is older still
+                if not _message_matches(header_message, sender_filter=otp_sender_filter,
+                                        subject_pattern=otp_subject_pattern, recipient=recipient):
+                    continue
+                status, raw = _uid_fetch(mail, uid, "(BODY.PEEK[])")
+                if status != "OK" or not raw or not raw[0] or not isinstance(raw[0], tuple):
+                    continue
+                downloaded += 1
+                link = _auth_link_from_message(email.message_from_bytes(raw[0][1]), compiled_pattern, auth_link_host)
+                if link:
+                    logger.info("[AUTH LINK IMAP] Auth link extracted for %s (bodies downloaded: %s)", email_address, downloaded)
                     return link
-                logger.info("[AUTH LINK IMAP] Auth link extracted for %s", email_address)
-                return link
-
-        logger.info("[AUTH LINK IMAP] Emails found but no auth link matched for %s", email_address)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(max(1, poll_interval_seconds))
+        logger.info("[AUTH LINK IMAP] no auth link matched for %s (bodies downloaded: %s)", email_address, downloaded)
         return None
     except imaplib.IMAP4.error:
         logger.exception("[AUTH LINK IMAP] IMAP authentication/protocol error for %s", email_address)
@@ -638,3 +781,4 @@ def fetch_auth_link_from_gmail(
                 mail.logout()
             except Exception:
                 pass
+        session.__exit__(None, None, None)

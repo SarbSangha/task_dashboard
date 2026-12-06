@@ -144,6 +144,7 @@ def upload_generation_media(
 class UploadedMediaPayload(BaseModel):
     key: str
     fileName: Optional[str] = None
+    uploaderSig: Optional[str] = None      # round 11 (SEC-R11-B1-07)
 
 
 @router.put("/{provider}/generations/{generation_id}/media/uploaded")
@@ -161,6 +162,13 @@ def attach_uploaded_generation_media(
     model, allowed_kinds = _provider_config(provider)
     source_key = (payload.key or "").strip()
     if not source_key.startswith(DIRECT_UPLOAD_KEY_PREFIX) or ".." in source_key:
+        raise HTTPException(status_code=400, detail="Unknown upload")
+    # Round 11 (SEC-R11-B1-07): only a file THIS admin just uploaded (the presign step's
+    # uploaderSig proves it). Any task / DM attachment key used to be accepted - and then
+    # copied away and DELETED from under its record.
+    from utils.file_access import signature_matches
+
+    if not signature_matches(current_user.id, source_key, payload.uploaderSig):
         raise HTTPException(status_code=400, detail="Unknown upload")
     file_name = payload.fileName or source_key.rsplit("/", 1)[-1]
     extension = os.path.splitext(file_name)[1].lower() or os.path.splitext(source_key)[1].lower()

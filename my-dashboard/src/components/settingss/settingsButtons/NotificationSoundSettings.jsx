@@ -63,20 +63,39 @@ export default function NotificationSoundSettings() {
 
   useEffect(() => { void load(); }, [load]);
 
+  // Round 11 (BUG-R11-F4-08): only the NEWEST save may update the slider. Each key-up (even Tab
+  // / Shift) used to save, answers came back in any order, and an older one snapped the slider
+  // (and the shared sound config) back to an earlier volume.
+  const saveSeqRef = useRef(0);
+  const volumeDirtyRef = useRef(false);
   const savePrefs = async (next) => {
+    const seq = ++saveSeqRef.current;
     setError('');
     setBusy('prefs');
     try {
       const body = await notificationSoundsAPI.savePreferences(next);
+      if (seq !== saveSeqRef.current) return;           // a newer save is on its way
       const merged = setSoundConfig({ enabled: body.enabled, volume: body.volume });
       setSettings(merged);
-      setVolume(Number(body.volume));
+      if (!volumeDirtyRef.current) setVolume(Number(body.volume));
     } catch (err) {
-      setError(errorText(err, 'Could not save.'));
+      if (seq === saveSeqRef.current) setError(errorText(err, 'Could not save.'));
     } finally {
-      setBusy('');
+      if (seq === saveSeqRef.current) setBusy('');
     }
   };
+
+  // The slider saves once it settles (0.5 s after the last change), and only a real change -
+  // no save per arrow key, none for Tab / Shift.
+  useEffect(() => {
+    if (!volumeDirtyRef.current) return undefined;
+    const id = setTimeout(() => {
+      volumeDirtyRef.current = false;
+      if (Number(settings?.volume) !== Number(volume)) void savePrefs({ enabled: settings?.enabled !== false, volume });
+    }, 500);
+    return () => clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [volume]);
 
   const onPickFile = async (category, file) => {
     if (!file) return;
@@ -161,9 +180,7 @@ export default function NotificationSoundSettings() {
           step="5"
           value={volume}
           disabled={!enabled}
-          onChange={(e) => setVolume(Number(e.target.value))}
-          onPointerUp={() => void savePrefs({ enabled, volume })}
-          onKeyUp={() => void savePrefs({ enabled, volume })}
+          onChange={(e) => { volumeDirtyRef.current = true; setVolume(Number(e.target.value)); }}
         />
         <span className="nss-volume-n">{volume}%</span>
       </div>

@@ -31,8 +31,12 @@ const RateEditor = ({ credentialId, current, currency, onSaved }) => {
 
   const submit = (e) => {
     e.preventDefault();
-    if (!(nCredits > 0)) { setError('Credits must be greater than 0'); return; }
-    if (!(nRupees >= 0)) { setError('Rupees must be 0 or greater'); return; }
+    // Round 9 (BUG-F5-11): a blank field was Number('') = 0 (a free rate saved
+    // silently) and 1e400 was Infinity (saved as null).
+    if (`${credits ?? ''}`.trim() === '' || !Number.isFinite(nCredits) || !(nCredits > 0)) { setError('Credits must be greater than 0'); return; }
+    if (`${rupees ?? ''}`.trim() === '') { setError('Enter the rupees paid for this package (0 if it was free)'); return; }
+    if (!Number.isFinite(nRupees) || !(nRupees >= 0)) { setError('Rupees must be 0 or greater'); return; }
+    if (nRupees === 0 && !window.confirm('Save this package as free (₹0)? Every credit on it will cost nothing.')) return;
     mutation.mutate();
   };
 

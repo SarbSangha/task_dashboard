@@ -37,7 +37,7 @@ from sqlalchemy import (
 )
 from datetime import datetime
 
-from database_config import Base
+from database_config import Base, Money
 from utils.admin_card_credits import admin_credits_entry, admin_credits_payload
 from utils.admin_card_media import admin_media_payload
 from utils.datetime_utils import serialize_utc_datetime
@@ -287,9 +287,9 @@ class FreepikGeneration(Base):
     queue_priority = Column(Integer)
 
     # ---- Credits (kept as 3 distinct numbers - see CAPTURE_CONTRACT.md) ----
-    credits_charged = Column(Float)
-    credits_estimated = Column(Float)
-    unlimited_credits = Column(Float)
+    credits_charged = Column(Money)
+    credits_estimated = Column(Money)
+    unlimited_credits = Column(Money)
     credit_ledger_json = Column(JSON)
 
     # ---- Assets ----
@@ -482,7 +482,7 @@ class FreepikSearchQuery(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     provider = Column(String(40), nullable=False, default="freepik", index=True)
-    source_capture_event_id = Column(Integer, ForeignKey("freepik_capture_events.id", ondelete="SET NULL"))
+    source_capture_event_id = Column(Integer, ForeignKey("freepik_capture_events.id", ondelete="SET NULL"), index=True)  # round 11 (BUG-R11-B4-07)
     tool_id = Column(Integer, ForeignKey("it_portal_tools.id"), index=True)
     credential_id = Column(Integer, ForeignKey("it_portal_tool_credentials.id"), index=True)
     owner_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), index=True)
@@ -551,7 +551,7 @@ class FreepikDownload(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     provider = Column(String(40), nullable=False, default="freepik", index=True)
-    source_capture_event_id = Column(Integer, ForeignKey("freepik_capture_events.id", ondelete="SET NULL"))
+    source_capture_event_id = Column(Integer, ForeignKey("freepik_capture_events.id", ondelete="SET NULL"), index=True)  # round 11 (BUG-R11-B4-07)
     tool_id = Column(Integer, ForeignKey("it_portal_tools.id"), index=True)
     credential_id = Column(Integer, ForeignKey("it_portal_tool_credentials.id"), index=True)
     owner_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), index=True)

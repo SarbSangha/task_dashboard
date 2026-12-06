@@ -20,12 +20,13 @@ from __future__ import annotations
 import io
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+import os
 from datetime import date, datetime, timedelta
 from typing import Optional
 
 from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-from sqlalchemy import func
+from sqlalchemy import func, literal
 from sqlalchemy.orm import Session
 
 from models_new import ITPortalToolCredential, User
@@ -137,13 +138,18 @@ def _conversation_accounts(db: Session, conversation_keys) -> dict[str, int]:
     return {key: c.most_common(1)[0][0] for key, c in counts.items() if c}
 
 
-def _latest_responses(db: Session, prompt_ids) -> dict[int, tuple]:
-    """prompt_id -> (text, length, status) of its latest response."""
+def _latest_responses(db: Session, prompt_ids, *, with_text: bool = True) -> dict[int, tuple]:
+    """prompt_id -> (text, length, status) of its latest response.
+
+    Round 9 (PERF-B5-05): the text is cut to RESPONSE_CLIP in SQL (the sheet clips
+    it anyway) and only loaded at all when with_text - every full answer of every
+    prompt in the range used to be pulled into memory."""
     out: dict[int, tuple] = {}
+    text_col = func.substr(ConversationResponse.response_text, 1, RESPONSE_CLIP) if with_text else literal(None)
     for ids in _chunks(prompt_ids):
         for pid, text_value, length, status, _rid in (
             db.query(
-                ConversationResponse.prompt_id, ConversationResponse.response_text,
+                ConversationResponse.prompt_id, text_col,
                 ConversationResponse.response_length, ConversationResponse.response_status, ConversationResponse.id,
             )
             .filter(ConversationResponse.prompt_id.in_(ids))
@@ -165,6 +171,10 @@ def build_account_usage(
 ) -> AccountUsageData:
     if start > end:
         start, end = end, start
+    # Round 9 (PERF-B5-05): bounded period (CHATGPT_ACCOUNTS_MAX_DAYS, default 366).
+    max_days = max(1, int(os.getenv("CHATGPT_ACCOUNTS_MAX_DAYS") or 366))
+    if (end - start).days + 1 > max_days:
+        raise ValueError(f"Pick a period of at most {max_days} days for this export")
     # IST calendar days -> the UTC window they cover.
     s = datetime(start.year, start.month, start.day) - LOCAL_TZ_OFFSET
     e = datetime(end.year, end.month, end.day) + timedelta(days=1) - LOCAL_TZ_OFFSET
@@ -172,7 +182,7 @@ def build_account_usage(
 
     q = (
         db.query(
-            ConversationPrompt.id, at, ConversationPrompt.prompt_text, ConversationPrompt.prompt_length,
+            ConversationPrompt.id, at, func.substr(ConversationPrompt.prompt_text, 1, CELL_CLIP), ConversationPrompt.prompt_length,
             ConversationRecord.provider_conversation_id, ConversationRecord.title, ConversationRecord.model_label,
             ConversationRecord.conversation_url, ConversationRecord.owner_user_id,
         )
@@ -202,7 +212,11 @@ def build_account_usage(
         .filter(User.id.in_({p[8] for p in prompts if p[8]} or {0}))
         .all()
     }
-    responses = _latest_responses(db, [p[0] for p in prompts])
+    # Text only for the prompts that reach the Chats sheet (ROW_CAP); the rest need
+    # just length + status for the Summary / Daily counts.
+    responses = _latest_responses(db, [p[0] for p in prompts[:ROW_CAP]])
+    if len(prompts) > ROW_CAP:
+        responses.update(_latest_responses(db, [p[0] for p in prompts[ROW_CAP:]], with_text=False))
 
     rows: list[ChatRow] = []
     people: dict[tuple, PersonUsage] = {}
@@ -372,6 +386,8 @@ def render_account_usage(data: AccountUsageData) -> tuple[bytes, str, str]:
     _render_daily(wb.create_sheet("Daily"), data)
     _render_chats(wb.create_sheet("Chats"), data)
     out = io.BytesIO()
+    from utils.xlsx_safe import neutralize_formulas  # SEC-031: no live formulas from data
+    neutralize_formulas(wb)
     wb.save(out)
     account_part = "".join(ch if ch.isalnum() else "-" for ch in data.account_filter_label.split("@")[0]).strip("-") or "all"
     span = data.start.isoformat() if data.start == data.end else f"{data.start.isoformat()}_to_{data.end.isoformat()}"

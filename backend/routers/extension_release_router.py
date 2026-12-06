@@ -47,6 +47,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import JSON, Boolean, Column, DateTime, ForeignKey, Integer, LargeBinary, String
@@ -98,23 +99,47 @@ def _file_release() -> Optional[dict]:
         return None
 
 
+def _lock_current_flag(db: Session) -> None:
+    """Round 9 (BUG-B3-02): two overlapping publish / make-current transactions each
+    cleared only the rows current in their own snapshot, leaving TWO current
+    releases (the zip and version.json could then disagree). Serialize the flip."""
+    from utils.db_locks import xact_lock
+
+    xact_lock(db, "extension-release-current")
+
+
 def _current_row(db: Session) -> Optional[ExtensionRelease]:
     _ensure_table(db)
-    return db.query(ExtensionRelease).filter(ExtensionRelease.is_current.is_(True)).first()
+    return (db.query(ExtensionRelease).filter(ExtensionRelease.is_current.is_(True))
+            .order_by(ExtensionRelease.uploaded_at.desc()).first())
 
 
 def _latest_release(db: Session) -> Optional[dict]:
     """The release everyone is offered: the current uploaded one, else the local files."""
+    return _latest_release_checked(db)[0]
+
+
+def _latest_release_checked(db: Session) -> tuple:
+    """(release, read_ok). read_ok is False when the database could not be read and the
+    answer is only the local-file fallback - such an answer must not be cached (round 11)."""
     # Only the small info column: every extension polls this, and loading the
     # row would pull the ~1 MB zip out of the database each time.
     try:
         _ensure_table(db)
         info = (db.query(ExtensionRelease.info_json)
-                .filter(ExtensionRelease.is_current.is_(True)).limit(1).scalar())
+                .filter(ExtensionRelease.is_current.is_(True))
+                .order_by(ExtensionRelease.uploaded_at.desc()).limit(1).scalar())
     except Exception:  # noqa: BLE001 - fall back to files if the table is unreachable
         db.rollback()
-        info = None
-    return dict(info) if info else _file_release()
+        return _file_release(), False
+    return (dict(info) if info else _file_release()), True
+
+
+# Round 11 (PERF-R11-B3-04s): the current zip's bytes, per process, keyed by (version, sha256).
+# The public download read the whole LargeBinary row (up to 25 MB) out of Postgres on every
+# request; now each request reads only the tiny key columns and the bytes come from memory.
+_zip_cache: dict = {"key": None, "data": None}
+_zip_cache_lock = threading.Lock()
 
 
 @router.get("/version.json")
@@ -134,12 +159,22 @@ def release_version(db: Session = Depends(get_operational_db)):
 @router.get("/extension.zip")
 def release_zip(db: Session = Depends(get_operational_db)):
     try:
-        row = _current_row(db)
+        _ensure_table(db)
+        current = (db.query(ExtensionRelease.version, ExtensionRelease.sha256)
+                   .filter(ExtensionRelease.is_current.is_(True))
+                   .order_by(ExtensionRelease.uploaded_at.desc()).first())
     except Exception:  # noqa: BLE001
         db.rollback()
-        row = None
-    if row is not None:
-        data, version = bytes(row.zip_data), row.version
+        current = None
+    if current is not None:
+        key = (current.version, current.sha256)
+        with _zip_cache_lock:
+            data = _zip_cache["data"] if _zip_cache["key"] == key else None
+        if data is None:
+            data = bytes(db.query(ExtensionRelease.zip_data).filter(ExtensionRelease.version == current.version).scalar() or b"")
+            with _zip_cache_lock:
+                _zip_cache.update(key=key, data=data)
+        version = current.version
         db.close()                                       # don't hold a connection while sending ~1 MB
         # A readable name for people downloading it to install by hand.
         return Response(content=data, media_type="application/zip", headers={
@@ -223,33 +258,39 @@ async def publish_release(
     if not re.fullmatch(r"[0-9][0-9.]{0,30}", version) or not info.get("signature"):
         raise HTTPException(status_code=400, detail="version.json is missing its version or signature.")
     data = await zip_file.read(MAX_ZIP_BYTES + 1)
-    if len(data) > MAX_ZIP_BYTES:
-        raise HTTPException(status_code=413, detail="extension.zip is too large.")
-    if info.get("size") is not None and int(info["size"]) != len(data):
-        raise HTTPException(status_code=400, detail="extension.zip does not match version.json (size). Upload the pair from the same build.")
-    digest = hashlib.sha256(data).hexdigest()
-    if info.get("sha256") and info["sha256"] != digest:
-        raise HTTPException(status_code=400, detail="extension.zip does not match version.json (checksum). Upload the pair from the same build.")
-    if not _signature_ok(data, info["signature"]):
-        raise HTTPException(status_code=400, detail="Signature check failed - this zip was not signed with your team's release key. Nothing was published.")
-    manifest = _zip_manifest(data)
-    if manifest.get("version") != version:
-        raise HTTPException(status_code=400, detail=f"The zip holds version {manifest.get('version')}, but version.json says {version}.")
+    # Database work runs in the threadpool, never on the event loop (BUG-003).
+    def _apply():
+        if len(data) > MAX_ZIP_BYTES:
+            raise HTTPException(status_code=413, detail="extension.zip is too large.")
+        if info.get("size") is not None and int(info["size"]) != len(data):
+            raise HTTPException(status_code=400, detail="extension.zip does not match version.json (size). Upload the pair from the same build.")
+        digest = hashlib.sha256(data).hexdigest()
+        if info.get("sha256") and info["sha256"] != digest:
+            raise HTTPException(status_code=400, detail="extension.zip does not match version.json (checksum). Upload the pair from the same build.")
+        if not _signature_ok(data, info["signature"]):
+            raise HTTPException(status_code=400, detail="Signature check failed - this zip was not signed with your team's release key. Nothing was published.")
+        manifest = _zip_manifest(data)
+        if manifest.get("version") != version:
+            raise HTTPException(status_code=400, detail=f"The zip holds version {manifest.get('version')}, but version.json says {version}.")
 
-    _ensure_table(db)
-    current = _latest_release(db)
-    if current and _version_tuple(version) <= _version_tuple(current.get("version")):
-        raise HTTPException(status_code=409, detail=f"Version {version} is not newer than the current release {current.get('version')}. "
-                                                    "Raise the version in manifest.json and build again.")
-    if db.get(ExtensionRelease, version) is not None:
-        raise HTTPException(status_code=409, detail=f"Version {version} was already published.")
-    db.query(ExtensionRelease).filter(ExtensionRelease.is_current.is_(True)).update({ExtensionRelease.is_current: False})
-    db.add(ExtensionRelease(version=version, info_json={**info, "sha256": digest, "size": len(data)}, zip_data=data,
-                            size_bytes=len(data), sha256=digest, is_current=True, uploaded_by=current_user.id,
-                            uploaded_at=datetime.utcnow()))
-    db.commit()
-    notified = _announce_release(db, version, f"{info.get('notes') or ''}".strip()) if notify else 0
-    return {"success": True, "version": version, "name": manifest.get("name"), "sizeBytes": len(data), "notified": notified}
+        _ensure_table(db)
+        current = _latest_release(db)
+        if current and _version_tuple(version) <= _version_tuple(current.get("version")):
+            raise HTTPException(status_code=409, detail=f"Version {version} is not newer than the current release {current.get('version')}. "
+                                                        "Raise the version in manifest.json and build again.")
+        if db.get(ExtensionRelease, version) is not None:
+            raise HTTPException(status_code=409, detail=f"Version {version} was already published.")
+        _lock_current_flag(db)
+        db.query(ExtensionRelease).filter(ExtensionRelease.is_current.is_(True)).update({ExtensionRelease.is_current: False})
+        db.add(ExtensionRelease(version=version, info_json={**info, "sha256": digest, "size": len(data)}, zip_data=data,
+                                size_bytes=len(data), sha256=digest, is_current=True, uploaded_by=current_user.id,
+                                uploaded_at=datetime.utcnow()))
+        db.commit()
+        _clear_command_cache()  # CHK-003 (round 10)
+        notified =_announce_release(db, version, f"{info.get('notes') or ''}".strip()) if notify else 0
+        return {"success": True, "version": version, "name": manifest.get("name"), "sizeBytes": len(data), "notified": notified}
+
+    return await run_in_threadpool(_apply)
 
 
 def _announce_release(db: Session, version: str, notes: str) -> int:
@@ -266,7 +307,11 @@ def _announce_release(db: Session, version: str, notes: str) -> int:
                        + "It installs by itself when you step away, or open the extension and click Update.",
             "metadata": {"version": version},
         }
-        return sum(1 for uid in user_ids if notification_dispatcher.enqueue(uid, payload))
+        db.close()   # round 11: nothing below needs the database
+        # Round 11 (REL-R11-B2-05): one batched hand-off (one datagram per peer worker for the
+        # identical payload) instead of a datagram + a blocking event-loop round trip per user.
+        notification_dispatcher.enqueue_many([(uid, payload) for uid in user_ids])
+        return len(user_ids)
     except Exception:  # noqa: BLE001 - announcing is best effort
         return 0
 
@@ -306,9 +351,11 @@ def make_release_current(version: str, _: User = Depends(require_admin), db: Ses
     row = db.get(ExtensionRelease, version)
     if row is None:
         raise HTTPException(status_code=404, detail="Unknown release")
+    _lock_current_flag(db)
     db.query(ExtensionRelease).filter(ExtensionRelease.is_current.is_(True)).update({ExtensionRelease.is_current: False})
     row.is_current = True
     db.commit()
+    _clear_command_cache()  # CHK-003 (round 10)
     return {"success": True, "version": version}
 
 
@@ -400,8 +447,19 @@ def report_install(
     now = datetime.utcnow()
     row = db.get(ExtensionInstall, payload.install_id)
     if row is None:
-        row = ExtensionInstall(install_id=payload.install_id, first_seen_at=now, version=payload.version)
-        db.add(row)
+        # Round 9 (BUG-B3-10): the startup and sign-in reports of a new install arrive
+        # together; both inserted the same install_id and the loser got a 500.
+        from sqlalchemy.exc import IntegrityError
+
+        try:
+            with db.begin_nested():
+                row = ExtensionInstall(install_id=payload.install_id, first_seen_at=now, version=payload.version)
+                db.add(row)
+                db.flush()
+        except IntegrityError:
+            row = db.get(ExtensionInstall, payload.install_id)
+            if row is None:
+                raise
     elif row.version != payload.version:
         row.previous_version, row.version_changed_at = row.version, now
     row.user_id = current_user.id                 # whoever is signed in on that browser now
@@ -475,18 +533,53 @@ def cancel_force_update(install_id: str, _: User = Depends(require_admin), db: S
 
 
 # ---- the extension asks "is an update forced on me?" and reports progress ---
+# CHK-003 (round 10): every installed extension polls /installs/command. The latest
+# release and the minimum version change only when an admin publishes, so this hot path
+# reads them from a 30 s per-process cache (cleared at once by publish / make-current /
+# settings in this worker; other workers follow within 30 s).
+_COMMAND_CACHE_SECONDS = 30
+_command_cache = {"at": 0.0, "latest": None, "min": None, "gen": 0}
+LAST_SEEN_REFRESH = timedelta(minutes=10)
+
+
+def _clear_command_cache() -> None:
+    _command_cache["at"] = 0.0
+    _command_cache["gen"] += 1          # round 11: a refresh that started before this is not stored
+    with _zip_cache_lock:
+        _zip_cache.update(key=None, data=None)
+
+
+def _cached_release_facts(db: Session) -> tuple:
+    import time as _t
+
+    if _t.monotonic() - _command_cache["at"] <= _COMMAND_CACHE_SECONDS:
+        return _command_cache["latest"], _command_cache["min"]
+    # Round 11 (BUG-R11-B3-09): a refresh racing a publish used to stamp the OLD release as
+    # fresh for 30 s, and a DB error cached the file fallback as "latest". Store only when no
+    # clear happened meanwhile and the database answered.
+    gen = _command_cache["gen"]
+    release, read_ok = _latest_release_checked(db)
+    latest = (release or {}).get("version")
+    minimum = _min_version(db)
+    if read_ok and gen == _command_cache["gen"]:
+        _command_cache.update(latest=latest, min=minimum, at=_t.monotonic())
+    return latest, minimum
+
+
 @router.get("/installs/command")
 def install_command(install_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_operational_db)):
     _ensure_table(db)
     request = db.get(ExtensionUpdateRequest, install_id)
     install = db.get(ExtensionInstall, install_id)
-    if install is not None and install.user_id == current_user.id:
-        # Every extension asks every ~2 minutes while it runs and is signed in,
-        # so this - not only the 6-hourly version report - shows admins which
-        # browsers are really alive (a disabled extension or closed Chrome goes quiet).
-        install.last_seen_at = datetime.utcnow()
+    now = datetime.utcnow()
+    if (install is not None and install.user_id == current_user.id
+            and (install.last_seen_at is None or now - install.last_seen_at >= LAST_SEEN_REFRESH)):
+        # Shows admins which browsers are really alive (a disabled extension or closed
+        # Chrome goes quiet). CHK-003 (round 10): refreshed at most every 10 minutes - it
+        # was a database write on every poll from every browser.
+        install.last_seen_at = now
         db.commit()
-    latest = (_latest_release(db) or {}).get("version")
+    latest, min_version = _cached_release_facts(db)
     # Only while the target can actually be downloaded: after "Make current"
     # rolled back to an older release, the forced version is no longer served
     # and the browser would only be shown "already up to date" again and again.
@@ -496,7 +589,7 @@ def install_command(install_id: str, current_user: User = Depends(get_current_us
     return {"success": True, "forceUpdate": forced, "targetVersion": request.target_version if forced else None,
             # identifies this admin click: a new click re-shows the update page at once
             "requestedAt": request.requested_at.isoformat() + "Z" if forced else None,
-            "minVersion": _min_version(db)}
+            "minVersion": min_version}
 
 
 class CommandStatus(BaseModel):
@@ -537,6 +630,7 @@ def save_release_settings(payload: ReleaseSettings, _: User = Depends(require_ad
         db.add(row)
     row.value_json = {**(row.value_json or {}), "minVersion": value}
     db.commit()
+    _clear_command_cache()  # CHK-003 (round 10)
     return {"success": True, "minVersion": value}
 
 

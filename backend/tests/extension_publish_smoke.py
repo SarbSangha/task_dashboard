@@ -127,6 +127,8 @@ check(client.get("/api/extension-release/version.json").json()["version"] == "0.
 import routers.tasks_router as T  # noqa: E402
 announced = []
 T.notification_dispatcher.enqueue = lambda uid, payload: announced.append((uid, payload)) or True
+# Round 11 (REL-R11-B2-05): the announcement is one batched hand-off now.
+T.notification_dispatcher.enqueue_many = lambda items: announced.extend(items)
 with SessionLocal() as db:
     db.add(User(email="gone@example.test", name="Gone", hashed_password="x", is_active=False, is_admin=False))
     db.commit()

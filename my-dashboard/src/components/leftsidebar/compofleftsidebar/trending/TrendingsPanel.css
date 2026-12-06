@@ -1909,3 +1909,27 @@
   padding: 0;
   overflow: hidden;
 }
+
+/* Round 11 (BUG-R11-F4-09 / BUG-R11-F4-03): a failed "load more" / folder request waits for Retry. */
+.trendings-load-more-error {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.trendings-retry-button {
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+
+.trendings-retry-button:hover {
+  background: var(--color-surface-hover, rgba(0, 0, 0, 0.06));
+}

@@ -14,7 +14,9 @@ function check(cond, msg) {
 }
 
 // ---- chrome stub ---------------------------------------------------------
-const storage = { sessionToken: 'sess-123', apiBase: 'https://api.example.test' };
+// apiBase must be an allow-listed dashboard origin (SEC-001); any other stored
+// value is reset by getSettings.
+const storage = { sessionToken: 'sess-123', apiBase: 'https://dashboard.ritzmediaworld.in' };
 const tabs = {}; // id -> { id, url }
 let messageListener = null;
 const consoleLines = [];
@@ -75,6 +77,7 @@ const chromeStub = new Proxy({
 const grants = new Set(); // backend tool slugs this user may sign in to directly
 const calls = [];
 let launchCounter = 0;
+let launchCredentialId = 7; // the saved login the backend picks for a direct sign-in
 function b64url(obj) { return Buffer.from(JSON.stringify(obj)).toString('base64url'); }
 async function fetchStub(url, options = {}) {
   const body = options.body ? JSON.parse(options.body) : {};
@@ -90,6 +93,7 @@ async function fetchStub(url, options = {}) {
     return json(200, {
       success: true,
       toolSlug: body.tool_slug,
+      credentialId: launchCredentialId,
       extensionTicket: `${b64url({ kind: 'extension_autofill', toolId: 10, userId: 2, iat: now, exp: now + 1200, n: launchCounter })}.sig`,
       extensionTicketExpiresAt: now + 1200,
       usageTrackingTicket: `${b64url({ kind: 'tool_usage_tracking', toolId: 10, userId: 2, iat: now, exp: now + 86400 })}.sig`,
@@ -244,8 +248,10 @@ const checkCalls = () => calls.filter((c) => c.url.endsWith('/extension/check'))
 
   await context.handleFreepikFetchMyActiveTasksMessage({}, 501, 0).catch(() => null);
   const tasksCall = calls.filter((c) => c.url.includes('/api/tasks/my-active')).at(-1);
-  check(tasksCall && new URL(tasksCall.url).searchParams.get('usage_ticket') === fpRec.usageTrackingTicket,
-    'task/client picker before generating: authorized with the direct sign-in tickets');
+  // LEAK-009 (round 10): tickets go in headers, never in the URL (access logs).
+  check(tasksCall && tasksCall.headers['X-Usage-Ticket'] === fpRec.usageTrackingTicket
+    && !new URL(tasksCall.url).searchParams.has('usage_ticket') && !new URL(tasksCall.url).searchParams.has('extension_ticket'),
+    'task/client picker before generating: authorized with the direct sign-in tickets (in headers, not the URL)');
 
   // 8b. Browser restore: 3 tabs of a GRANTED tool load at the same moment.
   vm.runInContext('directSigninDeniedUntil.clear()', context);
@@ -288,6 +294,36 @@ const checkCalls = () => calls.filter((c) => c.url.endsWith('/extension/check'))
   const logBlob = consoleLines.join('\n');
   check(allTickets.length > 0 && allTickets.every((t) => !logBlob.includes(t)), `no launch/usage ticket printed to the console (${consoleLines.length} lines scanned)`);
   check(!logBlob.includes('shared@example.test') && !logBlob.includes('"password":"pw"'), 'no credential printed to the console');
+
+  // ---- 2026-11-24: Figma signed out by a "fresh session" on a Figma Make tab ----
+  // A direct sign-in launch for the SAME login that already owns this
+  // browser's Figma session must keep it (launch arrives prepared, so the
+  // content script skips its wipe); a different login still starts fresh.
+  grants.add('figma');
+  vm.runInContext('directSigninDeniedUntil.clear()', context);
+  storage.activeExtensionTabLaunches = {};
+  await vm.runInContext("rememberOwnedToolSession('figma', 7)", context);
+  const reuse = await getLaunchState(13001, 'figma', 'https://www.figma.com/make/abc');
+  check(reuse.ok && reuse.authorized && reuse.prepared === true, 'same login already signed in: new launch reuses the session (prepared, no wipe)');
+
+  storage.activeExtensionTabLaunches = {};
+  vm.runInContext('directSigninDeniedUntil.clear()', context);
+  launchCredentialId = 8;
+  const other = await getLaunchState(13002, 'figma', 'https://www.figma.com/files/recents');
+  check(other.ok && other.authorized && other.prepared === false, 'a different login still gets a fresh session');
+  launchCredentialId = 7;
+
+  await vm.runInContext("clearToolSession('figma', { reason: 'test' })", context);
+  check(!(storage.rmw_owned_tool_sessions || {}).figma, 'a session wipe forgets which login owned it');
+  storage.activeExtensionTabLaunches = {};
+  vm.runInContext('directSigninDeniedUntil.clear()', context);
+  const afterWipe = await getLaunchState(13003, 'figma', 'https://www.figma.com/files/recents');
+  check(afterWipe.ok && afterWipe.authorized && afterWipe.prepared === false, 'after a wipe the next launch starts fresh again');
+
+  // A signed-in tab's pass survives a night's sleep / an extension update.
+  const extended = await vm.runInContext("extendActiveLaunch(13003, 'figma')", context);
+  const pass = storage.activeExtensionTabLaunches['13003'];
+  check(extended && pass.expiresAt - Date.now() > 3 * 24 * 3600 * 1000, 'signed-in pass renewed for days, not hours');
 
   console.log(failures ? `\n${failures} check(s) failed` : '\nall direct sign-in extension checks passed');
   process.exit(failures ? 1 : 0);

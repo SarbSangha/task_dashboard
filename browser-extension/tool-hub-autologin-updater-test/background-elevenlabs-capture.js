@@ -129,6 +129,7 @@ function runElevenlabsCaptureFlush() {
 }
 
 async function enqueueElevenlabsCaptureEvent(event) {
+  if (typeof armCaptureFlushBackstop === 'function') armCaptureFlushBackstop();  // round 11 (BUG-R11-E-03)
   let shouldFlushNow = false;
   let shouldScheduleFlush = false;
 
@@ -204,7 +205,7 @@ async function flushElevenlabsCaptureQueue() {
     return { attempted: 0, remaining: queue.length };
   }
 
-  const batch = readyItems.slice(0, ELEVENLABS_CAPTURE_BATCH_MAX);
+  const batch = captureBatchOf(readyItems, ELEVENLABS_CAPTURE_BATCH_MAX);  // round 11 (BUG-R11-E-04)
   const batchKeys = new Set(batch.map((item) => item.key));
 
   // The network POST deliberately happens OUTSIDE withElevenlabsQueueLock -
@@ -255,7 +256,13 @@ async function flushElevenlabsCaptureQueue() {
           updated.push(item);
           continue;
         }
-        const attempts = Number(item.attempts || 0) + 1;
+        // Round 11 (BUG-R11-E-04): see classifyCaptureUploadFailure (background-main.js).
+        const failure = classifyCaptureUploadFailure(uploadError, batch.length);
+        if (failure.refused) {
+          elevenlabsCaptureTelemetry.totalRejected = (elevenlabsCaptureTelemetry.totalRejected || 0) + 1;
+          continue;
+        }
+        const attempts = Number(item.attempts || 0) + (failure.countsAsAttempt ? 1 : 0);
         if (attempts > ELEVENLABS_CAPTURE_RETRY_MAX_ATTEMPTS) {
           elevenlabsCaptureTelemetry.totalDroppedForRetryCeiling += 1;
           continue;
@@ -263,8 +270,9 @@ async function flushElevenlabsCaptureQueue() {
         updated.push({
           ...item,
           attempts,
+          isolate: Boolean(item.isolate || failure.isolate),
           lastError: errorMessage,
-          nextAttemptAt: now + getElevenlabsCaptureRetryDelayMs(attempts),
+          nextAttemptAt: now + (failure.delayMs ?? getElevenlabsCaptureRetryDelayMs(Math.max(1, attempts))),
         });
       }
       await writeElevenlabsCaptureQueue(updated);
@@ -291,7 +299,7 @@ async function handleElevenlabsBalanceMessage(message, senderTabId = 0, openerTa
     return { ok: false, error: 'Invalid subscription payload' };
   }
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'elevenlabs');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'elevenlabs');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -328,7 +336,7 @@ async function handleElevenlabsCaptureEventMessage(message, senderTabId = 0, ope
   // Ticket attachment happens here (enqueue time), not at flush time - by
   // the time a batch actually uploads (possibly minutes later, after
   // retries), the originating tab may be closed and its launch record gone.
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'elevenlabs');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'elevenlabs');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -429,7 +437,7 @@ async function handleElevenlabsCaptureAudioMessage(message) {
 // tool_slug=flow explicitly for the exact same reason; ElevenLabs' version
 // must do the same rather than relying on any default.
 async function handleElevenlabsFetchMyActiveTasksMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'elevenlabs');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'elevenlabs');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -442,8 +450,11 @@ async function handleElevenlabsFetchMyActiveTasksMessage(message, senderTabId = 
     const settings = await getSettings();
     const params = new URLSearchParams();
     params.set('tool_slug', 'elevenlabs');
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
 
     const headers = {};
     if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
@@ -451,7 +462,7 @@ async function handleElevenlabsFetchMyActiveTasksMessage(message, senderTabId = 
     const response = await fetch(`${settings.apiBase}/api/tasks/my-active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {
@@ -468,7 +479,7 @@ async function handleElevenlabsFetchMyActiveTasksMessage(message, senderTabId = 
 // failure posture as handleElevenlabsFetchMyActiveTasksMessage above (and
 // the same tool_slug=elevenlabs requirement - see that function's comment).
 async function handleElevenlabsFetchActiveClientsMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   const directLaunch = await getActiveLaunch(tabId, 'elevenlabs');
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, 'elevenlabs');
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -481,8 +492,11 @@ async function handleElevenlabsFetchActiveClientsMessage(message, senderTabId = 
     const settings = await getSettings();
     const params = new URLSearchParams();
     params.set('tool_slug', 'elevenlabs');
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
 
     const headers = {};
     if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
@@ -490,7 +504,7 @@ async function handleElevenlabsFetchActiveClientsMessage(message, senderTabId = 
     const response = await fetch(`${settings.apiBase}/api/clients/active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {

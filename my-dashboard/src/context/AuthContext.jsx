@@ -1,15 +1,24 @@
 // src/context/AuthContext.jsx - ADD useAuth HOOK
 
-import React, { createContext, useState, useEffect, useContext, useCallback, useRef } from 'react';
-import { activityAPI, authAPI, subscribeRealtimeNotifications } from '../services/api';
+import React, { createContext, useState, useEffect, useContext, useCallback, useMemo, useRef } from 'react';
+import { activityAPI, authAPI, clearLocalTaskDraft, endSessionIfLost, subscribeRealtimeNotifications } from '../services/api';
 import useActivityTracker from '../hooks/useActivityTracker';
 import { cleanupWebPushSubscription } from '../utils/webPush';
+import { queryClient } from '../lib/queryClient';
 
 export const AuthContext = createContext();
+// PERF-004: the activity clock ticks every second. It lives in its own
+// context so that tick re-renders only components that show it
+// (useActivity), not every component that reads the user (useAuth).
+export const ActivityContext = createContext(null);
+export const useActivity = () => useContext(ActivityContext);
 const AUTH_BOOTSTRAP_CACHE_MS = 10000;
 const AUTH_BOOTSTRAP_RETRY_COUNT = 2;
 const AUTH_BOOTSTRAP_RETRY_DELAY_MS = 900;
 let authBootstrapPromise = null;
+// Round 11 (BUG-R11-F1-03): only the newest checkAuth() applies its answer (see checkAuth).
+let authCheckSeq = 0;
+let authBootstrapGeneration = 0;
 let authBootstrapCachedResult = null;
 let authBootstrapCachedAt = 0;
 
@@ -62,12 +71,28 @@ export const useAuth = () => {
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
+  // Round 9 (BUG-F1-03): read inside checkAuth's error path without re-creating it.
+  const userRef = useRef(null);
+  useEffect(() => { userRef.current = user; }, [user]);
   const [loading, setLoading] = useState(true);
   const [authIssue, setAuthIssue] = useState(null);
   const noAvatarUserIdsRef = useRef(new Set());
-  const handleActivityAuthFailure = useCallback(() => {
+  const handleActivityAuthFailure = useCallback(async () => {
+    // Round 11 (BUG-R11-F1-01): a 401 on an activity call (usually the 40 s heartbeat - an idle
+    // tab makes no other calls) signed the user out through a side door that skipped
+    // endLostSession: on a shared PC the previous user's push subscription, task draft and
+    // token survived. Now the session is confirmed gone first, then ended the full way; if it
+    // is still valid nobody is signed out (activity calls just pause, as before).
+    let lost = false;
+    try {
+      lost = await endSessionIfLost('401 on an activity call');
+    } catch {
+      lost = false;
+    }
+    if (!lost) return;
     noAvatarUserIdsRef.current.clear();
     setUser(null);
+    queryClient.clear(); // fix-check (LEAK-F1-02): this sign-out path clears cached data too
   }, []);
   const activity = useActivityTracker({
     enabled: !!user,
@@ -142,6 +167,7 @@ export const AuthProvider = ({ children }) => {
 
   const checkAuth = async ({ fresh = false } = {}) => {
     console.log('🔍 Checking authentication...');
+    const seq = ++authCheckSeq;   // round 11 (BUG-R11-F1-03)
     try {
       const now = Date.now();
       let response = null;
@@ -156,18 +182,29 @@ export const AuthProvider = ({ children }) => {
         response = authBootstrapCachedResult;
       } else {
         if (!authBootstrapPromise) {
-          authBootstrapPromise = getCurrentUserWithRetry({ fresh })
+          // A fresh check resets the cache and starts its own request; an older request still
+          // in flight must neither refill the cache nor clear the newer request when it ends.
+          const generation = ++authBootstrapGeneration;
+          const request = getCurrentUserWithRetry({ fresh })
             .then((result) => {
-              authBootstrapCachedResult = result;
-              authBootstrapCachedAt = Date.now();
+              if (generation === authBootstrapGeneration) {
+                authBootstrapCachedResult = result;
+                authBootstrapCachedAt = Date.now();
+              }
               return result;
             })
             .finally(() => {
-              authBootstrapPromise = null;
+              if (authBootstrapPromise === request) authBootstrapPromise = null;
             });
+          authBootstrapPromise = request;
         }
         response = await authBootstrapPromise;
       }
+
+      // Round 11 (BUG-R11-F1-03): two overlapping checks (two permission changes a second apart)
+      // used to apply in the order their answers ARRIVED - an older /me landing last put the
+      // older permissions back. A check that has been overtaken leaves the user to the newer one.
+      if (seq !== authCheckSeq) return;
 
       if (response.success && response.user) {
         setUser(response.user);
@@ -181,6 +218,14 @@ export const AuthProvider = ({ children }) => {
         setAuthIssue(null);
       }
     } catch (error) {
+      if (seq !== authCheckSeq) return;   // overtaken by a newer check - it decides
+      // Round 9 (BUG-F1-03): a BACKGROUND re-check (permission-change push) that
+      // times out / gets a 5xx or 429 used to set user=null and unmount the whole
+      // dashboard of someone whose session is still valid. Only a 401 ends it.
+      if (userRef.current && error?.response?.status !== 401) {
+        console.warn('⚠️ Background auth refresh failed; keeping the current session.');
+        return;
+      }
       if (isAuthServiceUnavailable(error)) {
         console.warn('⚠️ Auth check failed because the auth service is unreachable or timed out.');
         setAuthIssue({
@@ -327,27 +372,40 @@ export const AuthProvider = ({ children }) => {
 
   const logout = async () => {
     console.log('👋 Logging out...');
+    clearLocalTaskDraft();
+    const finishLocally = () => {
+      resetAuthBootstrapCache();
+      noAvatarUserIdsRef.current.clear();
+      setUser(null);
+      // Round 9 (LEAK-F1-02): the next user on this tab must not see this user's cached data.
+      queryClient.clear();
+      setAuthIssue(null);
+    };
+    // Round 9 (SEC-F1-05): the best-effort clean-ups run together and are capped at
+    // 4 s, so the real logout isn't stuck behind 23 s of timeouts. If the server
+    // can't end the session, the person stays signed in and is told - showing the
+    // login page while the HttpOnly session cookie still worked left a shared PC
+    // logged in.
+    const capped = (promise) => Promise.race([
+      Promise.resolve(promise).catch(() => {}),
+      new Promise((resolve) => { setTimeout(resolve, 4000); }),
+    ]);
+    await Promise.all([
+      capped(cleanupWebPushSubscription({ removeServerSubscription: true, removeBrowserSubscription: true })),
+      capped(activityAPI.endSession({ status: 'OFFLINE', timestamp: new Date().toISOString() })),
+    ]);
     try {
-      await cleanupWebPushSubscription({
-        removeServerSubscription: true,
-        removeBrowserSubscription: true,
-      }).catch(() => {});
-      await activityAPI.endSession({
-        status: 'OFFLINE',
-        timestamp: new Date().toISOString(),
-      }).catch(() => {});
       await authAPI.logout();
-      resetAuthBootstrapCache();
-      noAvatarUserIdsRef.current.clear();
-      setUser(null);
-      setAuthIssue(null);
+      finishLocally();
       console.log('✅ Logout successful');
+      return { success: true };
     } catch (error) {
+      if (error?.response?.status === 401) { // the session was already gone
+        finishLocally();
+        return { success: true };
+      }
       console.error('❌ Logout error:', error);
-      resetAuthBootstrapCache();
-      noAvatarUserIdsRef.current.clear();
-      setUser(null);
-      setAuthIssue(null);
+      return { success: false, message: 'Could not log out - check your connection and try again. You are still signed in.' };
     }
   };
 
@@ -379,22 +437,32 @@ export const AuthProvider = ({ children }) => {
     }
   }, [user?.id]);
 
-  const value = {
+  // Stable wrappers that always call the latest implementation, so the
+  // memoized context value below doesn't change on every render (PERF-004).
+  const latestFns = useRef({});
+  latestFns.current = { login, logout, register, checkAuth };
+  const stableLogin = useCallback((...args) => latestFns.current.login(...args), []);
+  const stableLogout = useCallback((...args) => latestFns.current.logout(...args), []);
+  const stableRegister = useCallback((...args) => latestFns.current.register(...args), []);
+  const stableCheckAuth = useCallback((...args) => latestFns.current.checkAuth(...args), []);
+
+  const value = useMemo(() => ({
     user,
     loading,
     authIssue,
-    login,
-    logout,
-    register,
-    checkAuth,
+    login: stableLogin,
+    logout: stableLogout,
+    register: stableRegister,
+    checkAuth: stableCheckAuth,
     updateUser,
     clearAvatarCache,
-    activity
-  };
+  }), [user, loading, authIssue, stableLogin, stableLogout, stableRegister, stableCheckAuth, updateUser, clearAvatarCache]);
 
   return (
     <AuthContext.Provider value={value}>
-      {children}
+      <ActivityContext.Provider value={activity}>
+        {children}
+      </ActivityContext.Provider>
     </AuthContext.Provider>
   );
 };

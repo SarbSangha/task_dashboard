@@ -58,9 +58,28 @@ function readSettings(file) {
 
 const sleepMs = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
+// LEAK-005 (round 10): the .bak is there to give the person their own settings back -
+// it never needs our bearer token, which used to stay in settings.json.bak on disk after
+// "Disconnect". The backup is written with that one value blanked (only when the file
+// reports to us; a foreign collector's headers are kept as they were).
+const REDACTED_HEADERS = 'Authorization=Bearer <removed by Cursor Tracker>';
+
+function writeBackup(file) {
+  const raw = fs.readFileSync(file, 'utf8');
+  let parsed = null;
+  try { parsed = JSON.parse(raw.replace(/^﻿/, '')); } catch { /* not JSON: copied as is below */ }
+  const env = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.env : null;
+  if (env && typeof env === 'object' && env.OTEL_EXPORTER_OTLP_HEADERS && isOurs(env.OTEL_EXPORTER_OTLP_ENDPOINT)) {
+    env.OTEL_EXPORTER_OTLP_HEADERS = REDACTED_HEADERS;
+    fs.writeFileSync(file + '.bak', JSON.stringify(parsed, null, 2) + '\n', 'utf8');
+    return;
+  }
+  fs.copyFileSync(file, file + '.bak');
+}
+
 function writeSettings(file, settings) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (fs.existsSync(file)) fs.copyFileSync(file, file + '.bak');
+  if (fs.existsSync(file)) writeBackup(file);
   const text = JSON.stringify(settings, null, 2) + '\n';
   // Write-then-rename, so Claude Code never reads a half-written file. On
   // Windows the rename is refused (EPERM/EBUSY) while Claude Code - often

@@ -250,10 +250,7 @@ function captureTicket() {
   if (!t) return getStoredTicket();
   storeTicket(t);
   try {
-    const sp = new URLSearchParams(location.search || '');
-    sp.delete('rmw_extension_ticket'); sp.delete('rmw_tool_slug');
-    const q = sp.toString();
-    history.replaceState(null, '', location.pathname + (q ? '?' + q : '') + (location.hash || ''));
+    history.replaceState(null, '', rmwUrlWithoutLaunchTickets());   // round 11 (SEC-R11-F2-01)
   } catch {}
   return t;
 }
@@ -2055,9 +2052,24 @@ try {
   function buildContentPartsFromMessage(message) {
     const parts = message?.content?.parts;
     if (!Array.isArray(parts)) return null; // unrecognized shape - caller falls back to stream text
+    // Replies built from ChatGPT UI components (copyable "writing blocks",
+    // cards with Copy buttons) carry UI markup in their text part -
+    // <WritingBlock ...>, <box>, <button onClick={() => GenUI.copy(...)}> -
+    // which the dashboard's markdown renderer can't show. Use the clean
+    // markdown rendering (chatgpt-stream-reducer.js toDisplayMarkdown, built
+    // from ChatGPT's own metadata.model_dil_v2.fallbackMarkdown) for the
+    // text, and keep the literal part as rawText so nothing is lost.
+    const reducerApi = window.__rmwChatGptStreamReducer;
+    const stringPartCount = parts.filter((part) => typeof part === 'string').length;
+    const wholeMessageDisplay = reducerApi && stringPartCount === 1 ? reducerApi.toDisplayMarkdown(message) : null;
     return parts.map((part, index) => {
       if (typeof part === 'string') {
-        return { type: 'markdown', order: index, text: part };
+        let text = part;
+        if (wholeMessageDisplay !== null) text = wholeMessageDisplay;
+        else if (reducerApi) text = reducerApi.cleanGenUiMarkup(part);
+        return text === part
+          ? { type: 'markdown', order: index, text }
+          : { type: 'markdown', order: index, text, rawText: part };
       }
       if (part && typeof part === 'object' && part.content_type === 'image_asset_pointer') {
         return {
@@ -2157,7 +2169,27 @@ try {
         return null;
       }
       const data = await res.json();
-      const located = locateMessageInConversationPayload(data, messageId);
+      let located = locateMessageInConversationPayload(data, messageId);
+      // Defense in depth: the old stream parser handed over the id of a
+      // hidden, empty system message (it latched onto the first message of
+      // the turn and never saw the later ones), so this fetch "succeeded"
+      // with the wrong message. If the id we were given isn't the visible
+      // reply, use the visible reply from the same exchange instead.
+      const reducerApi = window.__rmwChatGptStreamReducer;
+      if (located.found && located.shape === 'flat' && reducerApi && !reducerApi.isUserVisibleResponse(located.message)) {
+        const exchangeId = located.message?.metadata?.turn_exchange_id;
+        const sameExchange = exchangeId
+          ? data.messages.filter((m) => m?.metadata?.turn_exchange_id === exchangeId)
+          : [];
+        const reply = reducerApi.pickResponseMessage(sameExchange);
+        recordCaptureTrace('authoritative_fetch_retargeted', {
+          conversationId,
+          requestedMessageId: messageId,
+          requestedRole: located.message?.author?.role || null,
+          retargetedMessageId: reply?.id || null,
+        }, 'isolated_world');
+        if (reply?.id) located = locateMessageInConversationPayload(data, reply.id);
+      }
       const message = located.message;
       recordCaptureTrace('authoritative_fetch_mapping_lookup', {
         conversationId,
@@ -2193,13 +2225,19 @@ try {
       contentParts = await Promise.all(
         contentParts.map((part) => (part.type === 'image' ? resolveAndUploadImagePart(part, conversationId) : part))
       );
-      const text = contentParts.filter((part) => part.type === 'markdown').map((part) => part.text).join('');
+      const markdownParts = contentParts.filter((part) => part.type === 'markdown');
+      const text = markdownParts.map((part) => part.text).join('');
+      const rawText = markdownParts.map((part) => (typeof part.rawText === 'string' ? part.rawText : part.text)).join('');
       const citations = message?.metadata?.content_references || [];
-      recordCaptureTrace('authoritative_fetch_succeeded', { conversationId, messageId, textLength: text.length }, 'isolated_world');
+      recordCaptureTrace('authoritative_fetch_succeeded', { conversationId, messageId, resolvedMessageId: message?.id || null, textLength: text.length, rawTextLength: rawText.length }, 'isolated_world');
       return {
         contentParts,
         citations,
         text,
+        rawText,
+        // The id of the message actually read - differs from the requested
+        // messageId only when the retarget above kicked in.
+        resolvedMessageId: message?.id || undefined,
         hasMarkdown: bus.looksLikeMarkdown(text),
         hasTables: bus.looksLikeTable(text),
         codeBlocks: bus.extractCodeBlocks(text),
@@ -2408,12 +2446,18 @@ try {
     // text) would silently misclassify a dom_fallback capture that actually
     // had a code block or table. Report these as explicitly unknown (false/
     // empty) for that path instead of a confidently wrong answer.
+    // Literal message content when it differs from the clean display text
+    // (UI-component replies) - kept so the capture stays lossless.
+    const rawCandidate = authoritative ? authoritative.rawText : payload.rawText;
+    const rawText = typeof rawCandidate === 'string' && rawCandidate && rawCandidate !== finalText ? rawCandidate : undefined;
+
     sendCaptureEvent(bus.buildEvent(bus.EVENT_TYPE.RESPONSE_COMPLETED, {
       conversationId: payload.conversationId,
-      messageId: payload.messageId,
+      messageId: (authoritative && authoritative.resolvedMessageId) || payload.messageId,
       payload: {
         text: finalText,
         textLength: finalText.length,
+        rawText,
         codeBlocks: authoritative ? authoritative.codeBlocks : (useDomFallback ? [] : (payload.codeBlocks || [])),
         hasMarkdown: authoritative ? authoritative.hasMarkdown : (useDomFallback ? false : Boolean(payload.hasMarkdown)),
         hasTables: authoritative ? authoritative.hasTables : (useDomFallback ? false : Boolean(payload.hasTables)),
@@ -2425,6 +2469,9 @@ try {
         // its prior "most recent prompt" heuristic when this is missing.
         parentMessageId: authoritative ? authoritative.parentMessageId : undefined,
         stopReason: payload.stopReason || undefined,
+        // True when the stream closed before the reply existed and it was
+        // picked up afterwards from the conversation (waitForDeferredReply).
+        resolvedAfterStream: payload.deferredReply ? true : undefined,
         completedAt: new Date().toISOString(),
         // Same ownership signal as PROMPT_CAPTURED above - covers the case
         // where prompt_captured for this turn was missed (e.g. capture was
@@ -2450,10 +2497,87 @@ try {
   // failing 100% of the time in production (see
   // RESPONSE_RECONSTRUCTION_REPORT.md) and media capture must not inherit
   // that single point of failure.
-  function handleResponseCompletion(payload) {
-    buildAndSendResponseCompletedEvent(payload);
+  // ---- Background-finished replies ---------------------------------------
+  // Confirmed live (2026-11-19, Plus account, gpt-6-thinking, image +
+  // "enhance the image" prompt): the conversation stream closed ~1s after
+  // sending with NO reply in it - ChatGPT finished the reply in the
+  // background and the page picked it up separately. Capturing at stream end
+  // then saved an empty "Response was not captured" (the DOM fallback ran
+  // 300ms later, long before the reply rendered). Rather than chase whichever
+  // side channel delivers it, wait on the same conversation endpoint the
+  // authoritative fetch already uses until the reply to THIS prompt is
+  // finished, then capture it normally.
+  const DEFERRED_REPLY_DELAYS_MS = [2000, 3000, 4000, 5000, 7000, 10000];
+  const DEFERRED_REPLY_MAX_WAIT_MS = 10 * 60 * 1000;
+
+  function needsDeferredReply(payload) {
+    if (!payload) return false;
+    // No reply in the stream at all, or the stream ended cleanly without
+    // the reply ever reaching end_turn. A user "stop" / navigation is
+    // 'aborted' and an error is 'error' - neither will finish later.
+    return !payload.messageId || payload.stopReason === 'no_response_started' || !payload.stopReason;
+  }
+
+  function findReplyForPrompt(data, promptMessageId) {
+    const reducerApi = window.__rmwChatGptStreamReducer;
+    const messages = Array.isArray(data?.messages) ? data.messages : null;
+    if (!reducerApi || !messages) return { reply: null, finished: false };
+    let prompt = promptMessageId ? messages.find((m) => m?.id === promptMessageId) : null;
+    if (!prompt) {
+      // Prompt id unknown or not in this page of turns: the last user message.
+      const users = messages.filter((m) => m?.author?.role === 'user');
+      prompt = users[users.length - 1] || null;
+    }
+    const exchangeId = prompt?.metadata?.turn_exchange_id;
+    if (!exchangeId) return { reply: null, finished: false };
+    const exchange = messages.filter((m) => m?.metadata?.turn_exchange_id === exchangeId);
+    const reply = reducerApi.pickResponseMessage(exchange);
+    const stillRunning = Boolean(data?.async_status) || exchange.some((m) => m?.status === 'in_progress');
+    const replyDone = Boolean(reply) && (reply.end_turn === true || (reply.status === 'finished_successfully' && reply.channel === 'final'));
+    return { reply, finished: replyDone && !stillRunning, promptMessageId: prompt?.id || null };
+  }
+
+  async function waitForDeferredReply(payload) {
+    const conversationId = payload.conversationId || currentConversationIdFromLocation();
+    if (!conversationId) return payload;
+    const startedAt = Date.now();
+    recordCaptureTrace('deferred_reply_wait_started', { correlationId: payload.correlationId, conversationId, promptMessageId: payload.promptMessageId || null, streamStopReason: payload.stopReason || null }, 'isolated_world');
+    let attempt = 0;
+    let lastSeen = null;
+    while (Date.now() - startedAt < DEFERRED_REPLY_MAX_WAIT_MS) {
+      await new Promise((resolve) => setTimeout(resolve, DEFERRED_REPLY_DELAYS_MS[Math.min(attempt, DEFERRED_REPLY_DELAYS_MS.length - 1)]));
+      attempt += 1;
+      try {
+        const res = await fetch(`${location.origin}/backend-api/conversations/${conversationId}?include_has_versions=true&num_turns=10`, {
+          credentials: 'include',
+          headers: { accept: 'application/json', ...(payload.authorizationHeader ? { authorization: payload.authorizationHeader } : {}) },
+        });
+        if (!res.ok) continue;
+        const found = findReplyForPrompt(await res.json(), payload.promptMessageId);
+        if (found.reply) lastSeen = found.reply;
+        if (found.finished) {
+          recordCaptureTrace('deferred_reply_resolved', { correlationId: payload.correlationId, conversationId, messageId: found.reply.id, attempts: attempt, waitedMs: Date.now() - startedAt }, 'isolated_world');
+          return { ...payload, conversationId, messageId: found.reply.id, stopReason: 'end_turn', deferredReply: true };
+        }
+      } catch {}
+    }
+    recordCaptureTrace('deferred_reply_timed_out', { correlationId: payload.correlationId, conversationId, attempts: attempt, lastSeenMessageId: lastSeen?.id || null }, 'isolated_world');
+    // Timed out: still capture whatever reply exists rather than nothing.
+    return lastSeen ? { ...payload, conversationId, messageId: lastSeen.id, deferredReply: true } : payload;
+  }
+
+  async function handleResponseCompletion(payload) {
+    let resolved = payload;
+    if (needsDeferredReply(payload)) {
+      try {
+        resolved = await waitForDeferredReply(payload);
+      } catch {
+        resolved = payload;
+      }
+    }
+    buildAndSendResponseCompletedEvent(resolved);
     try {
-      window.RMWChatGptMediaCapture?.captureGeneratedMediaForResponse?.(payload);
+      window.RMWChatGptMediaCapture?.captureGeneratedMediaForResponse?.(resolved);
     } catch {}
   }
 
@@ -2806,3 +2930,22 @@ function start() {
 
 start();
 })();
+
+// Round 11 (SEC-R11-F2-01): the launch tickets travel in the #fragment (SEC-057). Cleaning only
+// the query and putting location.hash back left the extension ticket and the 24 h usage ticket
+// in the address bar, the history and any copied URL. Our keys are removed from both; a hash
+// that isn't ours (e.g. #section) is kept as it was.
+function rmwUrlWithoutLaunchTickets() {
+  const keys = ['rmw_extension_ticket', 'rmw_usage_ticket', 'rmw_tool_slug'];
+  const search = new URLSearchParams(window.location.search || '');
+  keys.forEach((key) => search.delete(key));
+  const rawHash = `${window.location.hash || ''}`.replace(/^#/, '');
+  let hash = rawHash;
+  if (keys.some((key) => rawHash.includes(`${key}=`))) {
+    const hashParams = new URLSearchParams(rawHash);
+    keys.forEach((key) => hashParams.delete(key));
+    hash = hashParams.toString();
+  }
+  const query = search.toString();
+  return `${window.location.pathname}${query ? `?${query}` : ''}${hash ? `#${hash}` : ''}`;
+}

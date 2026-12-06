@@ -18,7 +18,10 @@ const fmtDate = (iso) => {
 
 const ReportHistory = () => {
   const [toast, setToast] = useState(null);
-  const [busy, setBusy] = useState(null);
+  // Round 9 (BUG-F5-10): every running export is tracked - one shared slot let a
+  // second click re-enable the first button and queue duplicate renders.
+  const [busy, setBusy] = useState(() => new Set());
+  const isBusy = (key) => busy.has(key);
   const flash = (m) => { setToast(m); setTimeout(() => setToast(null), 3200); };
 
   const { data, isLoading, isError, error, refetch } = useQuery({
@@ -32,13 +35,21 @@ const ReportHistory = () => {
   const formats = caps?.formats || {};
 
   const doExport = async (id, format) => {
-    setBusy(`${id}:${format}`);
+    const key = `${id}:${format}`;
+    if (busy.has(key)) return;
+    setBusy((prev) => new Set(prev).add(key));
     try {
       const res = await reportsAPI.exportSavedReport(id, format);
       downloadBlobResponse(res, `report.${format}`);
     } catch (e) {
       flash(e?.response?.status === 501 ? 'That export engine is not installed on the server.' : 'Export failed');
-    } finally { setBusy(null); }
+    } finally {
+      setBusy((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    }
   };
 
   const remove = async (id, name) => {
@@ -83,11 +94,11 @@ const ReportHistory = () => {
                       <button
                         key={f.key}
                         className="rpt-mini-btn"
-                        disabled={formats[f.capKey] === false || busy === `${r.id}:${f.key}`}
+                        disabled={formats[f.capKey] === false || isBusy(`${r.id}:${f.key}`)}
                         title={formats[f.capKey] === false ? 'Engine not installed on server' : `Download ${f.label}`}
                         onClick={() => doExport(r.id, f.key)}
                       >
-                        {busy === `${r.id}:${f.key}` ? '…' : f.label}
+                        {isBusy(`${r.id}:${f.key}`) ? '…' : f.label}
                       </button>
                     ))}
                     <button className="rpt-mini-btn danger" onClick={() => remove(r.id, r.name)} title="Delete">✕</button>

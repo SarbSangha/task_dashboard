@@ -254,18 +254,35 @@ function armChatGptCaptureFlushBackstop() {
   } catch {}
 }
 
+// BUG-005 (round 10): every read-modify-write of the queue runs under one lock. Without
+// it, an event enqueued while a flush was between its read and its write was lost (the
+// flush wrote back the list it had read). The network upload itself stays outside.
+let chatGptCaptureQueueLock = Promise.resolve();
+
+function withChatGptCaptureQueueLock(task) {
+  const run = chatGptCaptureQueueLock.then(() => task());
+  // The chain survives a failing task, or one rejection would block every later mutation.
+  chatGptCaptureQueueLock = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 async function enqueueChatGptCaptureEvent(event) {
+  if (typeof armCaptureFlushBackstop === 'function') armCaptureFlushBackstop();  // round 11 (BUG-R11-E-03)
   const now = Date.now();
-  const queue = await readChatGptCaptureQueue();
-  queue.push({
-    key: event.client_event_id,
-    event,
-    enqueuedAt: now,
-    attempts: 0,
-    lastError: '',
-    nextAttemptAt: 0,
+  // The locked step returns the queue it wrote: the threshold check below reads it.
+  const queue = await withChatGptCaptureQueueLock(async () => {
+    const lockedQueue = await readChatGptCaptureQueue();
+    lockedQueue.push({
+      key: event.client_event_id,
+      event,
+      enqueuedAt: now,
+      attempts: 0,
+      lastError: '',
+      nextAttemptAt: 0,
+    });
+    await writeChatGptCaptureQueue(lockedQueue);
+    return lockedQueue;
   });
-  await writeChatGptCaptureQueue(queue);
 
   chatGptCaptureHealthState.lastCaptureEventAt = now;
   chatGptCaptureTelemetry.totalEnqueued += 1;
@@ -469,9 +486,11 @@ async function flushChatGptCaptureQueue() {
         totalDryRunDiscarded: chatGptCaptureTelemetry.totalDryRunDiscarded,
       });
     }
-    const latestQueue = await readChatGptCaptureQueue();
-    const remaining = latestQueue.filter((item) => !batchKeys.has(item.key));
-    await writeChatGptCaptureQueue(remaining);
+    await withChatGptCaptureQueueLock(async () => {
+      const latestQueue = await readChatGptCaptureQueue();
+      const remaining = latestQueue.filter((item) => !batchKeys.has(item.key));
+      await writeChatGptCaptureQueue(remaining);
+    });
   } else {
     try {
       const settings = await getSettings();
@@ -504,6 +523,7 @@ async function flushChatGptCaptureQueue() {
       }
 
       const resultByKey = new Map((response.results || []).map((result) => [result.client_event_id, result]));
+      await withChatGptCaptureQueueLock(async () => {
       const latestQueue = await readChatGptCaptureQueue();
       const remaining = latestQueue.filter((item) => {
         if (!batchKeys.has(item.key)) return true;
@@ -514,6 +534,7 @@ async function flushChatGptCaptureQueue() {
         return !result;
       });
       await writeChatGptCaptureQueue(remaining);
+      });
     } catch (error) {
       recordChatGptCaptureUploadDuration(Date.now() - startedAt);
       chatGptCaptureHealthState.lastFailedUploadAt = Date.now();
@@ -541,6 +562,7 @@ async function flushChatGptCaptureQueue() {
       // change, so a wiped cache gets repopulated within seconds regardless
       // of why it was wiped.
 
+      await withChatGptCaptureQueueLock(async () => {
       const latestQueue = await readChatGptCaptureQueue();
       const errorMessage = `${error?.message || error || 'ChatGPT capture upload failed'}`.slice(0, 500);
       if (flags.effectiveDebug) {
@@ -566,6 +588,7 @@ async function flushChatGptCaptureQueue() {
         };
       });
       await writeChatGptCaptureQueue(updated);
+      });
     }
   }
 

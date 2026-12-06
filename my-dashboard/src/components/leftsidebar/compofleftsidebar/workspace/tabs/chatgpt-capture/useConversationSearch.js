@@ -118,26 +118,39 @@ export function useConversationSearch({ userId, selectedConversationId, onSelect
     }
   }, [conversations, selectedConversationId, isAdvancedSearchActive, onSelectConversation]);
 
+  // Round 9 (BUG-F2-07): the advanced filters were not debounced (one /events query
+  // per keystroke) and responses could land out of order. Debounced like the main
+  // search, and only the newest request's answer is shown.
+  const debouncedCaptureVersion = useDebouncedValue(captureVersionFilter, 300);
+  const debouncedExtensionVersion = useDebouncedValue(extensionVersionFilter, 300);
+  const debouncedClientEventId = useDebouncedValue(clientEventIdFilter, 300);
+  const advancedTokenRef = useRef(0);
+
   const loadAdvancedResults = useCallback(async () => {
+    const token = ++advancedTokenRef.current;
+    const versionText = `${debouncedCaptureVersion || ''}`.trim();
+    const versionNumber = /^\d+$/.test(versionText) ? Number(versionText) : undefined;
     setAdvancedResultsLoading(true);
     setAdvancedResultsError('');
     try {
       const response = await chatgptCaptureAPI.listEvents({
         ...baseFilters,
         user_id: userId || undefined,
-        capture_version: captureVersionFilter.trim() ? Number(captureVersionFilter.trim()) : undefined,
-        extension_version: extensionVersionFilter.trim() || undefined,
-        client_event_id: clientEventIdFilter.trim() || undefined,
+        capture_version: versionNumber,
+        extension_version: `${debouncedExtensionVersion || ''}`.trim() || undefined,
+        client_event_id: `${debouncedClientEventId || ''}`.trim() || undefined,
         limit: 50,
       });
-      setAdvancedResults(response.data);
+      if (token !== advancedTokenRef.current) return;
+      setAdvancedResults(response.data || []);
       setAdvancedResultsTotal(response.pagination?.total || 0);
     } catch (error) {
+      if (token !== advancedTokenRef.current) return;
       setAdvancedResultsError(normalizeApiError(error, 'Unable to run this search.'));
     } finally {
-      setAdvancedResultsLoading(false);
+      if (token === advancedTokenRef.current) setAdvancedResultsLoading(false);
     }
-  }, [baseFilters, userId, captureVersionFilter, extensionVersionFilter, clientEventIdFilter]);
+  }, [baseFilters, userId, debouncedCaptureVersion, debouncedExtensionVersion, debouncedClientEventId]);
 
   useEffect(() => {
     if (isAdvancedSearchActive) loadAdvancedResults();

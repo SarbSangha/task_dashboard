@@ -24,11 +24,13 @@ is untouched by this module and does not import from it.
 import base64
 import binascii
 import time
+import urllib.error
 import urllib.request
 from typing import Optional
 from urllib.parse import urlparse
 from uuid import uuid4
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from models_new import User
@@ -85,6 +87,20 @@ def _host_is_server_fetchable(url: Optional[str]) -> bool:
     return parsed.hostname in SERVER_FETCHABLE_MEDIA_HOSTS
 
 
+class _AllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Round 9 (SEC-B4-08): urllib followed any redirect, so an allow-listed CDN that
+    ever redirected (open redirect / signed URL) could send the server to
+    169.254.169.254 or an internal host. Every hop must pass the same allow-list."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _host_is_server_fetchable(newurl):
+            raise urllib.error.HTTPError(newurl, code, "redirect to a host that is not allowed", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_MEDIA_OPENER = urllib.request.build_opener(_AllowlistRedirectHandler)
+
+
 def fetch_remote_media_bytes(source_url: str) -> Optional[tuple[bytes, Optional[str]]]:
     """Best-effort server-side fetch of a media asset the browser couldn't
     read (cross-origin CDN). SSRF-guarded: only the hosts in
@@ -96,7 +112,7 @@ def fetch_remote_media_bytes(source_url: str) -> Optional[tuple[bytes, Optional[
         return None
     try:
         request = urllib.request.Request(source_url, headers={"User-Agent": "Mozilla/5.0 (RMW media capture)"})
-        with urllib.request.urlopen(request, timeout=REMOTE_FETCH_TIMEOUT_SECONDS) as response:
+        with _MEDIA_OPENER.open(request, timeout=REMOTE_FETCH_TIMEOUT_SECONDS) as response:
             if getattr(response, "status", 200) != 200:
                 return None
             # Read one byte past the cap so an over-limit asset is detected
@@ -150,12 +166,16 @@ def _upload_bytes_to_r2(raw_bytes: bytes, *, file_name: str, mime_type: str) -> 
 
     client = _build_r2_client()
     bucket = _env("R2_BUCKET")
-    client.put_object(Bucket=bucket, Key=key, Body=raw_bytes, ContentType=mime_type)
+    # Round 9 (SEC-B4-05): the same rule as every other upload - HTML / SVG / XML / JS
+    # is stored as a plain download, never served as a live page from the bucket.
+    from routers.upload import _safe_stored_content_type
+
+    client.put_object(Bucket=bucket, Key=key, Body=raw_bytes, ContentType=_safe_stored_content_type(mime_type) or "application/octet-stream")
 
     return key, _build_public_url(key)
 
 
-def _resolve_conversation_record_id(db: Session, provider_conversation_id: Optional[str]) -> Optional[int]:
+def _resolve_conversation_record_id(db: Session, provider_conversation_id: Optional[str], user_id: Optional[int] = None) -> Optional[int]:
     """Best-effort link to the normalized ConversationRecord, when one
     already exists (created by normalization.py off the text-capture path).
     Media capture never creates a ConversationRecord itself - if none exists
@@ -167,6 +187,9 @@ def _resolve_conversation_record_id(db: Session, provider_conversation_id: Optio
     record = (
         db.query(ConversationRecord)
         .filter(ConversationRecord.provider == PROVIDER, ConversationRecord.provider_conversation_id == provider_conversation_id)
+        # Round 9 (SEC-B4-01): only the caller's own (or an unowned) conversation.
+        .filter(or_(ConversationRecord.owner_user_id == user_id, ConversationRecord.owner_user_id.is_(None))
+                if user_id is not None else True)
         .first()
     )
     return record.id if record else None
@@ -187,6 +210,7 @@ def _find_existing_unenriched_by_position(
     provider_conversation_id: Optional[str],
     message_id: Optional[str],
     display_order: Optional[int],
+    user_id: int,
 ) -> Optional[ConversationMediaAsset]:
     """Matches a row that DOM/network capture already created for this
     message slot (no provider_asset_id yet, since DOM discovery never has
@@ -205,6 +229,7 @@ def _find_existing_unenriched_by_position(
             ConversationMediaAsset.message_id == message_id,
             ConversationMediaAsset.display_order == display_order,
             ConversationMediaAsset.provider_asset_id.is_(None),
+            ConversationMediaAsset.user_id == user_id,  # round 9 (SEC-B4-01)
         )
         .order_by(ConversationMediaAsset.created_at.desc())
         .first()
@@ -268,8 +293,13 @@ def store_media_asset(
         resolved_mime_type = _normalized_content_type(mime_type or detected_mime_type)
 
     asset = _find_existing_by_asset_id(db, provider_asset_id)
+    # Round 9 (SEC-B4-01): (provider, provider_asset_id) is unique, so a known asset
+    # id matched ANOTHER user's row and the capture overwrote its stored file, prompt
+    # and URL. Someone else's row is now returned as it is - never modified.
+    if asset is not None and asset.user_id not in (None, user.id) and not getattr(user, "is_admin", False):
+        return asset
     if asset is None and provider_asset_id:
-        asset = _find_existing_unenriched_by_position(db, provider_conversation_id, message_id, display_order)
+        asset = _find_existing_unenriched_by_position(db, provider_conversation_id, message_id, display_order, user.id)
     is_new = asset is None
     if asset is None:
         asset = ConversationMediaAsset(
@@ -284,7 +314,7 @@ def store_media_asset(
     asset.provider_asset_id = provider_asset_id or asset.provider_asset_id
     if provider_asset_id:
         asset.enrichment_status = ENRICHMENT_STATUS_ENRICHED
-    asset.conversation_id = _resolve_conversation_record_id(db, provider_conversation_id) or asset.conversation_id
+    asset.conversation_id = _resolve_conversation_record_id(db, provider_conversation_id, user.id) or asset.conversation_id
     asset.provider_conversation_id = provider_conversation_id or asset.provider_conversation_id
     asset.message_id = message_id or asset.message_id
     asset.assistant_message_id = assistant_message_id or asset.assistant_message_id

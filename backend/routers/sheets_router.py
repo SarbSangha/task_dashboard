@@ -25,7 +25,7 @@ from typing import Optional
 
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, true
@@ -33,6 +33,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import database_config
+from utils.http_headers import content_disposition  # round 11 (SEC-R11-B1-01 / BUG-R11-B6-09)
 from database_config import get_operational_db
 from models_new import ContentRequest, Keyword, SheetUserGoogleEmail, TrackedSheet, TrackedSheetMember, User
 from services import sheets as S
@@ -172,6 +173,13 @@ def _set_members(db: Session, sheet: TrackedSheet, user_ids: list, actor: User) 
     have = {uid for (uid,) in db.query(TrackedSheetMember.user_id).filter(TrackedSheetMember.sheet_id == sheet.id)}
     for uid in valid - have:
         db.add(TrackedSheetMember(sheet_id=sheet.id, user_id=uid, added_by=actor.id))
+    # Round 11 (SEC-R11-B6-04): an admin keeping a self-registered adder on the sheet approves
+    # them - from then on they also see its Sheet Activity (see sheet_activity_router._scope).
+    if valid & have:
+        (db.query(TrackedSheetMember)
+         .filter(TrackedSheetMember.sheet_id == sheet.id, TrackedSheetMember.user_id.in_(valid & have),
+                 TrackedSheetMember.added_by == TrackedSheetMember.user_id)
+         .update({TrackedSheetMember.added_by: actor.id}, synchronize_session=False))
 
 
 def _validated(payload_tabs, mapping, statuses, sheet_type=S.CONTENT_WORKFLOW):
@@ -208,6 +216,20 @@ def create_sheet(payload: SheetIn, db: Session = Depends(get_operational_db), ac
         raise HTTPException(status_code=400, detail=f"sheetType must be one of {', '.join(S.SHEET_TYPES)}")
     tabs, mapping, statuses = _validated(payload.tabs, payload.mapping, payload.statuses, payload.sheetType)
     source_id, source_url = _source(payload.sourceUrl)
+    is_admin_adder = Q.is_sheet_admin(actor)
+    if not is_admin_adder:
+        # SEC-060 (round 10): registering a spreadsheet makes the adder a member, and
+        # members read its Sheet Activity (edit history). A spreadsheet whose history is
+        # already captured belongs to someone else's tracking - only an admin adds it.
+        from models_new import SheetActivity
+
+        from routers.sheet_activity_router import _allowed_spreadsheets
+
+        # Round 11 (SEC-R11-B6-04): also a spreadsheet configured for edit-history capture whose
+        # script has not sent anything yet (the old check only saw rows already captured).
+        if (spreadsheet_id in _allowed_spreadsheets()
+                or db.query(SheetActivity.id).filter(SheetActivity.spreadsheet_id == spreadsheet_id).first()):
+            raise HTTPException(status_code=403, detail="This spreadsheet's edit history is already tracked - ask an admin to add it")
     sheet = TrackedSheet(name=payload.name.strip(), sheet_type=payload.sheetType, spreadsheet_id=spreadsheet_id,
                          url=payload.url.strip(), source_spreadsheet_id=source_id, source_url=source_url,
                          tabs_json=tabs, mapping_json=mapping, statuses_json=statuses,
@@ -229,6 +251,13 @@ def create_sheet(payload: SheetIn, db: Session = Depends(get_operational_db), ac
     # First poll right away: imports the rows already in the sheet (for a
     # ranking sheet that is the full history backfill).
     result = S.poll_sheet(db, sheet, force=True)
+    if not is_admin_adder and isinstance(result, dict) and result.get("error"):
+        # SEC-060 (round 10): a non-admin can't keep a sheet registered that can't be
+        # read (an id they only guessed or saw) - undo the registration.
+        db.query(TrackedSheetMember).filter(TrackedSheetMember.sheet_id == sheet.id).delete(synchronize_session=False)
+        db.delete(sheet)
+        db.commit()
+        raise HTTPException(status_code=400, detail=f"Could not read that spreadsheet: {result['error']}")
     db.refresh(sheet)
     return {"success": True, "sheet": _serialize_for(db, actor, sheet), "firstSync": result}
 
@@ -409,9 +438,13 @@ def _parse_day(value: Optional[str], name: str):
     if not value:
         return None
     try:
-        return datetime.strptime(value.strip()[:10], "%Y-%m-%d").date()
+        day = datetime.strptime(value.strip()[:10], "%Y-%m-%d").date()
     except ValueError:
         raise HTTPException(status_code=400, detail=f"{name} must be a date in YYYY-MM-DD format")
+    # Round 11 (BUG-R11-B6-11): 0001-01-01 / 9999-12-31 overflowed the IST shift / "+1 day" -> 500.
+    if not 2000 <= day.year <= 2100:
+        raise HTTPException(status_code=400, detail=f"{name} is out of range (years 2000-2100)")
+    return day
 
 
 def _filters(tab, status, user, start, end, q, stuck) -> Q.RequestFilters:
@@ -459,7 +492,7 @@ def _csv_response(sheet_id: int, viewer: User, db: Session, kind: str, f: Q.Requ
             export_db.close()
 
     return StreamingResponse(stream(), media_type="text/csv; charset=utf-8",
-                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+                             headers={"Content-Disposition": content_disposition(name)})
 
 
 @router.get("/{sheet_id}/requests.csv")
@@ -562,7 +595,7 @@ def _ranking_csv(sheet_id: int, user: User, db: Session, kind: str, f: RQ.Keywor
             export_db.close()
 
     return StreamingResponse(stream(), media_type="text/csv; charset=utf-8",
-                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+                             headers={"Content-Disposition": content_disposition(name)})
 
 
 @router.get("/{sheet_id}/ranking/keywords.csv")
@@ -613,7 +646,19 @@ class RankingReportIn(BaseModel):
 
 
 @router.post("/ranking-results", dependencies=[Depends(require_webhook_secret)])
-def receive_ranking_results(report: RankingReportIn, db: Session = Depends(get_operational_db)):
+def receive_ranking_results(report: RankingReportIn, db: Session = Depends(get_operational_db),
+                            x_sheet_activity_secret: Optional[str] = Header(None, alias="X-Sheet-Activity-Secret")):
+    # Round 9 (SEC-B6-21): the same spreadsheet allow-list the sheet-activity webhook
+    # applies - the shared script secret alone let any bound sheet post results for
+    # another ranking sheet.
+    from routers.sheet_activity_router import _allowed_spreadsheets, _check_secret
+
+    # SEC-059 / SEC-B6-21 (round 10): a per-sheet key only posts for its own spreadsheet.
+    _check_secret(x_sheet_activity_secret, {report.spreadsheetId})
+
+    allowed = _allowed_spreadsheets()
+    if allowed and report.spreadsheetId not in allowed:
+        raise HTTPException(status_code=403, detail="Spreadsheet is not allowed")
     sheet = db.query(TrackedSheet).filter(TrackedSheet.spreadsheet_id == report.spreadsheetId).first()
     if sheet is None or sheet.sheet_type != S.KEYWORD_RANKING:
         raise HTTPException(status_code=404, detail="No keyword ranking sheet is registered with that spreadsheet ID")

@@ -104,8 +104,26 @@ _table_ready = False
 _last_error: Optional[str] = None
 
 
+def _running_tests() -> bool:
+    """A backend/tests script (python tests/x.py) or pytest. Their deliberate
+    bad transitions must not land in the real Lifecycle Issues list, which
+    happened when tests/state_machines_smoke.py imported main and its .env."""
+    import sys
+
+    if "pytest" in sys.modules:
+        return True
+    script = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else None
+    tests_dir = Path(_BACKEND_DIR) / "tests"
+    return bool(script and tests_dir in script.parents)
+
+
 def enabled() -> bool:
-    return (os.getenv("STATE_MACHINE_PERSIST") or "on").strip().lower() not in ("off", "0", "false", "no")
+    """On by default for the app; off by default for tests (a test that checks
+    persistence sets STATE_MACHINE_PERSIST=on against its own throwaway database)."""
+    raw = (os.getenv("STATE_MACHINE_PERSIST") or "").strip().lower()
+    if raw:
+        return raw not in ("off", "0", "false", "no")
+    return not _running_tests()
 
 
 def flush_seconds() -> float:

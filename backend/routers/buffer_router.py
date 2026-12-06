@@ -24,7 +24,9 @@ from datetime import date
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from utils.file_access import verify_attachments  # round 9 (SEC-B1-04)
 from fastapi.responses import Response
+from utils.http_headers import content_disposition  # round 11 (SEC-R11-B1-01 / BUG-R11-B6-09)
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -39,13 +41,22 @@ from models_new import (
     User,
 )
 from services.feature_access_service import FEATURE_BUFFER_SHEET_EDIT, has_feature_access, is_feature_exempt
-from utils.buffer_feed import MEDIA_AUDIO, MEDIA_IMAGE, MEDIA_OTHER, MEDIA_VIDEO, get_buffer_feed
+from utils.buffer_feed import MEDIA_AUDIO, MEDIA_IMAGE, MEDIA_OTHER, MEDIA_VIDEO, get_buffer_feed, invalidate_scan_cache
 from utils.permissions import has_any_role, require_buffer_access
 from utils.xlsx_compat import excel_safe
 
 router = APIRouter(prefix="/api/buffer", tags=["Buffer"])
 
 BUFFER_CLIENT_NAME = "Buffer"
+
+def _excel_fill_color(color) -> str:
+    """Round 11 (BUG-R11-B2-03s): an RRGGBB the export can use - a bad colour already stored
+    (an old row) falls back to grey instead of failing the whole workbook."""
+    value = f"{color or ''}".strip().lstrip("#").upper()
+    if len(value) == 3 and all(ch in "0123456789ABCDEF" for ch in value):
+        value = "".join(ch * 2 for ch in value)
+    return value if len(value) in (6, 8) and all(ch in "0123456789ABCDEF" for ch in value) else "D9D9D9"
+
 
 # Round-robin default color for a newly created purpose group, both in the
 # UI and the xlsx export - so a fresh group is always visually distinct
@@ -102,6 +113,7 @@ class BufferSelfUploadCreate(BaseModel):
     mimetype: Optional[str] = Field(default=None, max_length=255)
     size: Optional[int] = Field(default=None, ge=0)
     originalName: Optional[str] = Field(default=None, max_length=512)
+    uploaderSig: Optional[str] = Field(default=None, max_length=128)  # round 9 (SEC-B1-04)
 
 
 class BufferSelfUploadUpdate(BaseModel):
@@ -159,6 +171,8 @@ def create_self_upload(
     current_user: User = Depends(require_buffer_access),
     db: Session = Depends(get_operational_db),
 ):
+    verify_attachments(db, current_user, [{"path": payload.path, "url": payload.url, "uploaderSig": payload.uploaderSig,
+                                           "originalName": payload.originalName}])  # round 9 (SEC-B1-04)
     title = (payload.title or payload.originalName or "").strip()[:512] or None
     row = BufferSelfUpload(
         owner_user_id=current_user.id,
@@ -173,6 +187,7 @@ def create_self_upload(
     )
     db.add(row)
     db.commit()
+    invalidate_scan_cache()  # round 11 (PERF-R11-B6-06): the feed shows it at once
     db.refresh(row)
     return {"success": True, "item": _self_upload_to_dict(row, owner_name=current_user.name)}
 
@@ -224,6 +239,7 @@ def update_self_upload(
         row.tags = _serialize_tags(payload.tags)
 
     db.commit()
+    invalidate_scan_cache()  # round 11 (PERF-R11-B6-06): the feed shows it at once
     db.refresh(row)
     # Usually row.owner_user_id == current_user.id, but an admin editing
     # someone else's upload is allowed too (see the check above) - don't
@@ -247,6 +263,7 @@ def delete_self_upload(
         raise HTTPException(status_code=403, detail="You can only delete your own uploads.")
     db.delete(row)
     db.commit()
+    invalidate_scan_cache()  # round 11 (PERF-R11-B6-06): the feed shows it at once
     return {"success": True}
 
 
@@ -391,7 +408,9 @@ class BufferSheetPurposeCreate(BaseModel):
 
 class BufferSheetPurposeUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
-    color: Optional[str] = Field(default=None, min_length=4, max_length=7)
+    # Round 11 (BUG-R11-B2-03s): a 6-digit hex colour only ('#abc' or 'zzzz' was stored and then
+    # broke the Purpose Sheet export with a 500 for everyone).
+    color: Optional[str] = Field(default=None, pattern=r"^#?[0-9A-Fa-f]{6}$")
     sortOrder: Optional[int] = Field(default=None)
 
 
@@ -452,9 +471,16 @@ def _sync_purpose_sheet(
     clean_audio_name = (audio_name or "").strip()[:512] or "Untitled"
     clean_client_name = (client_name or "").strip()[:200] or None
 
+    # Round 9 (BUG-B2-10): no unique key on the purpose name - two downloads naming a
+    # new occasion at once each created one (and the rows split across them).
+    # Serialize the find-or-create (and the row match below) per name.
+    from utils.db_locks import xact_lock
+
+    xact_lock(db, "buffer-purpose", clean_purpose_name.lower())
     purpose = (
         db.query(BufferSheetPurpose)
         .filter(func.lower(BufferSheetPurpose.name) == clean_purpose_name.lower())
+        .order_by(BufferSheetPurpose.id.asc())
         .first()
     )
     if not purpose:
@@ -562,7 +588,7 @@ def update_sheet_purpose(
     if payload.name is not None:
         row.name = payload.name.strip()
     if payload.color is not None:
-        row.color = payload.color.strip()
+        row.color = "#" + payload.color.strip().lstrip("#").upper()
     if payload.sortOrder is not None:
         row.sort_order = payload.sortOrder
 
@@ -728,7 +754,7 @@ def export_sheet_xlsx(
         # header bar.
         ws.cell(row=excel_row, column=1, value=purpose.name.upper())
         ws.merge_cells(start_row=excel_row, start_column=1, end_row=excel_row, end_column=col_count)
-        title_fill = PatternFill("solid", fgColor=purpose.color.lstrip("#").upper())
+        title_fill = PatternFill("solid", fgColor=_excel_fill_color(purpose.color))
         for col_idx in range(1, col_count + 1):
             cell = ws.cell(row=excel_row, column=col_idx)
             cell.fill = title_fill
@@ -763,10 +789,12 @@ def export_sheet_xlsx(
         ws.column_dimensions[get_column_letter(idx)].width = width
 
     buf = io.BytesIO()
+    from utils.xlsx_safe import neutralize_formulas  # SEC-031: no live formulas from data
+    neutralize_formulas(wb)
     wb.save(buf)
     filename = f"Buffer-Sheet_{date.today().isoformat()}.xlsx"
     return Response(
         content=excel_safe(buf.getvalue()),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition(filename)},
     )

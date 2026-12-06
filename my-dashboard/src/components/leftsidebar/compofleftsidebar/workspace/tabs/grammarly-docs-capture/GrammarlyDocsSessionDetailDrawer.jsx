@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import JsonViewer from './JsonViewer';
+import { safeHref } from '../../../../../../utils/safeUrl';
 import {
   copyTextToClipboard,
   formatAbsoluteTime,
@@ -27,7 +28,7 @@ function CopyableField({ label, value, copyable, href }) {
       <span className="chatgpt-capture-field-value-row">
         <span className="chatgpt-capture-field-value">
           {href && hasValue ? (
-            <a href={href} target="_blank" rel="noreferrer noopener">{value}</a>
+            <a href={safeHref(href)} target="_blank" rel="noreferrer noopener">{value}</a>
           ) : (
             value
           )}
@@ -159,8 +160,8 @@ export default function GrammarlyDocsSessionDetailDrawer({ session, loading, onC
                     label="Last seen"
                     value={session.lastSeenAt ? formatRelativeTime(session.lastSeenAt) : '—'}
                   />
-                  <CopyableField label="Doc URL" value={session.docUrl || '—'} href={session.docUrl || undefined} copyable />
-                  <CopyableField label="Page URL" value={session.pageUrl || '—'} href={session.pageUrl || undefined} copyable />
+                  <CopyableField label="Doc URL" value={session.docUrl || '—'} href={safeHref(session.docUrl || undefined)} copyable />
+                  <CopyableField label="Page URL" value={session.pageUrl || '—'} href={safeHref(session.pageUrl || undefined)} copyable />
                   <CopyableField label="Doc ID" value={session.docId || '—'} copyable />
                   <CopyableField label="Page" value={session.pageName || 'Main page'} />
                   <CopyableField label="Page ID" value={session.pageId || '—'} copyable />

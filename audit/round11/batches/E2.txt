@@ -1,0 +1,19 @@
+## Extension Capture Scripts | layer=frontend | criticality=high
+browser-extension/tool-hub-autologin-updater-test/background-chatgpt-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-claude-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-claude-cic-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-elevenlabs-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-envato-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-epidemicsound-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-figma-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-flow-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-freepik-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-grammarly-docs-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-heygen-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-higgsfield-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-splice-capture.js
+browser-extension/tool-hub-autologin-updater-test/background-suno-capture.js
+browser-extension/tool-hub-autologin-updater-test/content-kling.js
+browser-extension/tool-hub-autologin-updater-test/content-chatgpt-media-capture.js
+browser-extension/tool-hub-autologin-updater-test/content-suno-capture.js
+browser-extension/tool-hub-autologin-updater-test/content-kling-task-modal.js  (representative of the 11 near-identical content-*-task-modal.js)

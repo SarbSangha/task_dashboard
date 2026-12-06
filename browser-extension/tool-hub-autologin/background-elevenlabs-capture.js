@@ -442,8 +442,11 @@ async function handleElevenlabsFetchMyActiveTasksMessage(message, senderTabId = 
     const settings = await getSettings();
     const params = new URLSearchParams();
     params.set('tool_slug', 'elevenlabs');
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
 
     const headers = {};
     if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
@@ -451,7 +454,7 @@ async function handleElevenlabsFetchMyActiveTasksMessage(message, senderTabId = 
     const response = await fetch(`${settings.apiBase}/api/tasks/my-active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {
@@ -481,8 +484,11 @@ async function handleElevenlabsFetchActiveClientsMessage(message, senderTabId = 
     const settings = await getSettings();
     const params = new URLSearchParams();
     params.set('tool_slug', 'elevenlabs');
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
 
     const headers = {};
     if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
@@ -490,7 +496,7 @@ async function handleElevenlabsFetchActiveClientsMessage(message, senderTabId = 
     const response = await fetch(`${settings.apiBase}/api/clients/active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {

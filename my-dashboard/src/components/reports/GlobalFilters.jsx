@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { presetRange } from './utils/format';
 
 const PRESETS = [
@@ -10,7 +10,7 @@ const PRESETS = [
   { key: 'prev_month', label: 'Last month' },
   { key: 'quarter', label: 'Quarter' },
   { key: '90d', label: '90 Days' },
-  { key: 'all', label: 'All Time' },
+  { key: 'all', label: 'All Time (2 yrs)' },
   { key: 'custom', label: 'Custom' },
 ];
 
@@ -93,23 +93,7 @@ const GlobalFilters = ({ filters, preset, onChange, departments = [], tools = []
         {preset === 'custom' && (
           <div className="rpt-filter-group">
             <div className="rpt-date-inputs">
-              <input
-                type="date"
-                className="rpt-input"
-                value={filters.start || ''}
-                max={filters.end || undefined}
-                onChange={(e) => onChange({ start: e.target.value })}
-                aria-label="Start date"
-              />
-              <span style={{ color: 'var(--color-text-muted)' }}>–</span>
-              <input
-                type="date"
-                className="rpt-input"
-                value={filters.end || ''}
-                min={filters.start || undefined}
-                onChange={(e) => onChange({ end: e.target.value })}
-                aria-label="End date"
-              />
+              <CustomRangeInputs start={filters.start} end={filters.end} onChange={onChange} />
             </div>
           </div>
         )}
@@ -179,5 +163,50 @@ const GlobalFilters = ({ filters, preset, onChange, departments = [], tools = []
     </div>
   );
 };
+
+// Round 9 (PERF-F5-08): typing a year sent 0002-, 0020-, 0202-11-01 ... straight
+// into every report query. The inputs keep a local draft and commit only a complete
+// date in 2015..next year that keeps start <= end (a calendar pick commits at once).
+const validReportDate = (value) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value || '')) return false;
+  const year = Number(value.slice(0, 4));
+  return year >= 2015 && year <= new Date().getFullYear() + 1;
+};
+
+function CustomRangeInputs({ start, end, onChange }) {
+  const [draftStart, setDraftStart] = useState(start || '');
+  const [draftEnd, setDraftEnd] = useState(end || '');
+  useEffect(() => { setDraftStart(start || ''); }, [start]);
+  useEffect(() => { setDraftEnd(end || ''); }, [end]);
+  const commit = (patch) => {
+    const nextStart = patch.start ?? draftStart;
+    const nextEnd = patch.end ?? draftEnd;
+    const changed = patch.start !== undefined ? nextStart : nextEnd;
+    if (!validReportDate(changed)) return;
+    if (validReportDate(nextStart) && validReportDate(nextEnd) && nextStart > nextEnd) return;
+    onChange(patch);
+  };
+  return (
+    <>
+      <input
+        type="date"
+        className="rpt-input"
+        value={draftStart}
+        max={end || undefined}
+        onChange={(e) => { setDraftStart(e.target.value); commit({ start: e.target.value }); }}
+        aria-label="Start date"
+      />
+      <span style={{ color: 'var(--color-text-muted)' }}>–</span>
+      <input
+        type="date"
+        className="rpt-input"
+        value={draftEnd}
+        min={start || undefined}
+        onChange={(e) => { setDraftEnd(e.target.value); commit({ end: e.target.value }); }}
+        aria-label="End date"
+      />
+    </>
+  );
+}
 
 export default GlobalFilters;

@@ -85,7 +85,9 @@ class ChatTurn(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    messages: List[ChatTurn] = Field(..., min_length=1)
+    # Round 9 (SEC-B6-24): bounded (only the last MAX_HISTORY_MESSAGES are used);
+    # the body itself is capped at 2 MB by utils/capture_guard.py before parsing.
+    messages: List[ChatTurn] = Field(..., min_length=1, max_length=200)
 
 
 class AssistantSettingsRequest(BaseModel):
@@ -98,6 +100,62 @@ class AssistantSettingsRequest(BaseModel):
 
 _rate_lock = threading.Lock()
 _recent_requests: dict = defaultdict(deque)
+
+
+def _int_env_ai(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name) or default))
+    except ValueError:
+        return default
+
+
+_inflight_lock = threading.Lock()
+_inflight_by_user: dict = defaultdict(int)
+_inflight_total = [0]
+
+
+class _chat_slot:
+    """In-flight limits for RMW AI chats (REL-009): ASSISTANT_MAX_INFLIGHT_PER_USER
+    (default 2) and ASSISTANT_MAX_INFLIGHT (default 8) per worker process."""
+
+    def __init__(self, user_id: int):
+        self.user_id = user_id
+
+    def __enter__(self):
+        per_user = _int_env_ai("ASSISTANT_MAX_INFLIGHT_PER_USER", 2)
+        total = _int_env_ai("ASSISTANT_MAX_INFLIGHT", 8)
+        with _inflight_lock:
+            if _inflight_by_user[self.user_id] >= per_user:
+                raise HTTPException(status_code=429, detail="RMW AI is still answering your earlier question. Please wait for it to finish.")
+            if _inflight_total[0] >= total:
+                raise HTTPException(status_code=429, detail="RMW AI is busy right now. Please try again in a moment.")
+            _inflight_by_user[self.user_id] += 1
+            _inflight_total[0] += 1
+        # Round 11 (ARCH-R11-06): a chat holds its request thread for several model rounds -
+        # it also takes a slot of the shared slow-work bulkhead (503 when that is full).
+        from utils.bulkhead import slow_work
+
+        self._bulkhead = slow_work("ai")
+        try:
+            self._bulkhead.__enter__()
+        except BaseException:
+            self._release_counts()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self._bulkhead.__exit__(*exc)
+        finally:
+            self._release_counts()
+        return False
+
+    def _release_counts(self):
+        with _inflight_lock:
+            _inflight_by_user[self.user_id] -= 1
+            if _inflight_by_user[self.user_id] <= 0:
+                _inflight_by_user.pop(self.user_id, None)
+            _inflight_total[0] -= 1
 
 
 def _check_rate_limit(user_id: int) -> None:
@@ -228,6 +286,18 @@ def _ask_claude(client: anthropic.Anthropic, messages: list, user: AssistantUser
 
 @router.post("/chat")
 def assistant_chat(
+    payload: ChatRequest,
+    db: Session = Depends(get_operational_db),
+    current_user: User = Depends(require_rmw_ai_access),
+):
+    # REL-009: each chat holds a threadpool slot for up to MAX_TOOL_ROUNDS model
+    # calls. Cap chats in flight per user and per process so one person (or a
+    # burst) can't take every worker thread.
+    with _chat_slot(current_user.id):
+        return _assistant_chat_impl(payload, db=db, current_user=current_user)
+
+
+def _assistant_chat_impl(
     payload: ChatRequest,
     db: Session = Depends(get_operational_db),
     # Admin Queue -> Section Access -> "RMW AI" (admins always have it).

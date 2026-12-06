@@ -82,6 +82,7 @@ function runFigmaCaptureFlush() {
 }
 
 async function enqueueFigmaCaptureEvent(event) {
+  if (typeof armCaptureFlushBackstop === 'function') armCaptureFlushBackstop();  // round 11 (BUG-R11-E-03)
   await withFigmaQueueLock(async () => {
     const queue = await readFigmaCaptureQueue();
     if (queue.some((item) => item.key === event.client_event_id)) return;
@@ -102,7 +103,9 @@ async function postFigmaCaptureEventsBatch(settings, events) {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.success) {
-    throw new Error(buildApiErrorMessage(data, response, 'Figma capture upload failed', settings));
+    const error = new Error(buildApiErrorMessage(data, response, 'Figma capture upload failed', settings));
+    error.status = response.status;   // round 11 (BUG-R11-E-04)
+    throw error;
   }
   return data;
 }
@@ -117,7 +120,7 @@ async function flushFigmaCaptureQueue() {
     return;
   }
 
-  const batch = ready.slice(0, FIGMA_CAPTURE_BATCH_MAX);
+  const batch = captureBatchOf(ready, FIGMA_CAPTURE_BATCH_MAX);  // round 11 (BUG-R11-E-04)
   const batchKeys = new Set(batch.map((item) => item.key));
   let uploaded = null;
   let uploadError = null;
@@ -150,9 +153,13 @@ async function flushFigmaCaptureQueue() {
       const updated = [];
       for (const item of latest) {
         if (!batchKeys.has(item.key)) { updated.push(item); continue; }
-        const attempts = Number(item.attempts || 0) + 1;
+        // Round 11 (BUG-R11-E-04): see classifyCaptureUploadFailure (background-main.js).
+        const failure = classifyCaptureUploadFailure(uploadError, batch.length);
+        if (failure.refused) continue;
+        const attempts = Number(item.attempts || 0) + (failure.countsAsAttempt ? 1 : 0);
         if (attempts > FIGMA_CAPTURE_RETRY_MAX_ATTEMPTS) continue;
-        updated.push({ ...item, attempts, lastError: message, nextAttemptAt: now + getFigmaCaptureRetryDelayMs(attempts) });
+        updated.push({ ...item, attempts, isolate: Boolean(item.isolate || failure.isolate), lastError: message,
+                       nextAttemptAt: now + (failure.delayMs ?? getFigmaCaptureRetryDelayMs(Math.max(1, attempts))) });
       }
       await writeFigmaCaptureQueue(updated);
     }
@@ -171,7 +178,7 @@ async function handleFigmaCaptureEventMessage(message, senderTabId = 0, openerTa
   if (!event || typeof event !== 'object' || !event.event_type || !event.client_event_id) {
     return { ok: false, error: 'Invalid capture event payload' };
   }
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-R11-E-06 (round 11): the real sender tab first, like SEC-045
   // A file opened from Figma's file browser is a new tab: it carries its
   // opener's launch (getAuthorizedLaunchForTabs binds it), or we read the opener's.
   const directLaunch = await getActiveLaunch(tabId, 'figma');

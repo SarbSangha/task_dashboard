@@ -1,5 +1,5 @@
 # main.py - Clean and Consolidated
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
@@ -12,8 +12,11 @@ import os
 import re
 import time
 import traceback
+from typing import Optional
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyPoolTimeout
+from sqlalchemy.exc import OperationalError as SQLAlchemyOperationalError  # round 11 (ARCH-R11-04)
 
 # FIXED: Use relative imports or backend prefix
 from database_config import (
@@ -28,6 +31,7 @@ from database_config import (
     ConnectionPoolSaturatedError,
 )
 from db_migrations import ensure_operational_schema
+import utils.xlsx_safe  # noqa: F401,E402  round 11 (SEC-R11-B5-01): every workbook drops XML-illegal characters
 
 from models_new import User, Task, TaskParticipant, TaskStatusHistory, ArchivedTask, ActivityLog
 import providers.chatgpt  # noqa: F401 (registers ChatGPT Conversation* models onto Base.metadata)
@@ -56,7 +60,6 @@ from routers import auth_router
 from routers.tasks import router as tasks_router
 from routers import drafts_router
 from routers import archive_router
-from routers import approvals
 from routers import upload
 from routers import activity_router
 from routers import admin_router
@@ -64,6 +67,8 @@ from routers import buffer_router
 from routers import clients_router
 from routers import avatar_router
 from routers import state_machines_router
+from routers import server_errors_router
+from utils import server_errors
 from routers import groups_router
 from routers import direct_messages_router
 from routers import it_tools_router
@@ -83,6 +88,8 @@ from routers import reports_router
 from routers import task_report_router
 from routers import credit_rates_router
 from routers import report_distribution_router
+from routers import telegram_alerts_router
+from routers import tool_subscription_router
 from routers import usage_intelligence_router
 from routers import credit_report_router
 from routers import assistant_router
@@ -99,7 +106,10 @@ from routers.tasks_router import notification_dispatcher
 from services.notification_outbox_service import dispatch_notification_outbox_batch
 from utils.notification_bus import notification_bus
 from services.role_service import ensure_super_admin
+from utils.permissions import require_admin  # SEC-040
 from routers.report_distribution_router import process_due_schedules
+
+from services.job_lease import singleton_job  # ARCH-002: one owner per background job
 
 def _split_csv(value: str) -> list[str]:
     return [item.strip() for item in (value or "").split(",") if item.strip()]
@@ -108,16 +118,22 @@ def _split_csv(value: str) -> list[str]:
 def _allowed_origins() -> list[str]:
     env_origins = _split_csv(os.getenv("CORS_ORIGINS", ""))
     frontend_url = (os.getenv("FRONTEND_URL") or "").strip()
+    # SEC-016: with allow_credentials, every origin here can make logged-in
+    # requests. Production gets only the real https dashboards; plain-http
+    # and developer origins (localhost, the old LAN IP) only outside
+    # production. Anything else goes in CORS_ORIGINS explicitly.
     defaults = [
-        "https://task-dashboard-1-um9m.onrender.com",
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:5173",
-        "http://192.168.1.15:5173",
         "https://dashboard.ritzmediaworld.in",
-        "http://dashboard.ritzmediaworld.in",
+        "https://dashboard.ritzmediaworld.com",
+        "https://task-dashboard-1-um9m.onrender.com",
     ]
+    if not _is_production():
+        defaults += [
+            "http://localhost:3000",
+            "http://localhost:5173",
+            "http://127.0.0.1:3000",
+            "http://127.0.0.1:5173",
+        ]
     merged = []
     for origin in [*env_origins, frontend_url, *defaults]:
         if origin and origin not in merged:
@@ -142,8 +158,9 @@ def _allowed_origin_regex() -> str | None:
     configured = (os.getenv("CORS_ALLOW_ORIGIN_REGEX") or "").strip()
     if configured:
         return configured
-    if _bool_env("CORS_ALLOW_RENDER_PREVIEWS", False):
-        return r"https://.*\.onrender\.com"
+    # The old CORS_ALLOW_RENDER_PREVIEWS switch (any *.onrender.com, with
+    # credentials) is gone: anyone can host a page there (SEC-016 / SEC-001).
+    # List preview origins exactly in CORS_ORIGINS instead.
     return None
 
 
@@ -247,6 +264,7 @@ async def _periodic_auth_store_cleanup(interval_seconds: int = 3600) -> None:
 # replacement connection is never closed by anyone. Under NullPool (the hosted
 # Supabase pooler path, see database_config.py) that is one real Postgres
 # connection leaked per timeout, until the process is restarted.
+@singleton_job("report-schedules", ttl_seconds=1200, skipped={}, no_overlap=True)  # one worker only (ARCH-002), never overlapping (REL-B4-10)
 def _run_report_schedule_cycle() -> dict:
     db = OperationalSessionLocal()
     try:
@@ -258,6 +276,7 @@ def _run_report_schedule_cycle() -> dict:
         db.close()
 
 
+@singleton_job("notification-outbox", ttl_seconds=300, skipped=0, no_overlap=True)  # one worker only (ARCH-002), never overlapping (round 9 REL-B4-10: no double dispatch)
 def _run_notification_outbox_cycle(limit: int) -> int:
     db = OperationalSessionLocal()
     try:
@@ -269,6 +288,7 @@ def _run_notification_outbox_cycle(limit: int) -> int:
         db.close()
 
 
+@singleton_job("freepik-asset-mirror", ttl_seconds=1800, skipped={}, no_overlap=True)  # one worker only (ARCH-002), never overlapping (REL-005)
 def _run_freepik_asset_mirror_cycle(limit: int) -> dict:
     db = OperationalSessionLocal()
     try:
@@ -280,6 +300,7 @@ def _run_freepik_asset_mirror_cycle(limit: int) -> dict:
         db.close()
 
 
+@singleton_job("flow-asset-mirror", ttl_seconds=1800, skipped={}, no_overlap=True)  # one worker only (ARCH-002), never overlapping (REL-005)
 def _run_flow_asset_mirror_cycle(limit: int) -> dict:
     db = OperationalSessionLocal()
     try:
@@ -291,6 +312,7 @@ def _run_flow_asset_mirror_cycle(limit: int) -> dict:
         db.close()
 
 
+@singleton_job("heygen-asset-mirror", ttl_seconds=1800, skipped={}, no_overlap=True)  # one worker only (ARCH-002), never overlapping (REL-005)
 def _run_heygen_asset_mirror_cycle(limit: int) -> dict:
     db = OperationalSessionLocal()
     try:
@@ -302,6 +324,7 @@ def _run_heygen_asset_mirror_cycle(limit: int) -> dict:
         db.close()
 
 
+@singleton_job("elevenlabs-asset-mirror", ttl_seconds=1800, skipped={}, no_overlap=True)  # one worker only (ARCH-002), never overlapping (REL-005)
 def _run_elevenlabs_asset_mirror_cycle(limit: int) -> dict:
     db = OperationalSessionLocal()
     try:
@@ -313,6 +336,7 @@ def _run_elevenlabs_asset_mirror_cycle(limit: int) -> dict:
         db.close()
 
 
+@singleton_job("elevenlabs-content-mirror", ttl_seconds=900, skipped={}, no_overlap=True)  # one worker only (ARCH-002), never overlapping (REL-005)
 def _run_elevenlabs_content_mirror_cycle(limit: int) -> dict:
     db = OperationalSessionLocal()
     try:
@@ -324,6 +348,7 @@ def _run_elevenlabs_content_mirror_cycle(limit: int) -> dict:
         db.close()
 
 
+@singleton_job("sheets-poll", ttl_seconds=600, skipped=[], no_overlap=True)  # one worker only (ARCH-002), never overlapping (REL-B4-10)
 def _run_sheets_poll_cycle() -> list:
     from services.sheets import poll_due_sheets
 
@@ -346,6 +371,51 @@ async def _periodic_sheets_poll(interval_seconds: int = 90) -> None:
                     _safe_print(f"Sheets poll sheet={r.get('sheetId')} events={r.get('events', 0)} error={r.get('error')}")
         except Exception as exc:
             _safe_print(f"Sheets poll failed: {exc}")
+
+
+@singleton_job("capture-normalize-retry", ttl_seconds=900, skipped={}, no_overlap=True)  # one worker only (ARCH-002)
+def _run_capture_retry_sweep() -> dict:
+    from services.capture_retry_sweep import run_sweep
+    return run_sweep()
+
+
+async def _periodic_capture_retry_sweep(interval_seconds: int = 600) -> None:
+    """Round 11 (REL-R11-B4-05): re-run capture events whose normalization failed (deadlock,
+    timeout, pooler drop...) - they used to stay unprojected for good."""
+    while True:
+        await asyncio.sleep(max(60, interval_seconds))
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(_run_capture_retry_sweep), timeout=600)
+            if result and (result.get("projected") or result.get("failed")):
+                _safe_print(f"Capture retry sweep: {result}")
+        except Exception as exc:
+            _safe_print(f"Capture retry sweep failed: {exc}")
+
+
+@singleton_job("telegram-alerts", ttl_seconds=1200, skipped={}, no_overlap=True)  # one worker only (ARCH-002), never overlapping (REL-B4-10, REL-B2-04)
+def _run_telegram_alerts_cycle() -> dict:
+    from services.telegram_alerts import run_cycle
+    db = OperationalSessionLocal()
+    try:
+        return run_cycle(db)
+    finally:
+        db.close()
+
+
+async def _periodic_telegram_alerts(interval_seconds: int = 300) -> None:
+    """Tool renewal / credit alerts on Telegram (services/telegram_alerts.py):
+    reads the bot's new chats, sends the daily digest and instant alerts. A
+    fast no-op until an admin connects a bot in Admin Queue -> Telegram Alerts;
+    a lease keeps several workers from sending twice."""
+    while True:
+        await asyncio.sleep(max(60, interval_seconds))
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(_run_telegram_alerts_cycle),
+                                            timeout=max(60, _int_env("TELEGRAM_ALERTS_TIMEOUT_SECONDS", 120)))
+            if result.get("error") or result.get("digest") or result.get("alerts"):
+                _safe_print(f"Telegram alerts: {result}")
+        except Exception as exc:
+            _safe_print(f"Telegram alerts cycle failed: {exc}")
 
 
 async def _periodic_report_schedule_dispatch(interval_seconds: int = 300) -> None:
@@ -520,10 +590,31 @@ async def _periodic_elevenlabs_content_mirror_dispatch(interval_seconds: int = 1
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown events"""
+    # ARCH-001: the lifespan sweeps (asyncio.to_thread), OTP/IMAP fetches and
+    # web-push all share asyncio's default executor, which is only
+    # min(32, cpu+4) threads - about 6 on a 2-vCPU host. A few slow mirror or
+    # IMAP calls then queued every other background call behind them. Give it
+    # an explicit size (request handlers use AnyIO's own pool, not this one).
+    from concurrent.futures import ThreadPoolExecutor
+
+    asyncio.get_running_loop().set_default_executor(
+        ThreadPoolExecutor(max_workers=max(8, _int_env("ASYNCIO_DEFAULT_THREADS", 32)), thread_name_prefix="rmw-bg")
+    )
+    # Round 11 (ARCH-R11-06): the request pool size (THREADPOOL_SIZE, default 40) and the
+    # share slow work may hold (SLOW_WORK_MAX_THREADS, default 40 %) - see utils/bulkhead.py.
+    from utils.bulkhead import configure_threadpool, slow_work_limit
+
+    _safe_print(f"Request thread pool: {configure_threadpool()} threads, slow work capped at {slow_work_limit()}")
     _safe_print("\n" + "="*60)
     _safe_print("STARTING TASK MANAGEMENT SYSTEM")
     _safe_print("="*60)
-    
+    # Round 11 (SEC-R11-B6-05): refuse to start in production with a missing, placeholder or
+    # short SECRET_KEY (it signs every session) - a clear startup error instead of a server
+    # anyone can forge an admin session for.
+    from auth import validate_production_secret_key
+
+    validate_production_secret_key()
+
     if _startup_schema_sync_enabled():
         # Prefer external migrations in production; startup schema sync defaults off there.
         _safe_print("\nInitializing operational database...")
@@ -550,15 +641,25 @@ async def lifespan(app: FastAPI):
             if role.strip()
         ]
 
+        admin = None
         if admin_email:
-            admin = (
-                op_db.query(User)
-                .filter(User.email == admin_email)
-                .order_by(User.id.asc())
-                .first()
-            )
+            # REL-006: a database blip at boot used to crash the whole app here.
+            # Skip the bootstrap (the next start retries) instead.
+            try:
+                admin = (
+                    op_db.query(User)
+                    .filter(User.email == admin_email)
+                    .order_by(User.id.asc())
+                    .first()
+                )
+            except SQLAlchemyError as exc:
+                op_db.rollback()
+                _safe_print(f"WARNING: default-admin bootstrap skipped, database unavailable: {exc.__class__.__name__}")
+                admin_email = ""
 
-            if not admin:
+            if not admin_email:
+                pass  # lookup failed above; nothing to bootstrap this time
+            elif not admin:
                 if not bootstrap_password:
                     raise RuntimeError(
                         "Configured default admin account is missing. Create it manually or set "
@@ -582,7 +683,11 @@ async def lifespan(app: FastAPI):
         else:
             _safe_print("Default admin bootstrap disabled: DEFAULT_ADMIN_EMAIL is not set.")
 
-        op_db.commit()
+        try:
+            op_db.commit()
+        except SQLAlchemyError as exc:  # REL-006
+            op_db.rollback()
+            _safe_print(f"WARNING: default-admin bootstrap not saved, database unavailable: {exc.__class__.__name__}")
 
         # The super admin's admin access cannot be removed from the admin UI.
         # Best-effort: an unreachable database must not block startup - the
@@ -695,6 +800,14 @@ async def lifespan(app: FastAPI):
         _periodic_elevenlabs_content_mirror_dispatch(_int_env("ELEVENLABS_CONTENT_MIRROR_INTERVAL_SECONDS", 120)),
         name="elevenlabs-content-mirror-dispatch",
     )
+    telegram_alerts_task = asyncio.create_task(
+        _periodic_telegram_alerts(_int_env("TELEGRAM_ALERTS_INTERVAL_SECONDS", 300)),
+        name="telegram-alerts",
+    )
+    capture_retry_task = asyncio.create_task(
+        _periodic_capture_retry_sweep(_int_env("CAPTURE_RETRY_SWEEP_INTERVAL_SECONDS", 600)),
+        name="capture-normalize-retry",
+    )
     _safe_print(f"Frontend: {_display_frontend_url()}\n")
 
     try:
@@ -708,10 +821,12 @@ async def lifespan(app: FastAPI):
         flow_asset_mirror_task.cancel()
         elevenlabs_content_mirror_task.cancel()
         sheets_poll_task.cancel()
+        telegram_alerts_task.cancel()
+        capture_retry_task.cancel()
         await asyncio.gather(
             auth_cleanup_task, notification_outbox_task, report_schedule_task,
             freepik_asset_mirror_task, heygen_asset_mirror_task, flow_asset_mirror_task,
-            elevenlabs_content_mirror_task, sheets_poll_task,
+            elevenlabs_content_mirror_task, sheets_poll_task, telegram_alerts_task, capture_retry_task,
             return_exceptions=True,
         )
         await notification_dispatcher.stop()
@@ -729,8 +844,21 @@ app = FastAPI(
     title="Task Management System",
     description="Dual Database Task Management with Archive & Audit Trail",
     version="2.0.0",
-    lifespan=lifespan
+    lifespan=lifespan,
+    # SEC-040: no public API map in production; local development keeps /docs.
+    docs_url=None if _is_production() else "/docs",
+    redoc_url=None if _is_production() else "/redoc",
+    openapi_url=None if _is_production() else "/openapi.json",
 )
+
+
+# ==================== CAPTURE REQUEST GUARD ====================
+# SEC-026 body-size limits + CHK-005 concurrency cap for /api/providers/...
+# (see utils/capture_guard.py). Added before CORS so CORS wraps it and its
+# 413 / 503 answers still carry CORS headers. The capture code is unchanged.
+from utils.capture_guard import CaptureRequestGuard  # noqa: E402
+
+app.add_middleware(CaptureRequestGuard)
 
 
 # ==================== CORS MIDDLEWARE ====================
@@ -745,23 +873,24 @@ app.add_middleware(
 )
 
 
+_LONG_QUERY_PATH = re.compile(r"(export|workbook|\.xlsx$|\.csv$|\.pdf$|/live-sheet$)", re.IGNORECASE)
+
+
 @app.middleware("http")
 async def ensure_cors_headers_on_error_responses(request: Request, call_next):
     started_at = time.perf_counter()
+    crashed = False
+    # Round 11 (ARCH-R11-04): exports / workbooks / CSV / live sheet get the long query deadline.
+    from database_config import LONG_REQUEST_STATEMENT_TIMEOUT_MS, request_statement_timeout_override
+
+    timeout_token = request_statement_timeout_override.set(
+        LONG_REQUEST_STATEMENT_TIMEOUT_MS if _LONG_QUERY_PATH.search(request.url.path or "") else None
+    )
     try:
         response = await call_next(request)
     except Exception as exc:
-        _safe_print(f"Unhandled exception: {exc}")
-        traceback_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-        _safe_print(traceback_text)
-        response = JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "message": "Internal server error",
-                "detail": str(exc),
-            },
-        )
+        crashed = True
+        response = _crash_response(request, exc, int((time.perf_counter() - started_at) * 1000))
     origin = (request.headers.get("origin") or "").strip()
     if origin and _origin_allowed(origin) and "access-control-allow-origin" not in response.headers:
         response.headers["Access-Control-Allow-Origin"] = origin
@@ -774,7 +903,26 @@ async def ensure_cors_headers_on_error_responses(request: Request, call_next):
             f"REQUEST {request.method} {request.url.path} "
             f"status={response.status_code} elapsed_ms={elapsed_ms}"
         )
+    if not crashed:
+        # Admin Queue -> Server Errors: other 5xx answers and slow requests.
+        server_errors.record_response(request, response.status_code, elapsed_ms)
+    request_statement_timeout_override.reset(timeout_token)
     return response
+
+
+def _crash_response(request: Request, exc: Exception, elapsed_ms: Optional[int] = None) -> JSONResponse:
+    """An unhandled exception: the full traceback goes to the console and the
+    Server Errors log; the browser gets a reference code, never the exception
+    text (it can carry SQL, table names and values)."""
+    _safe_print(f"Unhandled exception: {exc}")
+    _safe_print("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+    reference = server_errors.record_exception(request, exc, elapsed_ms=elapsed_ms)
+    _safe_print(f"Reference: {reference}")
+    message = f"Something went wrong on the server (ref {reference}). Please try again or share this reference."
+    return JSONResponse(
+        status_code=500,
+        content={"success": False, "message": message, "detail": message, "reference": reference},
+    )
 
 
 # ==================== EXCEPTION HANDLERS ====================
@@ -783,8 +931,46 @@ def validation_exception_handler(request: Request, exc: RequestValidationError):
     # Temporary diagnostic: 422s give no visibility into which field failed in
     # the access log line alone - print the field-level errors so they show up
     # next to the request in this same console.
-    _safe_print(f"422 validation error on {request.method} {request.url.path}: {exc.errors()}")
-    return JSONResponse(status_code=422, content={"detail": exc.errors()})
+    # Round 9: log only WHERE/WHY a field failed - never its value (LEAK-B6-20:
+    # rejected passwords and reset tokens were written to the logs via "input").
+    errors = exc.errors()
+    _safe_print(
+        f"422 validation error on {request.method} {request.url.path}: "
+        f"{[{'loc': e.get('loc'), 'type': e.get('type'), 'msg': e.get('msg')} for e in errors]}"
+    )
+    # BUG-V5-01: a custom validator's ValueError sits in "ctx" and is not JSON -
+    # JSONResponse raised and every such 422 became a plain-text 500. Encode it the
+    # way FastAPI's own default handler does.
+    from fastapi.encoders import jsonable_encoder
+
+    safe = []
+    for e in errors:
+        e = dict(e)
+        if isinstance(e.get("ctx"), dict):
+            e["ctx"] = {k: (v if isinstance(v, (str, int, float, bool, type(None))) else str(v)) for k, v in e["ctx"].items()}
+        safe.append(e)
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(safe)})
+
+
+@app.exception_handler(SQLAlchemyPoolTimeout)
+def connection_pool_timeout_handler(request: Request, exc: SQLAlchemyPoolTimeout):
+    """Every pooled connection was busy for DB_POOL_TIMEOUT seconds. Not a bug
+    in this request - something else is holding connections - so answer 503 +
+    Retry-After (the browser retries) instead of crashing with a 500, and print
+    the pool so the console shows who was busy. Logged under Server Errors as
+    an "HTTP 503" on this endpoint."""
+    try:
+        from database_config import operational_engine
+        pool_state = operational_engine.pool.status()
+    except Exception:  # noqa: BLE001
+        pool_state = "unknown"
+    _safe_print(f"DB pool exhausted on {request.method} {request.url.path}: {pool_state}")
+    return JSONResponse(
+        status_code=503,
+        content={"success": False, "message": "The server is busy, please retry in a moment.",
+                 "detail": "The server is busy, please retry in a moment."},
+        headers={"Retry-After": "2"},
+    )
 
 
 @app.exception_handler(ConnectionPoolSaturatedError)
@@ -801,21 +987,28 @@ def connection_pool_saturated_handler(request: Request, exc: ConnectionPoolSatur
     )
 
 
+@app.exception_handler(SQLAlchemyOperationalError)
+def database_operational_error_handler(request: Request, exc: SQLAlchemyOperationalError):
+    """Round 11 (ARCH-R11-04): a request query that ran past REQUEST_STATEMENT_TIMEOUT_MS is
+    cancelled by Postgres - answer 503 with a plain hint instead of a 500. Every other
+    OperationalError keeps the normal crash handling."""
+    from database_config import is_statement_timeout
+
+    if is_statement_timeout(exc):
+        _safe_print(f"Statement timeout on {request.method} {request.url.path}")
+        message = "This request took too long - try a shorter period or fewer filters, then retry."
+        return JSONResponse(
+            status_code=503,
+            content={"success": False, "message": message, "detail": message},
+            headers={"Retry-After": "5"},
+        )
+    return _crash_response(request, exc)
+
+
 @app.exception_handler(Exception)
 def global_exception_handler(request: Request, exc: Exception):
-    """Global exception handler"""
-    _safe_print(f"Unhandled exception: {exc}")
-    traceback_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    _safe_print(traceback_text)
-    
-    return JSONResponse(
-        status_code=500,
-        content={
-            "success": False,
-            "message": "Internal server error",
-            "detail": str(exc)
-        }
-    )
+    """Global exception handler (see _crash_response)."""
+    return _crash_response(request, exc)
 
 
 # ==================== REGISTER ROUTERS ====================
@@ -825,6 +1018,8 @@ app.include_router(auth_router.router)
 app.include_router(avatar_router.router)
 # Declared lifecycles and what broke them (backend/state_machines/)
 app.include_router(state_machines_router.router)
+# Crashes, 5xx answers and slow requests (utils/server_errors.py)
+app.include_router(server_errors_router.router)
 try:
     # Observe only: logs writes a declared state machine does not allow,
     # blocks none (see state_machines/observe.py). Must never stop startup.
@@ -842,8 +1037,10 @@ app.include_router(drafts_router.router)
 # Archive & Activity Logs
 app.include_router(archive_router.router)
 
-# Approvals
-app.include_router(approvals.router)
+# Approvals: the legacy /api/approvals router (routers/approvals.py) is NOT
+# mounted (SEC-012). It let any logged-in user approve, reject or list any
+# task, and nothing calls it - task approvals go through tasks_router.
+# Re-mount it only after adding the same approver checks tasks_router uses.
 
 # File Uploads
 app.include_router(upload.router)
@@ -872,6 +1069,7 @@ app.include_router(extension_release_router.router)
 app.include_router(it_tools_router.router)
 app.include_router(suno_balance_router.router)   # Suno credits left (extension)
 app.include_router(epidemicsound_balance_router.router)   # Epidemic Sound credits left (extension)
+app.include_router(tool_subscription_router.router)   # tools' own plan / price / next charge (extension)
 app.include_router(mailbox_admin_router.router)
 app.include_router(generation_projects_router.router)
 app.include_router(generation_records_router.router)
@@ -936,6 +1134,7 @@ app.include_router(reports_router.router)
 app.include_router(task_report_router.router)
 app.include_router(credit_rates_router.router)
 app.include_router(report_distribution_router.router)
+app.include_router(telegram_alerts_router.router)
 app.include_router(usage_intelligence_router.router)
 app.include_router(credit_report_router.router)
 app.include_router(assistant_router.router)
@@ -943,12 +1142,27 @@ app.include_router(sheet_activity_router.router)
 app.include_router(sheets_router.router)
 
 
+# SEC-047: the page itself carries a Content-Security-Policy <meta> (from the
+# vite build); framing can only be refused by a header.
+_SPA_HEADERS = {
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Strict-Transport-Security": "max-age=31536000",  # round 9 (SEC-B6-29)
+}
+
+
+def _spa_index() -> FileResponse:
+    return FileResponse("dist/index.html", headers=_SPA_HEADERS)
+
+
 # ==================== ROOT ENDPOINTS ====================
 @app.get("/")
 def root():
     """Root endpoint - API info"""
     if os.path.exists("dist/index.html"):
-        return FileResponse("dist/index.html")
+        return _spa_index()
     return {
         "name": "Task Management System API",
         "version": "2.0.0",
@@ -980,7 +1194,9 @@ def _check_database_health(session_factory) -> str:
             db.execute(text("SELECT 1"))
         return "healthy"
     except Exception as e:
-        return f"unhealthy: {str(e)}"
+        # Class name only: the raw text can carry the DB host / SQL (SEC-040).
+        _safe_print(f"Health check DB error: {e}")
+        return f"unhealthy: {e.__class__.__name__}"
 
 
 # Health check (API route)
@@ -1000,7 +1216,7 @@ async def health_check():
             await cache_utils.redis_client.ping()
             redis_status = "healthy"
         except Exception as e:
-            redis_status = f"unhealthy: {str(e)}"
+            redis_status = f"unhealthy: {e.__class__.__name__}"  # no raw error text on a public route
     elif _redis_configured():
         redis_status = "unhealthy: REDIS_URL configured but client is unavailable"
 
@@ -1028,9 +1244,21 @@ async def health_check():
         "redis": redis_status,
         "notificationDispatcher": dispatcher_status,
     }
-    if overall_status != "healthy":
+    # REL-003: Render restarts the service when its health check fails, so a
+    # 503 here only when the operational database itself is unreachable.
+    # Optional Redis, the archive DB or a stopped dispatcher is "degraded"
+    # (200): restarting would not fix them and only adds a restart storm.
+    if op_status != "healthy":
         return JSONResponse(status_code=503, content=payload)
     return payload
+
+
+@app.get("/api/health/live")
+async def liveness():
+    """Liveness only: the process is up and serving. render.yaml points its
+    health check here, so a busy database never triggers a restart loop;
+    /api/health stays the detailed readiness / diagnostics view."""
+    return {"status": "alive"}
 
 @app.get("/api/debug/pool")
 def debug_pool(request: Request):
@@ -1049,8 +1277,9 @@ def debug_pool(request: Request):
 
 
 @app.get("/api/system/status")
-def system_status():
-    """Get system status"""
+def system_status(_admin: User = Depends(require_admin)):
+    """Get system status. Admin only (SEC-040): user/task counts and session
+    numbers are internal; the dashboard never calls this."""
     now = time.time()
     cached_payload = _SYSTEM_STATUS_CACHE.get("payload")
     if cached_payload and now < float(_SYSTEM_STATUS_CACHE.get("expires_at") or 0):
@@ -1076,7 +1305,8 @@ def system_status():
         _SYSTEM_STATUS_CACHE["expires_at"] = now + max(5, _int_env("SYSTEM_STATUS_CACHE_SECONDS", 30))
         return payload
     except Exception as e:
-        return {"status": "error", "error": str(e)}
+        _safe_print(f"System status failed: {e}")
+        return {"status": "error", "error": e.__class__.__name__}
 
 # ==================== STATIC FILES - MUST BE AFTER API ROUTES ====================
 if os.path.exists("dist"):
@@ -1095,8 +1325,15 @@ if os.path.exists("dist"):
         if full_path.startswith("api/"):
             return JSONResponse({"error": "Not found"}, status_code=404)
         
+        # Real files at the dist root (theme-init.js, push-sw.js, icons) are
+        # served as themselves - they used to come back as index.html.
+        dist_root = os.path.realpath("dist")
+        candidate = os.path.realpath(os.path.join(dist_root, full_path))
+        if full_path and candidate.startswith(dist_root + os.sep) and os.path.isfile(candidate):
+            return FileResponse(candidate, headers={"X-Content-Type-Options": "nosniff"})
+
         # Serve index.html for all other routes (React Router support)
-        return FileResponse("dist/index.html")
+        return _spa_index()
 else:
     _safe_print("dist folder not found - API only mode")
     

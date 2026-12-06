@@ -239,6 +239,8 @@ export default function TaskReportPanel({ isOpen, onClose, onMinimizedChange, on
     if (!isOpen || invalid) return;
     const id = ++requestRef.current;
     setLoading(true);
+    setLoadingMore(false); // round 9 (BUG-F5-04): a pending "Show more" belongs to the old filters
+    setNextOffset(null); // ...and so does its offset: no "Show more" until page 1 of the new filters is in
     reportsAPI.taskReportTasks({ ...params, sort, limit: PAGE_SIZE, offset: 0 })
       .then((res) => {
         if (requestRef.current !== id) return;
@@ -254,15 +256,19 @@ export default function TaskReportPanel({ isOpen, onClose, onMinimizedChange, on
 
   const loadMore = async () => {
     if (loadingMore || nextOffset == null) return;
+    // Round 9 (BUG-F5-04): a page that returns after the filters / sort changed is
+    // dropped - it used to be appended to the new list (page 2 of the old filter).
+    const id = requestRef.current;
     setLoadingMore(true);
     try {
       const res = await reportsAPI.taskReportTasks({ ...params, sort, limit: PAGE_SIZE, offset: nextOffset });
+      if (requestRef.current !== id) return;
       setTasks((prev) => [...prev, ...(res?.tasks || [])]);
       setNextOffset(res?.hasMore ? res.nextOffset : null);
     } catch {
-      setError('Could not load more tasks.');
+      if (requestRef.current === id) setError('Could not load more tasks.');
     } finally {
-      setLoadingMore(false);
+      if (requestRef.current === id) setLoadingMore(false);
     }
   };
 

@@ -1,0 +1,159 @@
+[
+  {
+    "id": "PERF-009",
+    "severity": "low",
+    "category": "performance",
+    "component": "Tasks API",
+    "title": "Every task mutation runs 9 full-keyspace Redis SCANs inline before responding",
+    "file": "backend/routers/tasks_router.py",
+    "line": 85,
+    "locations": [
+      "backend/utils/cache.py:105-117",
+      "20 call sites of invalidate_task_lane_b_cache in backend/routers/tasks_router.py"
+    ],
+    "evidence": "await invalidate_pattern(TASK_ALL_CACHE_PATTERN)\nawait invalidate_pattern(TASK_UNREAD_CACHE_PATTERN)\n... (9 patterns)\n# invalidate_pattern: async for key in redis_client.scan_iter(match=pattern)",
+    "trigger": "Redis also holds sessions; scan_iter uses COUNT 10, so with 10k keys each pattern is about 1000 round trips, about 9000 per approve or submit, awaited before the response. It also wipes every user's cached lists on any change.",
+    "impact": "Write latency grows with total Redis keys rather than with the request; cache hit rate is near zero under steady task activity.",
+    "fix": "Use versioned namespaces (INCR cache:ver:tasks, include the version in the key) so invalidation is one O(1) call; or SCAN with count=1000 in a background task after responding.",
+    "fix_note": "Round 5: namespace invalidation is an INCR of cache:ver:<ns>; cached keys carry the version."
+  },
+  {
+    "id": "SEC-012",
+    "severity": "high",
+    "category": "security",
+    "component": "Tasks API",
+    "title": "Legacy /api/approvals router lets any logged-in user approve/reject any task and list every submitted task",
+    "file": "backend/routers/approvals.py",
+    "line": 75,
+    "locations": [
+      "backend/routers/approvals.py:44",
+      "backend/routers/approvals.py:111",
+      "backend/main.py:904",
+      "backend/routers/approvals.py:58",
+      "backend/routers/approvals.py:94-127 reject_task",
+      "backend/routers/approvals.py:32-55 get_pending returns every submitted task to anyone, unpaginated",
+      "backend/main.py:904 router mounted"
+    ],
+    "evidence": "task = db.query(Task).filter(Task.id == task_id).first()\n...\ntask.status = \"approved\"   # no creator/approver/role check\n# reject: task.status = \"rejected\"\n# pending: db.query(Task).filter(Task.status == \"submitted\").all() -> task.to_dict()",
+    "trigger": "Any authenticated employee: POST /api/approvals/123/approve (or /reject) with their session cookie; GET /api/approvals/pending returns every submitted task company-wide. The endpoint takes no body, so with SameSite=None cookies a cross-site form POST also works (CSRF).",
+    "impact": "Breaks the invariant: only can_approve()/can_approve_stage() users may approve a task. Bypasses the approval workflow (no history, notifications, state machine), lets anyone reject the work of others, and leaks title/description/project of all submitted tasks. The frontend does not call this router: dead legacy code that is still mounted.",
+    "fix": "Delete routers/approvals.py and app.include_router(approvals.router) in main.py (the real flow is /api/tasks/{id}/actions/approve). If kept, route through tasks_router.approve_task/can_approve and filter pending to tasks the caller can approve.",
+    "fix_note": "Legacy /api/approvals router unmounted in main.py. Test: link_safety_smoke.py"
+  },
+  {
+    "id": "SEC-013",
+    "severity": "high",
+    "category": "security",
+    "component": "Tasks API",
+    "title": "Cross-site WebSocket hijacking / CSRF: cookie-authenticated notification socket and body-less POSTs have no Origin or CSRF check while the session cookie is SameSite=None",
+    "file": "backend/routers/tasks_router.py",
+    "line": 357,
+    "locations": [
+      "backend/routers/tasks_router.py:5893",
+      "backend/routers/auth_router.py:517",
+      "render.yaml:15",
+      "backend/routers/direct_messages_router.py:1092",
+      "backend/routers/approvals.py:58"
+    ],
+    "evidence": "return (\n    websocket.cookies.get(\"session_id\")\n    or websocket.query_params.get(\"session_token\") ...\n# notifications_ws: verify_session_token(...) then notification_hub.connect(user_id, websocket)  -- no Origin check\n# auth_router: cookie_samesite = configured_samesite or (\"none\" if (cookie_secure and is_cross_site) else \"lax\")",
+    "trigger": "A logged-in employee visits https://evil.example whose JS runs new WebSocket(\"wss://dashboard.ritzmediaworld.in/api/tasks/ws/notifications\"). The browser attaches the SameSite=None session_id cookie (CORS does not apply to WebSockets) and the attacker receives every pushed event live. The same page can submit cross-site form POSTs to body-less state-changing routes (approvals, mark-seen, notification delete).",
+    "impact": "Breaks the invariant: only the user session itself reads its live events. Pushed payloads carry full direct-message text (metadata.messageText), comment previews, task titles and sender names. No CSRF token, Origin or Sec-Fetch-Site check exists anywhere in the backend.",
+    "fix": "In notifications_ws reject the upgrade unless the Origin header passes main._origin_allowed(); require the rmw-token subprotocol and drop cookie/query fallbacks (the SPA already uses the subprotocol). Systemic: middleware rejecting unsafe methods whose Origin/Sec-Fetch-Site is cross-site and not allowlisted; SameSite=Lax where frontend and API share a site.\n\nCorrection from verification: Simplest non-breaking fix: drop the cookie and query fallbacks and require the rmw-token subprotocol. The SPA (api.js:1395) and the extension (background-main.js:2065) both already send it, so no Origin allowlist is needed. If you add an Origin check instead, it must allow the chrome-extension origin of the extension for /extension/session/presence. If the SEC-008 fix removes the JS token from the SPA, switch to a one-time WS ticket in the same change.",
+    "fix_note": "Notifications WebSocket accepts only the rmw-token subprotocol (no cookie / query fallback), so another site can't open it with the user's cookie. Test: round3_fixes_smoke.py"
+  },
+  {
+    "id": "SEC-035",
+    "severity": "medium",
+    "category": "security",
+    "component": "Tasks API",
+    "title": "/api/tasks/reference-suggestions cached with vary_by_user=False: cache hits skip the in-body auth check and serve company project data to unauthenticated callers",
+    "file": "backend/routers/tasks_router.py",
+    "line": 5561,
+    "locations": [
+      "backend/utils/cache.py:173",
+      "backend/routers/tasks/task_core_router.py:10",
+      "backend/utils/cache.py:178-184 cache hit returns before the handler body",
+      "backend/routers/tasks_router.py:1764-1777 (same pitfall documented and fixed for the asset endpoints)"
+    ],
+    "evidence": "@cache_response(ttl=180, vary_by_user=False, namespace=\"tasks_reference_suggestions\")\ndef get_task_reference_suggestions(..., current_user: User = Depends(get_current_user_from_session)):\n    if not current_user:\n        raise HTTPException(status_code=401, ...)",
+    "trigger": "With REDIS_URL configured: any employee opens the create-task form (warms the key); within 180 s an unauthenticated curl /api/tasks/reference-suggestions (same limit param) gets the cached JSON, because get_current_user_from_session returns None instead of raising and the wrapper returns cached data before the body runs. The require_rmw_data_access docstring describes this exact pitfall; this route was missed.",
+    "impact": "Breaks the invariant: every /api/tasks route requires a session. Leaks up to 500 task numbers, project IDs and project/customer names across all departments to the internet.",
+    "fix": "Make auth a raising dependency (Depends(get_current_user) or a require_session dependency) so it runs before the cache wrapper. Systemic: make get_current_user_from_session raise 401, or have cache_response refuse endpoints whose auth can return None.",
+    "fix_note": "cache_response skips the cache when the endpoint's auth resolved no user, so the handler's 401 always runs."
+  },
+  {
+    "id": "SEC-054",
+    "severity": "low",
+    "category": "security",
+    "component": "Tasks API",
+    "title": "WebSocket still accepts the session token in the query string (logged by uvicorn/nginx access logs)",
+    "file": "backend/routers/tasks_router.py",
+    "line": 359,
+    "locations": null,
+    "evidence": "or websocket.query_params.get(\"session_token\")\nor websocket.query_params.get(\"session_id\"),",
+    "trigger": "Any client (old extension/SPA builds) connecting with ?session_token=... writes the bearer token into every access-log line, as already seen in the committed logs.",
+    "impact": "Breaks the invariant: bearer tokens never appear in URLs/logs.",
+    "fix": "Remove the query-param fallback; the SPA uses the rmw-token subprotocol.",
+    "fix_note": "Fixed with SEC-013 (session token no longer accepted in the WebSocket query string)."
+  },
+  {
+    "id": "SEC-055",
+    "severity": "low",
+    "category": "security",
+    "component": "Tasks API",
+    "title": "Blind SSRF via the web-push subscription endpoint (any URL; server POSTs to it)",
+    "file": "backend/routers/tasks_router.py",
+    "line": 8315,
+    "locations": [
+      "backend/routers/tasks_router.py:514",
+      "backend/routers/tasks_router.py:8280"
+    ],
+    "evidence": "endpoint = subscription_payload.endpoint.strip()\n...\nwebpush(subscription_info={\"endpoint\": endpoint, ...}, timeout=...)",
+    "trigger": "An authenticated user subscribes with endpoint http://127.0.0.1:8000/... or http://169.254.169.254/..., then calls POST /api/tasks/notifications/push/test; the server POSTs to that URL.",
+    "impact": "Breaks the invariant: the server only talks to real push services. Blind POSTs (encrypted body) reach internal hosts/ports; the stored failure status code allows port probing.",
+    "fix": "Require https endpoints whose host matches known push services (fcm.googleapis.com, *.push.services.mozilla.com, *.notify.windows.com, web.push.apple.com) and reject private IPs.",
+    "fix_note": "Round 5: push subscription endpoint must be https on a known browser push service."
+  },
+  {
+    "id": "SEC-056",
+    "severity": "low",
+    "category": "security",
+    "component": "Tasks API",
+    "title": "get_current_user_from_session (tasks, archive, activity, approvals) skips the session device-fingerprint check that permissions.get_current_user enforces",
+    "file": "backend/routers/tasks_router.py",
+    "line": 1759,
+    "locations": [
+      "backend/utils/permissions.py:73",
+      "backend/auth.py:311",
+      "backend/routers/activity_router.py:139",
+      "backend/routers/approvals.py:16"
+    ],
+    "evidence": "return resolve_session_user(resolved_session_id, db, raise_on_missing=False)   # no session_fingerprint\n# auth._validate_session_fingerprint: if token_fingerprint and expected_fingerprint and token_fingerprint != expected_fingerprint: raise",
+    "trigger": "A stolen session token replayed with a different User-Agent is refused by require_user/require_admin routes but accepted by every /api/tasks, /api/archive and /api/activity route.",
+    "impact": "Breaks the invariant: one session-validation rule for the whole API. Four copy-pasted auth helpers have drifted.",
+    "fix": "Replace the per-router get_current_user_from_session copies with one shared optional dependency passing create_session_fingerprint(request.headers user-agent).",
+    "fix_note": "Fixed with utils/session_user.get_optional_session_user (shared session dependency)."
+  },
+  {
+    "id": "SEC-065",
+    "severity": "medium",
+    "category": "security",
+    "component": "Tasks API",
+    "title": "Server-side javascript: link check skipped on task create, workflow stage submit, drafts and DM attachments",
+    "file": "backend/routers/tasks_router.py",
+    "line": 4155,
+    "locations": [
+      "backend/routers/tasks_router.py:4162 (create: attachments url)",
+      "backend/routers/tasks_router.py:1630-1637 (_set_stage_current_submission links_json/attachments; reached from submit_task_stage :4953 and the workflow branch :6098)",
+      "backend/routers/drafts_router.py:69",
+      "backend/routers/direct_messages_router.py:74",
+      "my-dashboard/src/components/leftsidebar/compofleftsidebar/inbox/SubmitTaskModal.jsx:359 (prefilled from task.resultLinks, unwrapped)",
+      "my-dashboard/src/components/leftsidebar/compofleftsidebar/asigntask/LinkArea.jsx:171"
+    ],
+    "evidence": "tasks_router.py:4155: 'links': [str(x).strip() for x in (task_data.links or []) if str(x).strip()], | tasks_router.py:1635: links_json=[str(x).strip() for x in (payload.result_links or []) if str(x).strip()], | normalize_task_links() (the 422 check) is only called from the edit path at :7406",
+    "trigger": "POST /api/tasks/create with links=['javascript:alert(document.cookie)'] returns 200 and is stored. The same goes for POST /api/tasks/.../stages/{id}/submit with result_links, and for draft/DM attachments with url='javascript:...'.",
+    "impact": "The fix note says 'server refuses javascript: task links (422)', but that only holds for edit/result endpoints. The main write paths still store executable links. Today the wrapped frontend sinks mitigate this, but any unwrapped renderer (SubmitTaskModal prefill, future views, exports) re-opens stored XSS. Violated invariant: stored links are http(s)/relative only.",
+    "fix": "Call normalize_task_links(task_data.links) and normalize_task_attachments(...) in create_task. Call _normalize_result_links/_normalize_result_attachments in _set_stage_current_submission. Apply _reject_script_links / strip_script_url in drafts_router._build_draft_metadata and direct_messages_router._normalize_attachments. Better still, validate in the Pydantic models (TaskCreate.links, TaskActionPayload.result_links, DraftCreate.links) with a field_validator, so every route inherits it.",
+    "fix_note": "SafeLinksModel base on all 8 link-carrying request models (task create/update/stage submit/comment/result edit, draft, DM, group): script links -> 422 for every route. Test: round2_fixes_smoke.py"
+  }
+]

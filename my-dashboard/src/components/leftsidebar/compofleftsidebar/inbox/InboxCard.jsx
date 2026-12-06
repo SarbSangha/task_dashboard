@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import './InboxCard.css';
 import '../../../common/taskCard/TaskCard.css';
 import { formatDateTimeIndia } from '../../../../utils/dateTime';
+import { WITHDRAW_IMPROVEMENT_ACTION, WITHDRAW_IMPROVEMENT_LABEL } from '../../../../utils/withdrawImprovement';
 import {
   formatShortDateTime,
   getAvatarHue,
@@ -35,6 +36,7 @@ import { buildFileDownloadUrl } from '../../../../utils/fileLinks';
 import FilePreviewModal from '../../../common/FilePreviewModal';
 import { taskAPI } from '../../../../services/api';
 
+import { safeHref } from '../../../../utils/safeUrl';
 const InboxCard = ({ task, isUnread = false, onMarkSeen, onTrackClick, onTaskAction, onOpenChat }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef(null);
@@ -221,6 +223,7 @@ const InboxCard = ({ task, isUnread = false, onMarkSeen, onTrackClick, onTaskAct
     if (action === 'edit_submit') return isWorkflowTask ? 'Edit Stage Submit' : 'Edit Submit';
     if (action === 'approve') return isWorkflowTask ? 'Approve Stage' : 'Approve';
     if (action === 'need_improvement') return isWorkflowTask ? 'Request Revision' : 'Need Improvement';
+    if (action === WITHDRAW_IMPROVEMENT_ACTION) return WITHDRAW_IMPROVEMENT_LABEL;
     if (action === 'forward') return 'Forward To';
     if (action === 'hold_task') return 'Hold Task';
     if (action === 'unhold_task') return 'Unhold Task';
@@ -422,7 +425,7 @@ const InboxCard = ({ task, isUnread = false, onMarkSeen, onTrackClick, onTaskAct
           <div key={`${prefix}-link-${idx}`} className="stage-resource-item">
             <span>{link}</span>
             <span className="attachment-actions">
-              <a href={link} target="_blank" rel="noreferrer">Open</a>
+              <a href={safeHref(link)} target="_blank" rel="noreferrer">Open</a>
               <button
                 type="button"
                 className="mini-action-btn"
@@ -752,7 +755,7 @@ const InboxCard = ({ task, isUnread = false, onMarkSeen, onTrackClick, onTaskAct
       {links.map((link, idx) => (
         <li key={`${prefix}-link-${idx}`} className="tc-file">
           <IconLink size={14} />
-          <a className="tc-file-name" href={link} target="_blank" rel="noreferrer" title={link}>{link}</a>
+          <a className="tc-file-name" href={safeHref(link)} target="_blank" rel="noreferrer" title={link}>{link}</a>
           <span className="tc-file-actions">
             <button
               type="button"

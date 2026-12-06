@@ -42,7 +42,10 @@ function dirHandle(dir, { failAfter = Infinity } = {}) {
       const p = path.join(d, name);
       if (!fs.existsSync(p) && !opts.create) throw new Error('NotFoundError');
       return {
-        async getFile() { const b = fs.readFileSync(p); return { text: async () => b.toString('utf8') }; },
+        async getFile() {
+          const b = fs.readFileSync(p);
+          return { size: b.length, text: async () => b.toString('utf8'), arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.length) };
+        },
         async createWritable() {
           const chunks = [];
           return {
@@ -110,9 +113,17 @@ async function signWith(privateKey, bytes) {
   const folder = dirHandle(installed);
   const same = await core.assertSameExtension(folder, installedManifest);
   check(same.version === installedManifest.version, 'the picked folder is recognised as this extension');
+  const releaseFiles = core.rootFiles(await core.readZip(zip));
+  let differing = 0;
+  for (const [rel, data] of releaseFiles) {
+    const p = path.join(installed, rel);
+    if (!fs.existsSync(p) || Buffer.compare(fs.readFileSync(p), Buffer.from(data)) !== 0) differing += 1;
+  }
   const written = await core.writeRelease(folder, prepared);
   const after = JSON.parse(fs.readFileSync(path.join(installed, 'manifest.json'), 'utf8'));
-  check(written === prepared.order.length && after.version === info.version, `folder updated ${installedManifest.version} -> ${after.version}`);
+  check(after.version === info.version, `folder updated ${installedManifest.version} -> ${after.version}`);
+  check(written === differing && written < prepared.order.length,
+    `only changed files are written (${written} of ${prepared.order.length}; unchanged ones skipped)`);
   check(fs.existsSync(path.join(installed, 'RELEASE_TEST_MARKER.txt')), 'new file from the release is present');
   check(fs.readFileSync(path.join(installed, 'popup.html'), 'utf8').includes('Installed by the one-click updater'), 'changed file (popup.html) has the new content');
   const zipFiles = core.rootFiles(await core.readZip(zip));
@@ -162,7 +173,11 @@ async function signWith(privateKey, bytes) {
   const partial = path.join(tmp, 'partial');
   copyDir(EXT, partial);
   writeOldManifest(partial);
-  await rejects(core.writeRelease(dirHandle(partial, { failAfter: 20 }), prepared), /disk error/, 'a disk error mid-update stops the update');
+  // An older install differs in more than manifest.json: make a few files stale
+  // so the update really has several files to write before manifest.json.
+  prepared.order.filter((p) => p !== 'manifest.json' && !p.includes('/')).slice(0, 3)
+    .forEach((rel) => fs.appendFileSync(path.join(partial, rel), '\n// older copy\n'));
+  await rejects(core.writeRelease(dirHandle(partial, { failAfter: 1 }), prepared), /disk error/, 'a disk error mid-update stops the update');
   const partialManifest = JSON.parse(fs.readFileSync(path.join(partial, 'manifest.json'), 'utf8'));
   check(partialManifest.version === installedManifest.version, `...and manifest.json still says ${partialManifest.version}, so "Update now" simply runs again`);
   await core.writeRelease(dirHandle(partial), prepared);

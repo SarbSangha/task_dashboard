@@ -315,11 +315,11 @@ const dayStamp = (iso) => {
   return Number.isNaN(d.getTime()) ? esc(iso) : d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 };
 const activeUserRows = (d) => (d?.users || []).slice(0, 60).map((u) => [
-  num(u.rank), esc(u.name), esc(u.department || '—'),
+  num(u.rank), u.name, u.department || '—',
   num(u.activeDays), num(u.sessionMinutes), num(u.activeMinutes),
 ]);
 const chatDayRows = (d) => (d?.conversations || []).map((c) => [
-  clock(c.time), esc(c.title || 'Untitled chat'), esc(c.model || '—'),
+  clock(c.time), c.title || 'Untitled chat', c.model || '—',
   num(c.prompts), num(c.messages),
 ]);
 const chatMessagesHtml = (d) => {
@@ -344,7 +344,7 @@ const promptGenerationRows = (d) => (d?.generations || []).map((g) => [
   g.success ? 'Success' : (g.status || 'Failed'), assetLinksCell([g.reportUrl].filter(Boolean)),
 ]);
 const promptAuthorRows = (d) => (d?.users || []).slice(0, 60).map((u) => [
-  num(u.rank), esc(u.name), esc(u.department || '—'),
+  num(u.rank), u.name, u.department || '—',
   num(u.prompts), num(u.uniquePrompts), num(u.reusedPrompts), `${num(u.reuseRate)}%`, num(u.avgLength),
 ]);
 const promptTimelineRows = (d) => (d?.timeline || []).map((r) => [
@@ -356,12 +356,12 @@ const promptListRows = (d) => (d?.prompts || []).map((p) => [
   `${num(p.uses)}x`, p.prompt || '(no prompt text)', assetLinksCell(p.assets), num(p.credits), `${num(p.successPct)}%`,
 ]);
 const taskLoadRows = (d) => (d?.users || []).slice(0, 60).map((u) => [
-  num(u.rank), esc(u.name), esc(u.department || '—'),
+  num(u.rank), u.name, u.department || '—',
   num(u.created), num(u.createdCompleted), num(u.received), num(u.receivedCompleted),
   u.received ? `${num(u.completionRate)}%` : '—',
 ]);
 const contributorRows = (d) => (d?.users || []).slice(0, 60).map((u) => [
-  num(u.rank), esc(u.name), esc(u.department || '—'),
+  num(u.rank), u.name, u.department || '—',
   num(u.generations), num(u.videos), num(u.images),
   num(u.credits), num(u.activeDays), `${num(u.sharePct)}%`,
 ]);
@@ -371,7 +371,7 @@ const genTimelineRows = (d) => (d?.timeline || []).map((r) => [
 ]);
 const timelineRows = (d) => (d?.timeline || []).map((r) => [
   dayStamp(r.date), clock(r.loginTime), clock(r.logoutTime),
-  minLabel(r.sessionMinutes), minLabel(r.activeMinutes), esc(r.status || '—'),
+  minLabel(r.sessionMinutes), minLabel(r.activeMinutes), r.status || '—',
 ]);
 const dayKpis = (d) => {
   const t = d?.totals || {};
@@ -383,13 +383,13 @@ const dayKpis = (d) => {
     { label: 'Task actions', value: num((t.tasksCreated || 0) + (t.taskActions || 0)) },
   ];
 };
-const dayToolRows = (d) => (d?.toolUsage || []).map((x) => [esc(x.tool || '—'), num(x.events), num(x.credits)]);
+const dayToolRows = (d) => (d?.toolUsage || []).map((x) => [x.tool || '—', num(x.events), num(x.credits)]);
 const dayTaskRows = (d) => [
-  ...(d?.tasksCreated || []).map((x) => ['Created', esc(x.taskNumber), esc(x.projectName || '—'), esc(x.title), esc(x.status || '—')]),
-  ...(d?.taskActions || []).map((x) => [esc(x.action || 'Action'), esc(x.taskNumber), esc(x.projectName || '—'), esc(x.title), esc(x.statusTo || '—')]),
+  ...(d?.tasksCreated || []).map((x) => ['Created', x.taskNumber, x.projectName || '—', x.title, x.status || '—']),
+  ...(d?.taskActions || []).map((x) => [x.action || 'Action', x.taskNumber, x.projectName || '—', x.title, x.statusTo || '—']),
 ];
 const dayGenRows = (d) => (d?.generations || []).slice(0, 60).map((g) => [
-  clock(g.time), esc(g.model || '—'), g.credits == null ? '—' : num(g.credits), esc((g.prompt || '—').slice(0, 120)),
+  clock(g.time), g.model || '—', g.credits == null ? '—' : num(g.credits), (g.prompt || '—').slice(0, 120),
 ]);
 
 const kpiCardsHtml = (items) => `
@@ -799,18 +799,22 @@ export const blockExportTables = (block, live = {}) => {
 
 export function buildReportHtml({ branding = {}, blocks = [], live = {}, meta = {} }) {
   const isSpec = meta.kind === 'specification';
-  const navy = branding.navy || '#101f3f';
-  const gold = branding.gold || '#c99a2e';
+  // Round 9 (SEC-F5-01): branding values are user input - colours must be hex,
+  // the logo a data-URL image, the brand name escaped (it reached the HTML raw).
+  const HEX = /^#[0-9a-f]{3,8}$/i;
+  const navy = HEX.test(`${branding.navy || ''}`) ? branding.navy : '#101f3f';
+  const gold = HEX.test(`${branding.gold || ''}`) ? branding.gold : '#c99a2e';
   const grey = '#f4f6f8';
   const brand = branding.brandName || 'RITZ MEDIA WORLD';
   const year = new Date().getFullYear();
-  const wordmarkParts = brand.split(' ');
+  const wordmarkParts = brand.split(' ').map(esc);
   const wordmark = wordmarkParts.length > 1
     ? `${wordmarkParts.slice(0, -1).join(' ')} <strong>${wordmarkParts.slice(-1)}</strong>`
-    : `<strong>${brand}</strong>`;
+    : `<strong>${wordmarkParts[0]}</strong>`;
 
-  const logoHtml = branding.logo
-    ? `<img class="logo-img" src="${branding.logo}" alt="logo">`
+  const safeLogo = /^data:image\/(png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i.test(`${branding.logo || ''}`) ? branding.logo : '';
+  const logoHtml = safeLogo
+    ? `<img class="logo-img" src="${safeLogo}" alt="logo">`
     : `<div class="logo-mark">${EYE_LOGO_SVG}</div>`;
 
   const specRibbon = isSpec

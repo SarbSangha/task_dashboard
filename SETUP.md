@@ -108,6 +108,10 @@ Copy `backend/.env.local.example` → `backend/.env` and fill in. Full inventory
 
 > Keep pools tiny locally (`DB_POOL_SIZE=1`, `DB_MAX_OVERFLOW=0`) — the Supabase session pooler is strict about client counts.
 
+### Request limits (round 11)
+- `REQUEST_STATEMENT_TIMEOUT_MS` (default `30000`): every query run while answering a request is cancelled after this long, and the user gets a 503 "try a shorter period". Export, workbook, CSV, PDF and live-sheet paths get `LONG_REQUEST_STATEMENT_TIMEOUT_MS` (default `120000`). Background jobs and migrations are not limited. Set `0` to turn it off.
+- `THREADPOOL_SIZE` (default `40`): threads for sync request handlers. `SLOW_WORK_MAX_THREADS` (default 40 % of that): how many of them may be busy with slow work at once (exports and PDF renders, thumbnails, AI chats, live-sheet builds). Past that, slow requests get 503 + Retry-After at once, so login and normal pages always have free threads.
+
 ### Credential vault (IT Tools / extension auto-login)
 | Var | How to generate |
 |---|---|
@@ -245,9 +249,22 @@ Bump `version` in `package.json` for every release so Cursor installs it over th
 
 ## 7. Production deploy shape (for reference)
 
-- **Render** — `render.yaml`: backend web service (`pip install -r requirements.txt` + uvicorn) and static site (`npm install && npm run build` → `dist`).
+- **Render** — `render.yaml`: backend web service (`pip install -r requirements.txt`, then `preDeployCommand: python run_db_migrations.py` so the schema is updated before the new code starts, then uvicorn) and static site (`npm install && npm run build` → `dist`). `preDeployCommand` needs a paid Render instance type; on the free tier run `python run_db_migrations.py` from the Render shell before each deploy that changes models.
 - **Self-hosted droplet** — `.github/workflows/deploy.yml` SSHes in on push to `main`, rebuilds venv, runs `run_db_migrations.py`, `npm ci && npm run build`, then `pm2 reload backend`.
 - PM2 config: `backend/ecosystem.config.cjs` (2 workers, `venv/bin/python3 -m uvicorn`). The `script` path is POSIX — on Windows it would need `venv\Scripts\python.exe`.
+- **Graceful restarts (round 11, REL-R11-A-03):** uvicorn gets 60 s (`GRACEFUL_SHUTDOWN_SECONDS`) to finish in-flight requests and pm2 waits 70 s (`kill_timeout`) before killing, so a reload no longer cuts off uploads, OTP waits and exports. Reload with `pm2 reload backend --update-env` once after pulling this change so pm2 picks up the new settings.
+- **Zero-downtime deploys (optional):** set `BACKEND_ROLLING=1` in the shell that starts pm2 (`BACKEND_ROLLING=1 pm2 start ecosystem.config.cjs`). That runs two copies, `backend` on 8000 and `backend-b` on 8001, one worker each (same total). Then point nginx at both:
+
+  ```nginx
+  upstream rmw_backend {
+      server 127.0.0.1:8000 max_fails=1 fail_timeout=5s;
+      server 127.0.0.1:8001 max_fails=1 fail_timeout=5s;
+  }
+  # in the server block:  proxy_pass http://rmw_backend;  proxy_next_upstream error timeout http_502;
+  ```
+
+  and change the deploy step's `pm2 reload backend` to `pm2 reload backend && sleep 20 && pm2 reload backend-b`, so one copy always answers. (Binding both to 127.0.0.1 instead of 0.0.0.0 is SEC-B6-25, still pending.)
+- **One backend host only (round 11, ARCH-R11-03):** live chat, task and outbox notifications are fanned out between the uvicorn workers of ONE machine (loopback UDP, `utils/notification_bus.py`). Workers and the `backend-b` copy on the same droplet are fine. A second droplet or Render `numInstances` > 1 is not: users connected to the other host would only see events on the next poll. With Redis configured, every worker announces its host, and the log prints `REALTIME IS HOST-LOCAL` when it sees another one (`/api/debug/pool`, local only, shows it as `notificationDispatcher.bus.otherHosts`; it must stay 0). Setting `BACKEND_HOST_COUNT` > 1 triggers the same warning. Before scaling out to more hosts, move the fan-out to Redis pub/sub.
 
 ---
 

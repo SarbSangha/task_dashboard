@@ -240,12 +240,23 @@ def access_token_for(refresh_token: str) -> str:
     return tokens["access_token"]
 
 
+def release_connection(db: Session) -> None:
+    """Give the session's database connection back before a call to Google
+    (each can take up to HTTP_TIMEOUT, 20 s): held idle in a transaction
+    meanwhile, it counts against the pool every other request needs. Callers
+    only read before these points, so the commit writes nothing; the next
+    query takes a connection again."""
+    if db.in_transaction():
+        db.commit()
+
+
 def connected_access_token(db: Session) -> tuple[str, dict]:
     """(access token, stored connection) for the connected account."""
     value = load_connection(db)
     refresh_token = decrypt_secret(value.get("refreshTokenEnc")) if value.get("refreshTokenEnc") else None
     if not refresh_token or not value.get("rootFolderId"):
         raise DriveNotConnected("Google Drive is not connected yet. An admin needs to connect it first.")
+    release_connection(db)
     return access_token_for(refresh_token), value
 
 
@@ -319,6 +330,44 @@ def get_file(access_token: str, file_id: str, fields: str, missing_ok: bool = Fa
     if response.status_code != 200:
         raise DriveError(response.status_code, _google_error(response, "Could not read the file on Drive."))
     return response.json()
+
+
+def open_media(access_token: str, file_id: str, range_header: Optional[str] = None):
+    """Start streaming a file's bytes from Drive (alt=media) for the AI Library
+    preview. An HTTP Range is passed through, so a video can start playing and
+    seek without the whole file going through this server. Returns
+    (status, headers, chunk iterator); the iterator closes the connection when
+    the browser stops reading."""
+    client = httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0, read=120.0))
+    headers = _auth(access_token)
+    if range_header:
+        headers["Range"] = range_header
+    try:
+        request = client.build_request("GET", f"{FILES_URL}/{file_id}",
+                                       params={"alt": "media", "supportsAllDrives": "true"}, headers=headers)
+        response = client.send(request, stream=True)
+    except Exception:
+        client.close()
+        raise
+    if response.status_code not in (200, 206):
+        try:
+            response.read()
+            message = _google_error(response, "Could not read the file on Drive.")
+        finally:
+            response.close()
+            client.close()
+        raise DriveError(response.status_code, message)
+    passthrough = {name: response.headers[name] for name in ("content-length", "content-range")
+                   if name in response.headers}
+
+    def chunks():
+        try:
+            yield from response.iter_bytes(256 * 1024)
+        finally:
+            response.close()
+            client.close()
+
+    return response.status_code, passthrough, chunks()
 
 
 def create_folder(access_token: str, name: str, parent_id: Optional[str]) -> str:
@@ -404,6 +453,7 @@ def ensure_folder(db: Session, access_token: str, parent_id: str, cache_key: str
     if cached:
         return cached.drive_folder_id
 
+    release_connection(db)
     folder_id = create_folder(access_token, name, parent_id)
     try:
         db.add(AiLibraryDriveFolder(parent_drive_id=parent_id, cache_key=cache_key,

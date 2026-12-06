@@ -1,3 +1,4 @@
+import { safeHref } from '../../utils/safeUrl';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { downloadBlobResponse } from '../../services/reports';
@@ -149,8 +150,8 @@ export default function RankingDashboard({ sheet, onOpenKeyword, onSettings, act
             {pollNote && <span className="shs-warn"> · {pollNote}</span>}</p>
         </div>
         <div className="shs-actions">
-          {sheet.permissions?.openInGoogle && sheet.openUrl && <a className="shs-secondary-btn" href={sheet.openUrl} target="_blank" rel="noopener noreferrer">Open in Google Sheets</a>}
-          {sheet.sourceUrl && <a className="shs-secondary-btn" href={sheet.sourceUrl} target="_blank" rel="noopener noreferrer">Open source sheet</a>}
+          {sheet.permissions?.openInGoogle && sheet.openUrl && <a className="shs-secondary-btn" href={safeHref(sheet.openUrl)} target="_blank" rel="noopener noreferrer">Open in Google Sheets</a>}
+          {sheet.sourceUrl && <a className="shs-secondary-btn" href={safeHref(sheet.sourceUrl)} target="_blank" rel="noopener noreferrer">Open source sheet</a>}
           {sheet.permissions?.settings && <button type="button" className="shs-secondary-btn" onClick={syncNow} disabled={busy === 'sync'}>{busy === 'sync' ? 'Reading…' : 'Sync now'}</button>}
           {sheet.permissions?.settings && <button type="button" className="shs-secondary-btn" onClick={onSettings}>Settings</button>}
         </div>

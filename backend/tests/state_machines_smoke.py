@@ -4,7 +4,9 @@ records what a declaration does not allow without blocking the write.
 Run from backend/:
     python tests/state_machines_smoke.py
 No database writes: the listener is exercised on objects that are never
-added to a session."""
+added to a session, and issue saving is off for test scripts (state_machines/
+persist.py enabled()) - before that, its deliberate bad transitions were saved
+to the Lifecycle Issues list of whatever database .env points at."""
 import logging
 import os
 import sys
@@ -30,6 +32,14 @@ def check(cond, msg):
 res = SM.install()
 check(not res["unbound"], f"every binding is a real model column ({len(res['bound'])} columns bound){' MISSING ' + str(res['unbound']) if res['unbound'] else ''}")
 check(SM.install()["bound"] == res["bound"], "install() twice binds nothing twice")
+
+from state_machines import persist  # noqa: E402
+check(not persist.enabled(), "issue saving is off for test scripts (nothing lands in the real Lifecycle Issues list)")
+from models_new import UserActivity  # noqa: E402
+before_activity = len(SM.violations())
+for first in ("AWAY", "IDLE", "OFFLINE", "ACTIVE"):
+    UserActivity().status = first
+check(len(SM.violations()) == before_activity, "a day's presence row may start in any state (AWAY after midnight, OFFLINE on sign-out)")
 
 # the listener: records, never blocks
 before = len(SM.violations())

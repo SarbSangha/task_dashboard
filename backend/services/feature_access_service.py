@@ -253,11 +253,12 @@ def notify_feature_access_changed(
         ),
         "metadata": {"feature": feature, "enabled": bool(enabled)},
     }
-    for user_id in user_ids:
-        try:
-            notification_dispatcher.enqueue(int(user_id), payload)
-        except Exception:  # pragma: no cover - depends on runtime infra
-            logger.exception("Failed to notify user_id=%s of feature access change", user_id)
+    # Round 11 (REL-R11-B2-05): one batched hand-off for every recipient of the identical notice.
+    recipients = [int(user_id) for user_id in user_ids]
+    try:
+        notification_dispatcher.enqueue_many([(user_id, payload) for user_id in recipients])
+    except Exception:  # pragma: no cover - depends on runtime infra
+        logger.exception("Failed to notify %s users of a feature access change", len(recipients))
 
 
 def set_feature_access(

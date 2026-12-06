@@ -1,3 +1,4 @@
+import { safeHref } from '../../../../utils/safeUrl';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { rmwDataExportAPI } from '../../../../services/api';
 import DateRangePicker from '../../../reports/DateRangePicker';
@@ -145,7 +146,7 @@ function RecordCard({ row, creditsLabel }) {
           {row.time ? formatShortDateTime(row.time) : '—'}
         </span>
         {openUrl && (
-          <a className="trc-open" href={openUrl} target="_blank" rel="noreferrer" aria-label="Open in a new tab" title="Open">
+          <a className="trc-open" href={safeHref(openUrl)} target="_blank" rel="noreferrer" aria-label="Open in a new tab" title="Open">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" />
             </svg>
@@ -222,6 +223,10 @@ export default function ToolRecordsTab({ tool, searchInput = '', onFiltersChange
     const requestId = ++requestRef.current;
     setLoading(true);
     setError('');
+    // A pending "Show more" and its offset belong to the old sheet / filters (verifier,
+    // 2026-11-30: loadingMore stayed true and B could never load past page 1).
+    setLoadingMore(false);
+    setNextOffset(null);
     fetchPage(0)
       .then((res) => {
         if (requestId !== requestRef.current) return;
@@ -238,15 +243,21 @@ export default function ToolRecordsTab({ tool, searchInput = '', onFiltersChange
 
   const loadMore = async () => {
     if (loadingMore || nextOffset == null) return;
+    // Round 9 (BUG-F4-07): a page that returns after the sheet / filters changed is dropped.
+    const requestId = requestRef.current;
     setLoadingMore(true);
     try {
       const res = await fetchPage(nextOffset);
-      setRows((prev) => [...prev, ...(res?.rows || [])]);
+      if (requestId !== requestRef.current) return;
+      setRows((prev) => {
+        const seen = new Set(prev.map((row) => row?.id).filter((id) => id != null));
+        return [...prev, ...(res?.rows || []).filter((row) => row?.id == null || !seen.has(row.id))];
+      });
       setNextOffset(res?.hasMore ? res.nextOffset : null);
     } catch {
-      setError('Could not load more records.');
+      if (requestId === requestRef.current) setError('Could not load more records.');
     } finally {
-      setLoadingMore(false);
+      if (requestId === requestRef.current) setLoadingMore(false);
     }
   };
 

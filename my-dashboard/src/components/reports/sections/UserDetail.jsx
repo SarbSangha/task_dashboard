@@ -6,6 +6,7 @@ import { formatNumber, formatFull, formatCost, initialsOf } from '../utils/forma
 import { ToCanvasButton } from './ExecutiveDashboard';
 import { normalizeAvatarSrc } from '../../../utils/avatar';
 
+import { safeHref } from '../../../utils/safeUrl';
 const daysSince = (iso) => {
   if (!iso) return Infinity;
   const dt = new Date(iso);
@@ -263,7 +264,7 @@ const ChatDayDetail = ({ userId, userName, date, onClose, onAddToCanvas }) => {
                       {c.title}
                       {c.url && (
                         <a
-                          href={c.url}
+                          href={safeHref(c.url)}
                           target="_blank"
                           rel="noreferrer noopener"
                           onClick={(e) => e.stopPropagation()}
@@ -699,7 +700,7 @@ const DayDetail = ({ userId, userName, date, provider, onClose, onAddToCanvas })
                           <td style={{ padding: '4px', whiteSpace: 'nowrap' }}>
                             {g.assetUrl ? (
                               <a
-                                href={g.assetUrl}
+                                href={safeHref(g.assetUrl)}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 style={{ color: 'var(--color-primary)', fontWeight: 600, textDecoration: 'none' }}

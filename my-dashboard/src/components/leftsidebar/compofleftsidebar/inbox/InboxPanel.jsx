@@ -1,5 +1,5 @@
 // src/components/leftsidebar/compofleftsidebar/inbox/InboxPanel.jsx
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import InboxCard from './InboxCard';
 import SubmitTaskModal from './SubmitTaskModal';
@@ -23,9 +23,11 @@ import WindowControls from '../../../common/WindowControls';
 import { useInbox } from '../../../../hooks/useInbox';
 import { useDebouncedValue } from '../../../../hooks/useDebouncedValue';
 import { localDateToUtcRange } from '../../../../utils/dateTime';
+import { WITHDRAW_IMPROVEMENT_ACTION, confirmAndWithdrawImprovement } from '../../../../utils/withdrawImprovement';
 import { doesTaskMatchDate, getTaskSearchText } from '../../../../utils/taskListFilters';
 import { useUpdateTaskStatus } from '../../../../hooks/useTaskActions';
 import { InboxSkeleton } from '../../../ui/InboxSkeleton';
+import { isSilentRealtimeEvent, isTaskRelatedEvent } from '../../../../hooks/useBackgroundRealtimeAlerts';
 import './InboxPanel.css';
 
 const isWorkflowTask = (task) => Boolean(task?.workflowEnabled);
@@ -83,6 +85,8 @@ const InboxPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
   const [chatTask, setChatTask] = useState(null);
   const [isMinimized, setIsMinimized] = useState(false);
   const [isMaximized, setIsMaximized] = useState(isMobileViewport);
+  const forwardTargetsRequestRef = useRef(0);   // round 11 (BUG-R11-F3-05)
+  const assignTargetsRequestRef = useRef(0);
   const [forwardModal, setForwardModal] = useState({
     open: false,
     task: null,
@@ -369,7 +373,7 @@ const InboxPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
 
     const unsubscribe = subscribeRealtimeNotifications({
       onMessage: (payload) => {
-        if (!payload || payload.eventType === 'group_message') return;
+        if (!payload || !isTaskRelatedEvent(payload) || isSilentRealtimeEvent(payload.eventType)) return;
         scheduleRefresh();
       },
       onOpen: () => {
@@ -426,19 +430,23 @@ const InboxPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
       error: ''
     });
 
+    // Round 11 (BUG-R11-F3-05): only the answer for THIS opening of the modal is applied - a
+    // slow reply for the previous task filled the next task's modal with the wrong people.
+    const requestId = ++forwardTargetsRequestRef.current;
+    const isCurrent = (prev) => requestId === forwardTargetsRequestRef.current && prev.open && prev.task?.id === task.id;
     try {
       const response = await taskAPI.getForwardTargets(task.id);
-      setForwardModal((prev) => ({
+      setForwardModal((prev) => (isCurrent(prev) ? {
         ...prev,
         targets: response?.users || [],
         loading: false
-      }));
+      } : prev));
     } catch (error) {
-      setForwardModal((prev) => ({
+      setForwardModal((prev) => (isCurrent(prev) ? {
         ...prev,
         loading: false,
         error: error?.response?.data?.detail || 'Failed to load users'
-      }));
+      } : prev));
     }
   };
 
@@ -470,6 +478,9 @@ const InboxPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
       error: ''
     });
 
+    // Round 11 (BUG-R11-F3-05): see openForwardModal - same guard for the Assign modal.
+    const requestId = ++assignTargetsRequestRef.current;
+    const isCurrent = (prev) => requestId === assignTargetsRequestRef.current && prev.open && prev.task?.id === task.id;
     try {
       const response = await taskAPI.getForwardTargets(task.id);
       const targets = response?.users || [];
@@ -477,19 +488,19 @@ const InboxPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
         new Set(targets.map((target) => (target.department || '').trim()).filter(Boolean))
       ).sort((a, b) => a.localeCompare(b));
 
-      setAssignModal((prev) => ({
+      setAssignModal((prev) => (isCurrent(prev) ? {
         ...prev,
         targets,
         departments,
         selectedDepartment: departments[0] || '',
         loading: false,
-      }));
+      } : prev));
     } catch (error) {
-      setAssignModal((prev) => ({
+      setAssignModal((prev) => (isCurrent(prev) ? {
         ...prev,
         loading: false,
         error: error?.response?.data?.detail || 'Failed to load departments/users',
-      }));
+      } : prev));
     }
   };
 
@@ -836,10 +847,11 @@ const InboxPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
       void markTaskSeen(task);
       if (action === 'approve') {
         const stageLabel = getActiveStageLabel(task);
-        const comments = (await showPrompt('Approval comment (optional):', {
+        const comments = await showPrompt('Approval comment (optional):', {
           title: stageLabel ? `Approve ${stageLabel}` : 'Approve Task',
           defaultValue: '',
-        })) ?? '';
+        });
+        if (comments === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
         await updateTaskStatus({
           taskId: task.id,
           status: 'approved',
@@ -874,13 +886,14 @@ const InboxPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
         return;
       } else if (action === 'need_improvement') {
         const stageLabel = getActiveStageLabel(task);
-        const comments = (await showPrompt('Need Improvement note:', {
+        const comments = await showPrompt('Need Improvement note:', {
           title: stageLabel ? `Request Revision For ${stageLabel}` : 'Need Improvement',
           defaultValue: '',
           multiline: true,
           rows: 6,
           placeholder: 'Describe what needs to be improved...',
-        })) ?? '';
+        });
+        if (comments === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
         if (!comments) return;
         await updateTaskStatus({
           taskId: task.id,
@@ -890,6 +903,9 @@ const InboxPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
               ? taskAPI.requestStageImprovement(task.id, task.currentStageId, comments)
               : taskAPI.needImprovement(task.id, comments)),
         });
+      } else if (action === WITHDRAW_IMPROVEMENT_ACTION) {
+        const withdrawn = await confirmAndWithdrawImprovement(task, showPrompt);
+        if (!withdrawn) return;
       } else if (action === 'submit' || action === 'edit_submit') {
         openSubmitModal(task);
         return;
@@ -919,19 +935,21 @@ const InboxPanel = ({ isOpen, onClose, onMinimizedChange, onActivate }) => {
           { title: 'Hold Until', defaultValue: '', inputType: 'datetime-local' }
         );
         if (holdUntilText === null) return;
-        const comments = (await showPrompt('Optional reason for holding this task:', {
+        const comments = await showPrompt('Optional reason for holding this task:', {
           title: 'Hold Reason',
           defaultValue: '',
-        })) ?? '';
+        });
+        if (comments === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
         await taskAPI.holdTask(task.id, {
           comments: comments.trim(),
           hold_until: buildHoldUntil(holdUntilText),
         });
       } else if (action === 'unhold_task') {
-        const comments = (await showPrompt('Optional note for resuming this task:', {
+        const comments = await showPrompt('Optional note for resuming this task:', {
           title: 'Unhold Task',
           defaultValue: '',
-        })) ?? '';
+        });
+        if (comments === null) return; // Cancel / Esc / overlay click resolves null: do nothing (round 9 ROOT-6)
         await taskAPI.unholdTask(task.id, comments.trim());
       } else if (action === 'revoke_task') {
         const comments = await showPrompt('Optional reason for revoking this task:', {

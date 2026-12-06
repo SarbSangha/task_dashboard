@@ -106,6 +106,8 @@ def render_ai_workbook(ds) -> tuple[bytes, str, str]:
     """
     wb = render_workbook(ds)
     buf = io.BytesIO()
+    from utils.xlsx_safe import neutralize_formulas  # SEC-031: no live formulas from data
+    neutralize_formulas(wb)
     wb.save(buf)
     filename = f"AI-Usage-Report_{ds.period.end:%Y-%m-%d}.xlsx"
     from utils.xlsx_compat import excel_safe

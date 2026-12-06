@@ -119,6 +119,20 @@ test("someone's own telemetry endpoint is reported as foreign and left alone by 
   assert.deepEqual(read(file), own);
 });
 
+test('LEAK-005 (round 10): the .bak never keeps our bearer token; a foreign collector is kept', () => {
+  const file = tmpFile(JSON.stringify(EXISTING));
+  claudeSetup.enable({ dashboardUrl: DASH, token: 'cct_secret_token', sendPromptText: false }, file);
+  claudeSetup.setPromptText(true, file); // a second write backs up a file that holds the token
+  assert.equal(fs.readFileSync(file + '.bak', 'utf8').includes('cct_secret_token'), false);
+  claudeSetup.disable(file);
+  assert.equal(fs.readFileSync(file + '.bak', 'utf8').includes('cct_secret_token'), false, 'nothing left after Disconnect');
+  assert.deepEqual(read(file), EXISTING);
+  const foreign = tmpFile(JSON.stringify({ env: { OTEL_EXPORTER_OTLP_ENDPOINT: 'https://my-collector.example/otlp',
+    OTEL_EXPORTER_OTLP_HEADERS: 'x-key=mine' } }));
+  claudeSetup.enable({ dashboardUrl: DASH, token: 'cct_abc', sendPromptText: false }, foreign);
+  assert.equal(read(foreign + '.bak').env.OTEL_EXPORTER_OTLP_HEADERS, 'x-key=mine', 'the person\'s own collector settings are backed up untouched');
+});
+
 test('setPromptText follows the setting; disable removes only our keys', () => {
   const file = tmpFile(JSON.stringify(EXISTING));
   claudeSetup.enable({ dashboardUrl: DASH, token: 'cct_abc', sendPromptText: true }, file);

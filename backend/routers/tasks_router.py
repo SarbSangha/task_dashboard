@@ -4,22 +4,27 @@ import concurrent.futures
 import json
 
 from fastapi import HTTPException, Depends, Query, Cookie, Header, Request, WebSocket, WebSocketDisconnect
+from utils.file_access import verify_attachments  # round 9 (SEC-B1-04)
 from starlette.concurrency import run_in_threadpool
-from sqlalchemy.orm import Session, aliased, joinedload, selectinload, load_only
+from sqlalchemy.orm import defer, Session, aliased, joinedload, selectinload, load_only
 from sqlalchemy import or_, and_, func, case, inspect, cast, Text as SQLText
+from sqlalchemy import event as sa_event
 from sqlalchemy.exc import SQLAlchemyError
 from typing import Optional, List, Set, Dict
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from utils.url_safety import SafeLinksModel
 from datetime import datetime, timedelta, timezone
 import asyncio
+import time
 import hashlib
 import logging
 import os
 import re
 from time import perf_counter
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from database_config import get_operational_db, OperationalSessionLocal
+from state_machines.catalog import TASK as TASK_STATUS_MACHINE, TASK_STAGE as TASK_STAGE_STATUS_MACHINE
 from models_new import (
     Task,
     TaskStage,
@@ -42,7 +47,8 @@ from models_new import (
 )
 from auth import verify_session_token, get_request_session_token, resolve_session_user
 from task_helpers import TaskHelpers
-from utils.cache import cache_response, invalidate_pattern
+from utils.cache import cache_response, invalidate_pattern, invalidate_patterns
+from utils.url_safety import has_script_scheme, strip_script_url
 from utils.datetime_utils import normalize_deadline_to_utc_naive, normalize_to_utc_naive, serialize_utc_datetime
 from utils.edge_cache import queue_edge_cache_purge
 from utils.generation_gate import resolve_generation_gate_tool
@@ -50,6 +56,31 @@ from utils.notification_bus import notification_bus
 from utils.task_gate import get_active_tasks_for_user
 from services.role_service import user_role_names
 from routers.it_tools_router import _resolve_usage_event_actor
+from utils.session_user import get_optional_session_user
+import functools
+import anyio
+
+
+def _await_from_thread(async_fn, *args, **kwargs):
+    """Run an async helper (the Redis cache invalidations) from a plain `def`
+    route. Those routes run in FastAPI's worker threads, so their blocking
+    SQLAlchemy work no longer freezes the event loop (BUG-003): 20 handlers
+    were `async def` doing synchronous DB calls on the loop, and while one
+    waited for a pooled connection no other request in the worker could run -
+    the likely cause of the pool-exhaustion incidents."""
+    call = functools.partial(async_fn, *args, **kwargs)
+    try:
+        return anyio.from_thread.run(call)
+    except RuntimeError:
+        # Not inside an AnyIO worker thread: the handler was called directly
+        # (a script or test), not through FastAPI. Run the coroutine here, or
+        # schedule it if this thread already runs an event loop (best-effort
+        # cache invalidation must never block or fail the write).
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(call())
+        return loop.create_task(call())
 
 try:
     from pywebpush import webpush, WebPushException
@@ -82,23 +113,20 @@ EDGE_TASK_CACHE_PATTERNS = (
 
 
 async def invalidate_task_lane_b_cache(*, include_assets: bool = True):
-    await invalidate_pattern(TASK_ALL_CACHE_PATTERN)
-    await invalidate_pattern(TASK_UNREAD_CACHE_PATTERN)
-    await invalidate_pattern(TASK_INBOX_CACHE_PATTERN)
-    await invalidate_pattern(TASK_OUTBOX_CACHE_PATTERN)
-    await invalidate_pattern(TASK_NOTIFICATIONS_CACHE_PATTERN)
-    await invalidate_pattern(TASK_OUTBOX_UNREAD_CACHE_PATTERN)
+    # Round 11 (REL-R11-A-02): one pipelined round trip instead of up to 9 serial INCRs.
+    patterns = [TASK_ALL_CACHE_PATTERN, TASK_UNREAD_CACHE_PATTERN, TASK_INBOX_CACHE_PATTERN,
+                TASK_OUTBOX_CACHE_PATTERN, TASK_NOTIFICATIONS_CACHE_PATTERN, TASK_OUTBOX_UNREAD_CACHE_PATTERN]
     edge_patterns = list(EDGE_TASK_CACHE_PATTERNS)
     if include_assets:
-        await invalidate_pattern(TASK_ASSETS_CACHE_PATTERN)
-        await invalidate_pattern(TASK_ASSETS_DIRECTORY_GROUPS_CACHE_PATTERN)
-        await invalidate_pattern(TASK_ASSETS_DIRECTORY_FILES_CACHE_PATTERN)
+        patterns += [TASK_ASSETS_CACHE_PATTERN, TASK_ASSETS_DIRECTORY_GROUPS_CACHE_PATTERN,
+                     TASK_ASSETS_DIRECTORY_FILES_CACHE_PATTERN]
     else:
         edge_patterns = [
             pattern
             for pattern in edge_patterns
             if pattern not in {"tasks_assets:", "tasks_assets_directory_groups:", "tasks_assets_directory_files:"}
         ]
+    await invalidate_patterns(*patterns)
     queue_edge_cache_purge(edge_patterns)
 
 
@@ -106,17 +134,43 @@ def _inbox_profile_logging_enabled() -> bool:
     return (os.getenv("INBOX_PROFILE_LOGGING") or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _ws_int_env(name: str, default: int, minimum: int) -> int:
+    try:
+        return max(minimum, int((os.getenv(name) or "").strip() or default))
+    except ValueError:
+        return default
+
+
 class NotificationHub:
     def __init__(self):
-        self.connections: dict[int, set[WebSocket]] = {}
+        self.connections: dict[int, dict] = {}  # user_id -> {websocket: None}, insertion-ordered
 
-    async def connect(self, user_id: int, websocket: WebSocket, subprotocol: Optional[str] = None):
+    async def connect(self, user_id: int, websocket: WebSocket, subprotocol: Optional[str] = None) -> bool:
+        """Round 9 (SEC-B2-08): bounded. Per user at most NOTIFICATION_WS_MAX_PER_USER
+        sockets (default 20 - plenty of tabs); a new one closes that user's OLDEST,
+        so a real new tab always works while one user can't open thousands. Per
+        worker at most NOTIFICATION_WS_MAX_TOTAL (default 5000) -> refused (1013).
+        Returns False when refused."""
+        if self.connection_count() >= _ws_int_env("NOTIFICATION_WS_MAX_TOTAL", 5000, 100):
+            await websocket.accept(subprotocol=subprotocol)
+            await websocket.close(code=1013)
+            return False
         await websocket.accept(subprotocol=subprotocol)
-        self.connections.setdefault(user_id, set()).add(websocket)
+        sockets = self.connections.setdefault(user_id, {})
+        sockets[websocket] = None  # dict keeps insertion order: oldest first
+        limit = _ws_int_env("NOTIFICATION_WS_MAX_PER_USER", 20, 1)
+        while len(sockets) > limit:
+            oldest = next(iter(sockets))
+            sockets.pop(oldest, None)
+            try:
+                await oldest.close(code=4409)  # replaced by a newer tab
+            except Exception:  # noqa: BLE001 - already gone
+                pass
+        return True
 
     def disconnect(self, user_id: int, websocket: WebSocket):
         if user_id in self.connections:
-            self.connections[user_id].discard(websocket)
+            self.connections[user_id].pop(websocket, None)
             if not self.connections[user_id]:
                 self.connections.pop(user_id, None)
 
@@ -126,16 +180,26 @@ class NotificationHub:
         One stalled socket (a laptop that went to sleep mid-connection) used to
         hold up the user's other tabs and everything queued behind it.
         """
-        sockets = list(self.connections.get(user_id, set()))
+        sockets = list(self.connections.get(user_id, {}))
         if not sockets:
+            return 0
+        # Round 11 (BUG-R11-B2-03): serialised once, up front - a payload json can't encode is the
+        # caller's bug and must not detach every tab of the user.
+        try:
+            text = json.dumps(payload, default=str)
+        except (TypeError, ValueError):
+            logger.exception("notification payload for user %s could not be serialised", user_id)
             return 0
 
         async def _send(socket: WebSocket) -> bool:
             try:
-                await asyncio.wait_for(socket.send_json(payload), timeout=timeout_seconds)
+                await asyncio.wait_for(socket.send_text(text), timeout=timeout_seconds)
                 return True
             except Exception:
                 self.disconnect(user_id, socket)
+                # Round 11 (BUG-R11-B2-03): also CLOSE it. Detached but open, the socket kept
+                # answering ping/pong, so the tab never reconnected and silently got no events.
+                self._close_later(socket)
                 return False
 
         results = await asyncio.gather(*[_send(socket) for socket in sockets])
@@ -143,6 +207,19 @@ class NotificationHub:
 
     def connection_count(self) -> int:
         return sum(len(sockets) for sockets in self.connections.values())
+
+    _closing: set = set()
+
+    def _close_later(self, socket: WebSocket) -> None:
+        async def _close():
+            try:
+                await asyncio.wait_for(socket.close(code=1011), timeout=3)
+            except Exception:  # noqa: BLE001 - already gone; the receive loop ends either way
+                pass
+
+        task = asyncio.get_running_loop().create_task(_close())
+        self._closing.add(task)                      # keep a reference until it finishes
+        task.add_done_callback(self._closing.discard)
 
 
 notification_hub = NotificationHub()
@@ -244,6 +321,43 @@ class NotificationDispatcher:
             logger.exception("Notification bus publish failed for user_id=%s", user_id)
         return self._enqueue_local(user_id, payload, send_web_push=True)
 
+    def enqueue_many(self, items) -> None:
+        """Round 9 (PERF-B2-03): the after_commit fan-out (one event per participant)
+        used to enqueue one by one, each waiting up to 5 s for the event loop - before
+        the session even released its connection. Bus copies go out as before; the
+        local puts are handed to the loop in ONE call, not waited on (drops are still
+        counted in self.dropped)."""
+        items = [(int(user_id), payload) for user_id, payload in items]
+        if not items:
+            return
+        # Round 10 (REL-B2-09): batched - the recipients of one event share datagrams.
+        try:
+            notification_bus.publish_many(items)
+        except Exception:
+            logger.exception("Notification bus publish failed for %s recipients", len(items))
+        self.start()
+        try:
+            asyncio.get_running_loop()
+            on_loop = True
+        except RuntimeError:
+            on_loop = False
+        if on_loop:
+            for user_id, payload in items:
+                self._put_nowait(user_id, payload, send_web_push=True)
+            return
+        if self._loop is None:
+            self.dropped += len(items)
+            return
+
+        def _put_all() -> None:
+            for user_id, payload in items:
+                self._put_nowait(user_id, payload, send_web_push=True)
+
+        try:
+            self._loop.call_soon_threadsafe(_put_all)
+        except RuntimeError:
+            self.dropped += len(items)
+
     async def deliver_from_peer(self, user_id: int, payload: dict) -> None:
         """Notification bus callback: a peer worker accepted this event."""
         self.start()
@@ -304,6 +418,19 @@ class NotificationDispatcher:
                 self._schedule_web_push(user_id, payload)
 
     def _schedule_web_push(self, user_id: int, payload: dict) -> None:
+        # Round 11 (BUG-R11-B2-01): no task at all when push is off, or for a user with no active
+        # subscription - a 300-member group used to start 300 push tasks (each with its own DB
+        # lookup) per message, and the second message overflowed WEB_PUSH_MAX_PENDING.
+        if not web_push_enabled() or not _push_subscribers.may_have(user_id):
+            return
+        # REL-008: bounded backlog. Each event used to start a task with no
+        # limit, so a slow push service let them pile up in memory. Past the
+        # cap new pushes are dropped (and counted); the in-app socket event and
+        # the stored notification still arrive.
+        if len(self._web_push_tasks) >= _web_push_max_pending():
+            self.web_push_dropped = getattr(self, "web_push_dropped", 0) + 1
+            return
+
         # Off the queue: a slow push service must not delay the next socket event.
         async def _run() -> None:
             async with self._web_push_slots:
@@ -320,6 +447,8 @@ class NotificationDispatcher:
     def status(self) -> dict:
         running_workers = [worker for worker in self._workers if not worker.done()]
         return {
+            "webPushPending": len(self._web_push_tasks),
+            "webPushDropped": getattr(self, "web_push_dropped", 0),
             "queued": self.queue.qsize(),
             "maxQueueSize": self.queue.maxsize,
             "workerCount": self.worker_count,
@@ -353,12 +482,13 @@ def _extract_websocket_session_token(websocket: WebSocket) -> tuple[Optional[str
         if protocol.startswith("rmw-token."):
             return protocol.removeprefix("rmw-token.").strip() or None, "rmw-session"
 
-    return (
-        websocket.cookies.get("session_id")
-        or websocket.query_params.get("session_token")
-        or websocket.query_params.get("session_id"),
-        None,
-    )
+    # No cookie or query-string fallback (SEC-013). The session cookie is
+    # SameSite=None, so a browser attaches it even when ANOTHER website opens
+    # this socket - that site could then read the user's live DMs and task
+    # events. A page can only send the rmw-token subprotocol if it already
+    # holds the token (the dashboard and the extension both do). Query-string
+    # tokens also ended up in access logs.
+    return None, None
 
 WEB_PUSH_PUBLIC_KEY_ENV = "WEB_PUSH_PUBLIC_KEY"
 WEB_PUSH_PRIVATE_KEY_ENV = "WEB_PUSH_PRIVATE_KEY"
@@ -508,6 +638,10 @@ def _push_failure_reason(exc: Exception) -> tuple[Optional[int], str]:
 def _send_single_web_push(endpoint: str, p256dh: str, auth: str, payload_json: str) -> tuple[bool, Optional[int], str]:
     if not web_push_enabled():
         return False, None, "web push is not configured"
+    # Round 9 (SEC-B2-06): re-check at send time - rows stored before the stricter
+    # check are refused here, and 410 makes the caller delete them.
+    if not _is_allowed_push_endpoint(endpoint):
+        return False, 410, "not a browser push service endpoint"
 
     try:
         webpush(
@@ -536,9 +670,18 @@ def _send_single_web_push(endpoint: str, p256dh: str, auth: str, payload_json: s
         return False, None, (str(exc).strip() or "web push failed")[:500]
 
 
+def _web_push_max_subscriptions() -> int:
+    try:
+        return max(1, int(os.getenv("WEB_PUSH_MAX_SUBSCRIPTIONS_PER_USER") or 10))
+    except ValueError:
+        return 10
+
+
 def _load_web_push_targets(user_id: int) -> list:
     db = OperationalSessionLocal()
     try:
+        # Round 9 (PERF-B2-07): at most the newest N subscriptions per user - each
+        # one is a thread of the shared default executor during the fan-out.
         return [
             (row.id, row.endpoint, row.p256dh, row.auth)
             for row in db.query(WebPushSubscription)
@@ -546,6 +689,8 @@ def _load_web_push_targets(user_id: int) -> list:
                 WebPushSubscription.user_id == user_id,
                 WebPushSubscription.is_active == True,
             )
+            .order_by(WebPushSubscription.updated_at.desc(), WebPushSubscription.id.desc())
+            .limit(_web_push_max_subscriptions())
             .all()
         ]
     except Exception:
@@ -634,7 +779,7 @@ async def deliver_web_push_notifications(user_id: int, payload: dict) -> None:
     await run_in_threadpool(_record_web_push_outcomes, outcomes)
 
 
-class TaskCreate(BaseModel):
+class TaskCreate(SafeLinksModel):  # rejects javascript:/data: links (SEC-015)
     title: str = Field(..., min_length=1, max_length=200)
     description: Optional[str] = None
     projectName: Optional[str] = None
@@ -682,7 +827,7 @@ class TaskWorkflowCreatePayload(BaseModel):
     stages: List[TaskWorkflowStageCreatePayload] = Field(default_factory=list)
 
 
-class TaskUpdate(BaseModel):
+class TaskUpdate(SafeLinksModel):  # rejects javascript:/data: links (SEC-015)
     title: Optional[str] = None
     description: Optional[str] = None
     projectName: Optional[str] = None
@@ -706,7 +851,7 @@ class TaskUpdate(BaseModel):
     approvalMode: Optional[str] = None
 
 
-class TaskActionPayload(BaseModel):
+class TaskActionPayload(SafeLinksModel):  # rejects javascript:/data: links (SEC-015)
     comments: Optional[str] = None
     result_text: Optional[str] = None
     result_links: List[str] = Field(default_factory=list)
@@ -730,7 +875,7 @@ class TaskForwardPayload(BaseModel):
     comments: Optional[str] = None
 
 
-class TaskCommentPayload(BaseModel):
+class TaskCommentPayload(SafeLinksModel):  # rejects javascript:/data: links (SEC-015)
     comment: str = Field(default="")
     comment_type: str = Field(default="general")
     is_internal: bool = False
@@ -743,8 +888,112 @@ class WebPushSubscriptionKeysPayload(BaseModel):
     auth: str = Field(..., min_length=1)
 
 
+class _PushSubscribers:
+    """Round 11 (BUG-R11-B2-01): which users have an active web-push subscription, per worker -
+    one query at most every WEB_PUSH_SUBSCRIBERS_TTL seconds (default 60), refreshed off the
+    event loop. Until the first load finishes every user counts as a possible subscriber (no
+    push is ever skipped by mistake); a subscribe in this worker is added at once, one in the
+    other worker within the TTL."""
+
+    def __init__(self):
+        self.user_ids: Optional[set] = None
+        self.loaded_at = 0.0
+        self.refreshing = False
+
+    def _ttl(self) -> float:
+        try:
+            return max(5.0, float(os.getenv("WEB_PUSH_SUBSCRIBERS_TTL") or 60))
+        except ValueError:
+            return 60.0
+
+    def _load(self) -> set:
+        db = OperationalSessionLocal()
+        try:
+            return {uid for (uid,) in db.query(WebPushSubscription.user_id)
+                    .filter(WebPushSubscription.is_active == True).distinct()}  # noqa: E712
+        finally:
+            db.close()
+
+    def _refresh_soon(self) -> None:
+        if self.refreshing:
+            return
+        self.refreshing = True
+
+        async def _run():
+            try:
+                self.user_ids = await run_in_threadpool(self._load)
+                self.loaded_at = time.monotonic()
+            except Exception:  # noqa: BLE001 - keep the previous answer; retry on the next event
+                logger.exception("Web push subscriber list refresh failed")
+            finally:
+                self.refreshing = False
+
+        try:
+            asyncio.get_running_loop().create_task(_run())
+        except RuntimeError:
+            self.refreshing = False
+
+    def may_have(self, user_id: int) -> bool:
+        if self.user_ids is None or time.monotonic() - self.loaded_at > self._ttl():
+            self._refresh_soon()
+        return self.user_ids is None or int(user_id) in self.user_ids
+
+    def added(self, user_id: int) -> None:
+        if self.user_ids is not None:
+            self.user_ids.add(int(user_id))
+
+
+_push_subscribers = _PushSubscribers()
+
+
+def _web_push_max_pending() -> int:
+    try:
+        return max(10, int(os.getenv("WEB_PUSH_MAX_PENDING") or 500))
+    except ValueError:
+        return 500
+
+
+# SEC-055: browsers only hand out push endpoints on these services. Anything
+# else (an internal URL, a cloud-metadata address) made the server POST to it.
+_PUSH_SERVICE_HOST_SUFFIXES = (
+    "fcm.googleapis.com", "push.services.mozilla.com", "notify.windows.com",
+    "push.apple.com", "push.api.chromium.org",
+)
+
+
+def _is_allowed_push_endpoint(endpoint: str) -> bool:
+    """Round 9 (SEC-B2-06): urlparse and the HTTP stack (urllib3/requests, used by
+    pywebpush) disagree on odd URLs - "https://evil.com" + backslash +
+    "@fcm.googleapis.com/x" passed as fcm.googleapis.com but was SENT to evil.com. Real browser push
+    endpoints never carry user-info, backslashes, whitespace or control
+    characters, so those are refused, and both parsers must agree on the host."""
+    if not isinstance(endpoint, str) or len(endpoint) > 2048:
+        return False
+    if any(c in endpoint for c in "@\\") or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in endpoint):
+        return False
+    try:
+        parsed = urlparse(endpoint)
+        from urllib3.util import parse_url
+
+        sent_to = parse_url(endpoint)
+    except Exception:  # noqa: BLE001 - unparsable is not a push endpoint
+        return False
+    host = (parsed.hostname or "").lower()
+    if (sent_to.host or "").lower() != host or (sent_to.scheme or "").lower() != "https" or sent_to.auth:
+        return False
+    return parsed.scheme == "https" and any(host == s or host.endswith("." + s) for s in _PUSH_SERVICE_HOST_SUFFIXES)
+
+
 class WebPushSubscriptionPayload(BaseModel):
     endpoint: str = Field(..., min_length=1)
+
+    @field_validator("endpoint")
+    @classmethod
+    def _known_push_service(cls, value: str) -> str:
+        if not _is_allowed_push_endpoint(value):
+            raise ValueError("Not a browser push service endpoint")
+        return value
+
     expirationTime: Optional[float] = None
     keys: WebPushSubscriptionKeysPayload
 
@@ -767,7 +1016,7 @@ def _normalize_task_comment_attachments(items: List[dict]) -> List[dict]:
             "originalName": item.get("originalName") or item.get("filename") or item.get("name") or None,
             "relativePath": item.get("relativePath") or None,
             "path": item.get("path") or None,
-            "url": item.get("url") or None,
+            "url": strip_script_url(item.get("url")) or None,
             "mimetype": item.get("mimetype") or item.get("type") or None,
             "size": item.get("size") or None,
             "storage": item.get("storage") or None,
@@ -789,7 +1038,7 @@ class TaskIdGeneratePayload(BaseModel):
     date: Optional[str] = None
 
 
-class ResultEditPayload(BaseModel):
+class ResultEditPayload(SafeLinksModel):  # rejects javascript:/data: links (SEC-015)
     result_text: str = Field(default="")
     comments: Optional[str] = None
     result_links: List[str] = Field(default_factory=list)
@@ -851,8 +1100,35 @@ def payload_field_was_set(payload: BaseModel, field_name: str) -> bool:
     return field_name in fields_set
 
 
+def _raise_task_error(exc: Exception) -> None:
+    """MNT-004: task handlers turned EVERY exception into HTTP 400 with the raw
+    exception text (SQL, table and column names) - and a pool timeout into a
+    '400 bad request' the client never retried. Now: a unique-constraint
+    clash is a 409 with a fixed message, a ValueError keeps its message as a
+    400, and everything else (database, pool, unexpected) goes to main.py's
+    handlers (503 + Retry-After, or 500 with a reference code, details logged)."""
+    from sqlalchemy.exc import IntegrityError
+
+    if isinstance(exc, IntegrityError):
+        raise HTTPException(status_code=409, detail="This change conflicts with another one made at the same time. Refresh and try again.") from exc
+    if isinstance(exc, ValueError):
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    raise exc
+
+
+def _reject_script_links(links: List[str], strict: bool = True) -> List[str]:
+    # javascript:/data:/vbscript: links would run in the dashboard when
+    # clicked (SEC-015). Plain or scheme-less links ("www.site.com/x") are fine.
+    # strict=True (new input): refuse with 422. strict=False (links already
+    # stored on a task): drop them so an old bad link can't block an edit.
+    bad = [link for link in links if has_script_scheme(link)]
+    if bad and strict:
+        raise HTTPException(status_code=422, detail="Links must be web addresses (http:// or https://).")
+    return [link for link in links if link not in bad]
+
+
 def normalize_task_links(links: Optional[List[str]]) -> List[str]:
-    return [str(x).strip() for x in (links or []) if str(x).strip()]
+    return _reject_script_links([str(x).strip() for x in (links or []) if str(x).strip()])
 
 
 def normalize_task_attachments(attachments: Optional[List[dict]]) -> List[dict]:
@@ -862,7 +1138,7 @@ def normalize_task_attachments(attachments: Optional[List[dict]]) -> List[dict]:
             "originalName": item.get("originalName"),
             "relativePath": item.get("relativePath"),
             "path": item.get("path"),
-            "url": item.get("url"),
+            "url": strip_script_url(item.get("url")),
             "mimetype": item.get("mimetype"),
             "size": item.get("size"),
             "storage": item.get("storage"),
@@ -897,7 +1173,9 @@ def role_set(user: User) -> Set[str]:
         "normal employee": "employee",
     }
     for key, value in mapped.items():
-        if key in position:
+        # SEC-058: match whole words, not substrings - a position like
+        # "Methodology Lead" must not grant "hod".
+        if re.search(r"\b" + re.escape(key) + r"\b", position):
             roles.add(value)
 
     if not roles:
@@ -1515,6 +1793,11 @@ def _set_task_workflow_summary_meta(task: Task, current_stage: Optional[TaskStag
 def _sync_task_workflow_summary(task: Task, db: Session, *, now: Optional[datetime] = None) -> List[TaskStage]:
     now = now or datetime.utcnow()
     stages = _get_task_workflow_stages(task.id, db)
+    # BUG-017 (round 7): revoke/cancel/reject leave the stages ACTIVE, and this
+    # recomputes the status from the stages - it used to overwrite CANCELLED
+    # and reopen a revoked task. A cancelled or rejected task stays that way.
+    if task.status in (TaskStatus.CANCELLED, TaskStatus.REJECTED):
+        return stages
     meta = dict(task.metadata_json or {})
     final_pending = bool(meta.get(WORKFLOW_FINAL_PENDING_META_KEY))
 
@@ -1610,6 +1893,7 @@ def _set_stage_current_submission(
         .scalar()
         or 0
     )
+    verify_attachments(db, current_user, payload.result_attachments)  # round 9 (SEC-B1-04): only files you uploaded or can already open
     submission = TaskStageSubmission(
         stage_id=stage.id,
         version=latest_version + 1,
@@ -1746,18 +2030,24 @@ def _serialize_task_workflow_stages_for_edit(task: Task) -> List[dict]:
     ]
 
 
-def get_current_user_from_session(
-    session_id: Optional[str] = Cookie(None, alias="session_id"),
-    x_session_id: Optional[str] = Header(None, alias="X-Session-Id"),
-    db: Session = Depends(get_operational_db),
-):
-    resolved_session_id = get_request_session_token(session_id, x_session_id)
-    if not resolved_session_id:
-        return None
+# Shared dependency (utils/session_user.py): only a real auth failure means
+# "no user"; pool/Redis errors now reach the 503 handlers instead of
+# turning into 401s that log everyone out (CHK-001).
+get_current_user_from_session = get_optional_session_user
+
+def _status_filter(value: str) -> TaskStatus:
+    """Round 9 (BUG-B2-05): ?status= reached a validate_strings Enum column - a name
+    ('SUBMITTED'), 'all' or a typo raised a LookupError 500. Accept the value or the
+    name; anything else is a 400."""
+    raw = (value or "").strip()
     try:
-        return resolve_session_user(resolved_session_id, db, raise_on_missing=False)
-    except Exception:
-        return None
+        return TaskStatus(raw.lower())
+    except ValueError:
+        pass
+    try:
+        return TaskStatus[raw.upper()]
+    except KeyError:
+        raise HTTPException(status_code=400, detail=f"Unknown task status: {raw[:40]}")
 
 
 def require_rmw_data_access(
@@ -1845,7 +2135,8 @@ def create_notification(
         actor_desc = f"{actor.name} ({', '.join(sorted(role_set(actor)))}, {actor.department or 'N/A'})"
         meta.setdefault("actorDescription", actor_desc)
 
-    notification_dispatcher.enqueue(
+    _enqueue_after_commit(
+        db,
         user_id,
         {
             "eventType": event_type,
@@ -1857,6 +2148,34 @@ def create_notification(
             "metadata": meta,
         },
     )
+
+
+_PENDING_REALTIME_KEY = "rmw_pending_realtime"
+
+
+def _enqueue_after_commit(db: Session, user_id: int, payload: dict) -> None:
+    """BUG-018: realtime pushes went out BEFORE the transaction committed, so a
+    request that then failed and rolled back had already told people about a
+    task change that never happened. Buffer them on the session and send them
+    only once the commit succeeds; a rollback drops them."""
+    pending = db.info.setdefault(_PENDING_REALTIME_KEY, [])
+    pending.append((user_id, payload))
+    if not db.info.get("rmw_realtime_hooked"):
+        db.info["rmw_realtime_hooked"] = True
+        sa_event.listen(db, "after_commit", _send_pending_realtime)
+        sa_event.listen(db, "after_rollback", _drop_pending_realtime)
+
+
+def _send_pending_realtime(session) -> None:
+    pending = session.info.pop(_PENDING_REALTIME_KEY, [])
+    try:
+        notification_dispatcher.enqueue_many(pending)  # round 9 (PERF-B2-03): one hand-off, no per-item wait
+    except Exception as exc:  # noqa: BLE001 - a push must never fail the request
+        print(f"Realtime notification enqueue failed: {exc}")
+
+
+def _drop_pending_realtime(session) -> None:
+    session.info.pop(_PENDING_REALTIME_KEY, None)
 
 
 def post_system_comment(db: Session, task: Task, user_id: int, comment: str, comment_type: str):
@@ -1873,11 +2192,32 @@ def post_system_comment(db: Session, task: Task, user_id: int, comment: str, com
 
 
 def mark_seen(db: Session, task_id: int, user_id: int):
-    seen = db.query(TaskView).filter(TaskView.task_id == task_id, TaskView.user_id == user_id).first()
-    if seen:
-        seen.seen_at = datetime.utcnow()
+    # Round 9 (BUG-B2-06): task_views has no unique (task_id, user_id) - two first
+    # opens at once (mark-seen + comments) both inserted. Fold any duplicates here;
+    # readers show each person once (_dedupe_views).
+    rows = (
+        db.query(TaskView)
+        .filter(TaskView.task_id == task_id, TaskView.user_id == user_id)
+        .order_by(TaskView.id.asc())
+        .all()
+    )
+    if rows:
+        rows[0].seen_at = datetime.utcnow()
+        for extra in rows[1:]:
+            db.delete(extra)
     else:
         db.add(TaskView(task_id=task_id, user_id=user_id, seen_at=datetime.utcnow()))
+
+
+def _dedupe_views(rows):
+    """One (view, user) per (task, person): the latest view wins."""
+    latest = {}
+    for view, user in rows:
+        key = (view.task_id, view.user_id)
+        kept = latest.get(key)
+        if kept is None or (view.seen_at or datetime.min) > (kept[0].seen_at or datetime.min):
+            latest[key] = (view, user)
+    return list(latest.values())
 
 
 def user_is_participant(task_id: int, user_id: int, role: Optional[ParticipantRole], db: Session) -> bool:
@@ -1889,6 +2229,20 @@ def user_is_participant(task_id: int, user_id: int, role: Optional[ParticipantRo
     if role is not None:
         q = q.filter(TaskParticipant.role == role)
     return q.first() is not None
+
+
+def hod_spoc_in_scope(user: User, task: Task, db: Session) -> bool:
+    """Round 9 product rule (user decision 2026-11-29; SEC-B2-01, BUG-B2-12): an
+    HOD/SPOC may edit workflow stages and forward only tasks of their OWN
+    department (sent to it or coming from it) or tasks they take part in.
+    Approving tasks of every department (SEC-034) stays as accepted."""
+    department = (getattr(user, "department", None) or "").strip().lower()
+    if department and department in {
+        (task.to_department or "").strip().lower(),
+        (task.from_department or "").strip().lower(),
+    }:
+        return True
+    return user_is_participant(task.id, user.id, None, db)
 
 
 def ensure_participant(db: Session, task_id: int, user_id: int, role: ParticipantRole):
@@ -1947,6 +2301,12 @@ TASK_DETAIL_EDITABLE_STATUSES = {
 
 
 TASK_TERMINAL_STATUSES = {TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.REJECTED}
+
+
+def _ensure_task_not_terminal(task: Task) -> None:
+    """BUG-017 (round 7): no stage work on a completed, cancelled or rejected task."""
+    if task.status in TASK_TERMINAL_STATUSES:
+        raise HTTPException(status_code=400, detail="This task is closed; its workflow stages can't be changed.")
 TASK_HOLD_META_KEY = "hold"
 TASK_SUBMISSION_MODE_META_KEY = "submissionMode"
 TASK_WORKER_SUBMISSIONS_META_KEY = "workerSubmissions"
@@ -1999,9 +2359,22 @@ def _effective_required_approver_ids(task: Task) -> Set[int]:
     create_task's auto-add). That's a storage detail, not an exemption from
     a requirement the creator turned on themselves. Used by both
     approve_task (to gate completion) and task serialization (to show
-    progress) so the two can never disagree."""
+    progress) so the two can never disagree.
+
+    Exception: a creator who is themselves an active assignee (a
+    self-assigned task) has no vote path at all - can_approve's
+    self_review_delegated rule refuses them because sign-off was
+    delegated to the named approver(s). Requiring their vote anyway
+    would deadlock the task at SUBMITTED forever, so the creator is
+    only folded in when they are not the task's own worker (mirroring
+    create_task's storage rule, which likewise only auto-adds the
+    creator as an approver when they are not an assignee)."""
     designated = set(_task_approver_ids(task))
-    if _get_task_approval_mode(task) == "all" and designated:
+    if (
+        _get_task_approval_mode(task) == "all"
+        and designated
+        and not _is_active_assignee(task, task.creator_id)
+    ):
         designated = designated | {task.creator_id}
     return designated
 
@@ -2028,8 +2401,8 @@ def _clear_task_approval_votes(task: Task) -> None:
         task.metadata_json = meta
 
 
-def _normalize_result_links(items: Optional[List[str]]) -> List[str]:
-    return [str(x).strip() for x in (items or []) if str(x).strip()]
+def _normalize_result_links(items: Optional[List[str]], strict: bool = True) -> List[str]:
+    return _reject_script_links([str(x).strip() for x in (items or []) if str(x).strip()], strict=strict)
 
 
 def _normalize_result_attachments(items: Optional[List[dict]]) -> List[dict]:
@@ -2043,7 +2416,7 @@ def _normalize_result_attachments(items: Optional[List[dict]]) -> List[dict]:
                 "originalName": item.get("originalName"),
                 "relativePath": item.get("relativePath"),
                 "path": item.get("path"),
-                "url": item.get("url"),
+                "url": strip_script_url(item.get("url")),
                 "mimetype": item.get("mimetype"),
                 "size": item.get("size"),
                 "storage": item.get("storage"),
@@ -2379,6 +2752,9 @@ def compute_available_actions(
         ):
             actions.extend(["approve", "need_improvement"])
 
+        if _can_withdraw_improvement(task, user):
+            actions.append("withdraw_improvement")
+
         if can_revoke_task(user, task):
             actions.append("revoke_task")
         if can_edit_task_details(user, task):
@@ -2408,6 +2784,8 @@ def compute_available_actions(
         actions.append("hold_task")
 
     if not is_held and has_any_role(user, {"hod", "super_admin"}):
+        # Round 9: same rule as forward_task - an HOD only forwards own-department tasks.
+        may_forward_here = has_any_role(user, {"super_admin"}) or hod_spoc_in_scope(user, task, db)
         if task.status in {TaskStatus.SUBMITTED, TaskStatus.UNDER_REVIEW}:
             # Gated through can_approve so an HOD/super_admin who is also
             # this task's assignee - and so would be signing off on their
@@ -2416,8 +2794,9 @@ def compute_available_actions(
             # self_review_delegated check).
             if can_approve(user, task):
                 actions.extend(["approve", "need_improvement"])
-            actions.append("forward")
-        elif task.status == TaskStatus.APPROVED:
+            if may_forward_here:
+                actions.append("forward")
+        elif task.status == TaskStatus.APPROVED and may_forward_here:
             actions.append("forward")
         if can_assign(user, task):
             actions.append("assign")
@@ -2458,6 +2837,11 @@ def compute_available_actions(
             actions.append("edit_submit")
         if task.status == TaskStatus.NEED_IMPROVEMENT:
             actions.append("edit_result")
+
+    # Only the reviewer who asked for the improvement, and only while the
+    # employee hasn't acted on it yet (see _improvement_withdrawal_block_reason).
+    if _can_withdraw_improvement(task, user):
+        actions.append("withdraw_improvement")
 
     if is_creator:
         if can_revoke_task(user, task):
@@ -2703,7 +3087,7 @@ def build_task_serialization_context(
         creators.update(
             {
                 user.id: user
-                for user in db.query(User)
+                for user in db.query(User).options(defer(User.avatar))
                 .options(load_only(User.id, User.name, User.department))
                 .filter(User.id.in_(creator_ids))
                 .all()
@@ -2785,7 +3169,7 @@ def build_task_serialization_context(
     missing_user_ids = [user_id for user_id in forward_user_ids if user_id not in user_lookup]
     if include_forward_history and missing_user_ids:
         for user in (
-            db.query(User)
+            db.query(User).options(defer(User.avatar))
             .options(load_only(User.id, User.name, User.department))
             .filter(User.id.in_(missing_user_ids))
             .all()
@@ -2795,7 +3179,7 @@ def build_task_serialization_context(
     seen_by_rows = []
     if include_seen_by:
         try:
-            seen_by_rows = (
+            seen_by_rows = _dedupe_views(
                 db.query(TaskView, User)
                 .join(User, User.id == TaskView.user_id)
                 .filter(TaskView.task_id.in_(task_ids))
@@ -3022,7 +3406,7 @@ def serialize_task_with_context(
     seen_by_rows = seen_by_by_task.get(task.id, []) if has_context else None
     if not has_context:
         try:
-            seen_by_rows = (
+            seen_by_rows = _dedupe_views(
                 db.query(TaskView, User)
                 .join(User, User.id == TaskView.user_id)
                 .filter(TaskView.task_id == task.id)
@@ -3413,6 +3797,27 @@ def _unpack_task_asset_row(row) -> tuple[Task, Optional[dict], Optional[dict]]:
     return task, creator, submitter
 
 
+def _task_row_batches(base_query, start: int, size: int):
+    """Round 11 (PERF-R11-B2-06s): the Databank rows of ONE streamed query (server-side cursor),
+    handed out in batches. Each page used to be its own SELECT DISTINCT ... ORDER BY ... OFFSET n,
+    so a scan of N tasks ran ~N/40 full sorts (quadratic) while holding a pool connection."""
+    query = base_query.offset(start) if start else base_query
+    result = iter(query.yield_per(size))
+    batch = []
+    try:
+        for row in result:
+            batch.append(row)
+            if len(batch) >= size:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
+    finally:
+        close = getattr(result, "close", None)
+        if close is not None:
+            close()
+
+
 def _iter_matching_task_assets(
     base_query,
     *,
@@ -3425,10 +3830,7 @@ def _iter_matching_task_assets(
     chunk_size: int = 200,
 ):
     task_offset = 0
-    while True:
-        rows = base_query.offset(task_offset).limit(chunk_size).all()
-        if not rows:
-            break
+    for rows in _task_row_batches(base_query, task_offset, chunk_size):  # round 11 (PERF-R11-B2-06s)
 
         task_offset += len(rows)
         for row in rows:
@@ -3730,10 +4132,7 @@ def _list_assets_from_tasks(
         task_offset = max(int(cursor_payload.get("taskOffset") or 0), 0)
         resume_asset_index = max(int(cursor_payload.get("assetIndex") or 0), 0)
 
-        while True:
-            rows = base_query.offset(task_offset).limit(chunk_size).all()
-            if not rows:
-                break
+        for rows in _task_row_batches(base_query, task_offset, chunk_size):  # round 11 (PERF-R11-B2-06s)
 
             for row_index, row in enumerate(rows):
                 task, creator_user_id, creator_user_name, creator_user_department, submitter_user_id, submitter_user_name, submitter_user_department = row
@@ -3779,10 +4178,7 @@ def _list_assets_from_tasks(
     else:
         task_offset = 0
 
-        while True:
-            rows = base_query.offset(task_offset).limit(chunk_size).all()
-            if not rows:
-                break
+        for rows in _task_row_batches(base_query, task_offset, chunk_size):  # round 11 (PERF-R11-B2-06s)
 
             batch_start_offset = task_offset
             task_offset += len(rows)
@@ -3855,10 +4251,7 @@ def _count_matching_task_assets(
     task_offset = 0
     chunk_size = 200
 
-    while True:
-        rows = base_query.offset(task_offset).limit(chunk_size).all()
-        if not rows:
-            break
+    for rows in _task_row_batches(base_query, task_offset, chunk_size):  # round 11 (PERF-R11-B2-06s)
 
         task_offset += len(rows)
         for row in rows:
@@ -3979,13 +4372,14 @@ def generate_task_id(
     }
 
 
-async def create_task(
+def create_task(
     task_data: TaskCreate,
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(get_current_user_from_session),
 ):
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    verify_attachments(db, current_user, task_data.attachments)  # round 9 (SEC-B1-04): only files you uploaded or can already open
 
     try:
         now = datetime.utcnow()
@@ -4048,7 +4442,7 @@ async def create_task(
         non_workflow_assignee_users_by_id = {}
         if not workflow_config and initial_assignee_ids:
             non_workflow_assignee_users = (
-                db.query(User)
+                db.query(User).options(defer(User.avatar))
                 .filter(User.id.in_(initial_assignee_ids), User.is_active == True)
                 .all()
             )
@@ -4071,7 +4465,7 @@ async def create_task(
         if initial_approver_ids:
             approver_users_by_id = {
                 user.id: user
-                for user in db.query(User).filter(User.id.in_(initial_approver_ids), User.is_active == True).all()
+                for user in db.query(User).options(defer(User.avatar)).filter(User.id.in_(initial_approver_ids), User.is_active == True).all()
             }
             missing_approver_ids = sorted(set(initial_approver_ids) - set(approver_users_by_id))
             if missing_approver_ids:
@@ -4194,7 +4588,7 @@ async def create_task(
 
         if workflow_config:
             assignee_users = (
-                db.query(User)
+                db.query(User).options(defer(User.avatar))
                 .filter(User.id.in_(workflow_stage_assignee_ids), User.is_active == True)
                 .all()
             ) if workflow_stage_assignee_ids else []
@@ -4334,14 +4728,28 @@ async def create_task(
             "Workflow task created" if workflow_config else "Task created",
         )
 
+        # BUG-028 (round 7): read these BEFORE commit. commit()/refresh() expire
+        # the object, so reading new_task.id in the except below reloaded it -
+        # and when the database was the thing failing, that raised again and a
+        # saved task came back as an error (the user retried -> duplicate).
+        db.flush()
+        saved_summary = {"id": new_task.id, "taskNumber": new_task.task_number, "title": new_task.title}
         db.commit()
-        await invalidate_task_lane_b_cache()
-        db.refresh(new_task)
+        # BUG-028: the task is saved from here on. A failure in the follow-up
+        # work (cache, refresh, serializing) used to come back as an error, so
+        # the user retried and created the task twice. Report the saved task.
+        try:
+            _await_from_thread(invalidate_task_lane_b_cache)
+            db.refresh(new_task)
+            data = serialize_task(new_task, db, current_user)
+        except Exception as post_exc:  # noqa: BLE001
+            print(f"create_task: task {saved_summary['id']} saved, follow-up step failed: {post_exc!r}")
+            data = dict(saved_summary)
 
         return {
             "success": True,
             "message": "Task created successfully",
-            "data": serialize_task(new_task, db, current_user),
+            "data": data,
         }
 
     except HTTPException:
@@ -4349,7 +4757,7 @@ async def create_task(
         raise
     except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=400, detail=str(exc))
+        _raise_task_error(exc)
 
 
 def _get_current_workflow_stage(task: Task, db: Session) -> Optional[TaskStage]:
@@ -4734,6 +5142,22 @@ def _request_workflow_stage_improvement(
     if stage.status not in allowed_statuses:
         raise HTTPException(status_code=400, detail="This workflow stage cannot be sent back for revision")
 
+    # Saved BEFORE the stage changes, so the reviewer can withdraw this
+    # request (withdraw_improvement_request) and put the stage back.
+    task_meta[TASK_IMPROVEMENT_REQUEST_META_KEY] = {
+        **_improvement_request_base(current_user, payload, IMPROVEMENT_REQUEST_KIND_WORKFLOW_STAGE),
+        "stageId": stage.id,
+        "stageStatus": stage.status,
+        "revisionNotes": stage.revision_notes,
+        "finalPending": bool(task_meta.get(WORKFLOW_FINAL_PENDING_META_KEY)),
+        "approverApprovals": {
+            str(assignee.id): assignee.approved_at.isoformat()
+            for assignee in (stage.assignees or [])
+            if assignee.role == WORKFLOW_APPROVER_ROLE and assignee.approved_at is not None
+        },
+        "fingerprint": _stage_improvement_fingerprint(stage, db),
+    }
+
     stage.status = TaskStageStatus.REVISION_REQUESTED.value
     stage.revision_notes = payload.comments
     stage.updated_at = now
@@ -4804,6 +5228,7 @@ def _start_workflow_stage(
     current_user: User,
 ) -> dict:
     ensure_task_not_held(task)
+    _ensure_task_not_terminal(task)
     now = datetime.utcnow()
     stage = _get_current_workflow_stage(task, db)
     if not stage:
@@ -4816,6 +5241,8 @@ def _start_workflow_stage(
     if stage.status == TaskStageStatus.REVISION_REQUESTED.value:
         stage.status = TaskStageStatus.ACTIVE.value
         stage.revision_notes = None
+        # The rework has begun, so the revision request can no longer be withdrawn.
+        _clear_pending_improvement_request(task)
     if not stage.started_at:
         stage.started_at = now
     stage.updated_at = now
@@ -4896,7 +5323,7 @@ def get_task_workflow(
     }
 
 
-async def submit_task_stage(
+def submit_task_stage(
     task_id: int,
     stage_id: int,
     payload: TaskActionPayload,
@@ -4905,24 +5332,25 @@ async def submit_task_stage(
 ):
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    _ensure_task_not_terminal(task)
     if not _is_workflow_task(task):
         raise HTTPException(status_code=400, detail="This task does not use workflow stages")
     try:
         result = _submit_workflow_stage(task, payload, db, current_user, stage_id=stage_id)
-        await invalidate_task_lane_b_cache(include_assets=bool(payload.result_attachments))
+        _await_from_thread(invalidate_task_lane_b_cache, include_assets=bool(payload.result_attachments))
         return result
     except HTTPException:
         db.rollback()
         raise
     except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=400, detail=str(exc))
+        _raise_task_error(exc)
 
 
-async def approve_task_stage(
+def approve_task_stage(
     task_id: int,
     stage_id: int,
     payload: TaskActionPayload,
@@ -4931,9 +5359,10 @@ async def approve_task_stage(
 ):
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    _ensure_task_not_terminal(task)
     if not _is_workflow_task(task):
         raise HTTPException(status_code=400, detail="This task does not use workflow stages")
     stage_for_permission = _get_task_workflow_stage(stage_id, task.id, db)
@@ -4941,17 +5370,17 @@ async def approve_task_stage(
         raise HTTPException(status_code=403, detail="Permission denied")
     try:
         result = _approve_workflow_stage(task, payload, db, current_user, stage_id=stage_id)
-        await invalidate_task_lane_b_cache(include_assets=False)
+        _await_from_thread(invalidate_task_lane_b_cache, include_assets=False)
         return result
     except HTTPException:
         db.rollback()
         raise
     except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=400, detail=str(exc))
+        _raise_task_error(exc)
 
 
-async def request_stage_improvement(
+def request_stage_improvement(
     task_id: int,
     stage_id: int,
     payload: TaskActionPayload,
@@ -4960,27 +5389,32 @@ async def request_stage_improvement(
 ):
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    _ensure_task_not_terminal(task)
     if not _is_workflow_task(task):
         raise HTTPException(status_code=400, detail="This task does not use workflow stages")
     stage_for_permission = _get_task_workflow_stage(stage_id, task.id, db)
+    # Fix-check (round 9, SEC-B2-04): at the final-approval step the decision is
+    # creator/HOD/SPOC only - the last stage's approver can't send it back either.
+    if (task.metadata_json or {}).get(WORKFLOW_FINAL_PENDING_META_KEY):
+        stage_for_permission = None
     if not can_approve_stage(current_user, task, stage_for_permission):
         raise HTTPException(status_code=403, detail="Permission denied")
     try:
         result = _request_workflow_stage_improvement(task, payload, db, current_user, stage_id=stage_id)
-        await invalidate_task_lane_b_cache(include_assets=False)
+        _await_from_thread(invalidate_task_lane_b_cache, include_assets=False)
         return result
     except HTTPException:
         db.rollback()
         raise
     except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=400, detail=str(exc))
+        _raise_task_error(exc)
 
 
-async def update_task_stage(
+def update_task_stage(
     task_id: int,
     stage_id: int,
     payload: TaskStageUpdatePayload,
@@ -4989,13 +5423,23 @@ async def update_task_stage(
 ):
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    _ensure_task_not_terminal(task)
     if not _is_workflow_task(task):
         raise HTTPException(status_code=400, detail="This task does not use workflow stages")
-    if current_user.id != task.creator_id and not has_any_role(current_user, {"super_admin", "hod"}):
-        raise HTTPException(status_code=403, detail="Only the creator or admin can update workflow stages")
+    if not (
+        current_user.id == task.creator_id
+        or has_any_role(current_user, {"super_admin"})
+        or (has_any_role(current_user, {"hod"}) and hod_spoc_in_scope(current_user, task, db))
+    ):
+        raise HTTPException(status_code=403, detail="Only the creator, an admin or this department's HOD can update workflow stages")
+    # Fix-check (round 9, SEC-B2-01): stage edits respect the same states as other
+    # task edits - not while the task is on hold or its details are locked.
+    ensure_task_not_held(task)
+    if task.task_edit_locked and not has_any_role(current_user, {"super_admin"}):
+        raise HTTPException(status_code=400, detail="This task is locked for editing")
 
     stage = _get_task_workflow_stage(stage_id, task.id, db)
     if stage.status in {TaskStageStatus.SUBMITTED.value, TaskStageStatus.COMPLETED.value}:
@@ -5015,7 +5459,7 @@ async def update_task_stage(
                 raise HTTPException(status_code=400, detail="Stage must keep at least one assignee")
 
             assignee_users = (
-                db.query(User)
+                db.query(User).options(defer(User.avatar))
                 .filter(User.id.in_(normalized_user_ids), User.is_active == True)
                 .all()
             )
@@ -5052,7 +5496,7 @@ async def update_task_stage(
             normalized_approver_ids = sorted({user_id for user_id in (payload.approver_ids or []) if user_id})
             if normalized_approver_ids:
                 approver_users = (
-                    db.query(User)
+                    db.query(User).options(defer(User.avatar))
                     .filter(User.id.in_(normalized_approver_ids), User.is_active == True)
                     .all()
                 )
@@ -5100,7 +5544,7 @@ async def update_task_stage(
         db.flush()
         _sync_task_workflow_summary(task, db, now=datetime.utcnow())
         db.commit()
-        await invalidate_task_lane_b_cache(include_assets=False)
+        _await_from_thread(invalidate_task_lane_b_cache, include_assets=False)
 
         current_submission = (
             db.query(TaskStageSubmission)
@@ -5118,7 +5562,7 @@ async def update_task_stage(
         raise
     except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=400, detail=str(exc))
+        _raise_task_error(exc)
 
 
 def _parse_task_date_bound(value: Optional[str]) -> Optional[datetime]:
@@ -5225,8 +5669,8 @@ def get_inbox(
 
     if not include_read:
         tasks = tasks.filter(TaskParticipant.is_read == False)
-    if status:
-        tasks = tasks.filter(Task.status == status)
+    if status and status.strip().lower() != "all":
+        tasks = tasks.filter(Task.status == _status_filter(status))
     if q:
         like_q = f"%{q}%"
         tasks = tasks.filter(
@@ -5364,6 +5808,8 @@ def get_my_active_tasks_for_generation(
     extension_ticket: Optional[str] = Query(None),
     tool_slug: Optional[str] = Query(None),
     db: Session = Depends(get_operational_db),
+    x_usage_ticket: Optional[str] = Header(None, alias="X-Usage-Ticket"),
+    x_extension_ticket: Optional[str] = Header(None, alias="X-Extension-Ticket"),
 ):
     """Populates the mandatory pre-generation "select a task" picker (see
     browser-extension/tool-hub-autologin/content-freepik-task-modal.js and
@@ -5380,12 +5826,14 @@ def get_my_active_tasks_for_generation(
     if not tool:
         raise HTTPException(status_code=503, detail="Tool is not configured")
 
+    # LEAK-009 (round 10): tickets from headers first (kept out of access logs); the
+    # query form still works for extensions released before the change.
     current_user = _resolve_usage_event_actor(
         request=request,
         db=db,
         tool=tool,
-        usage_ticket=usage_ticket or "",
-        extension_ticket=extension_ticket or "",
+        usage_ticket=x_usage_ticket or usage_ticket or "",
+        extension_ticket=x_extension_ticket or extension_ticket or "",
     )
 
     tasks = get_active_tasks_for_user(db, current_user.id)
@@ -5473,8 +5921,8 @@ def get_all_user_tasks(
         .distinct()
     )
 
-    if status:
-        query = query.filter(Task.status == status)
+    if status and status.strip().lower() != "all":
+        query = query.filter(Task.status == _status_filter(status))
     if task_id:
         query = query.filter(Task.task_number.ilike(f"%{task_id}%"))
     if project_id:
@@ -5608,7 +6056,8 @@ def get_task_reference_suggestions(
 @cache_response(ttl=90, vary_by_user=False, namespace="tasks_assets")
 def get_task_assets(
     request: Request,
-    offset: int = Query(0, ge=0),
+    # Round 11 (PERF-R11-B2-06s): bounded - a huge offset walked the whole table per request.
+    offset: int = Query(0, ge=0, le=5000),
     limit: int = Query(60, ge=1, le=120),
     media_type: str = Query("all"),
     department: Optional[str] = Query(None),
@@ -5758,7 +6207,7 @@ def get_unread_count(
     return {"success": True, "unreadCount": unread_count}
 
 
-async def mark_task_seen(
+def mark_task_seen(
     task_id: int,
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(get_current_user_from_session),
@@ -5809,9 +6258,12 @@ async def mark_task_seen(
     )
 
     db.commit()
-    await invalidate_pattern(TASK_UNREAD_CACHE_PATTERN)
-    await invalidate_pattern(TASK_INBOX_CACHE_PATTERN)
-    queue_edge_cache_purge(("tasks_unread:", "tasks_inbox:"))
+    _await_from_thread(invalidate_pattern, TASK_UNREAD_CACHE_PATTERN)
+    _await_from_thread(invalidate_pattern, TASK_INBOX_CACHE_PATTERN)
+    # Round 11 (BUG-R11-B2-04): the task's notifications were just marked read - the bell too.
+    _await_from_thread(invalidate_pattern, TASK_NOTIFICATIONS_CACHE_PATTERN)
+    _await_from_thread(invalidate_pattern, TASK_OUTBOX_UNREAD_CACHE_PATTERN)
+    queue_edge_cache_purge(("tasks_unread:", "tasks_inbox:", "tasks_notifications:", "tasks_outbox_unread:"))
     return {"success": True, "taskId": task_id}
 
 
@@ -5823,7 +6275,8 @@ def get_forward_targets(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    users_query = db.query(User).filter(
+    # Round 11 (PERF-R11-B2-04): the forward dialog never shows photos - don't load every user's.
+    users_query = db.query(User).options(defer(User.avatar)).filter(
         User.is_active == True,
         User.id != current_user.id,
     )
@@ -5860,33 +6313,135 @@ def get_forward_targets(
     }
 
 
+NOTIFICATION_WS_KEEPALIVE_SECONDS = 25   # under any proxy idle timeout (nginx default 60 s)
+
+
+# BUG-024 (round 7): closing BEFORE accept() becomes an HTTP 403 handshake
+# failure in uvicorn, and the browser only ever sees close code 1006 - so the
+# client's "session refused" branch never ran and a logged-out tab reconnected
+# forever. Accept first, then close with an application code the client reads.
+WS_CLOSE_SESSION_REFUSED = 4401   # no / invalid / revoked session -> client checks and logs out
+WS_CLOSE_TRY_AGAIN_LATER = 1013   # server-side trouble (DB busy) -> client just reconnects later
+
+
+async def _refuse_websocket(websocket: WebSocket, code: int, subprotocol: Optional[str]) -> None:
+    try:
+        await websocket.accept(subprotocol=subprotocol)
+        await websocket.close(code=code)
+    except Exception:  # noqa: BLE001 - the client already went away
+        pass
+
+
+def _extract_websocket_ticket(websocket: WebSocket) -> Optional[str]:
+    """Round 10: a short-lived socket ticket (GET /api/tasks/ws/ticket) for a tab that
+    has no session token in storage - see auth.create_ws_ticket."""
+    for value in (websocket.headers.get("sec-websocket-protocol") or "").split(","):
+        value = value.strip()
+        if value.startswith("rmw-ticket."):
+            return value.removeprefix("rmw-ticket.").strip() or None
+    return None
+
+
+async def ws_ticket(
+    request: Request,
+    session_id: Optional[str] = Cookie(None, alias="session_id"),
+    x_session_id: Optional[str] = Header(None, alias="X-Session-Id"),
+):
+    """A 60 s ticket for the notifications socket, for the signed-in session (cookie or
+    header). Round 10: tabs without a stored token were refused on every reconnect.
+
+    No database work here (load check: 100 at once on the pooler queued for up to 26 s):
+    the session's signature, age and device are checked from the token itself, and the
+    socket checks logout / revoke / deactivation in the database when it connects.
+    async + no sync dependency: it never waits in the worker threadpool behind requests
+    that are waiting for a database connection."""
+    from auth import create_ws_ticket, create_session_fingerprint
+
+    session_token = get_request_session_token(session_id, x_session_id)
+    if not session_token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    # Round 11 (SEC-R11-B1-03): decoding the session reads Redis with the SYNC client (2 s
+    # timeouts, reconnect probe) - run it on a thread, never on the event loop. No database
+    # work is involved, so this never waits behind requests holding pool connections.
+    ticket = await run_in_threadpool(
+        create_ws_ticket, session_token, create_session_fingerprint(request.headers.get("user-agent"))
+    )
+    return {"success": True, "ticket": ticket, "expiresIn": 60}
+
+
 async def notifications_ws(websocket: WebSocket):
     session_id, selected_subprotocol = _extract_websocket_session_token(websocket)
-    if not session_id:
-        await websocket.close(code=1008)
+    ticket = None if session_id else _extract_websocket_ticket(websocket)
+    if ticket:
+        selected_subprotocol = "rmw-session"
+    if not session_id and not ticket:
+        await _refuse_websocket(websocket, WS_CLOSE_SESSION_REFUSED, selected_subprotocol)
         return
 
     # In the request threadpool: on the event loop, a lookup waiting on a full
     # connection pool would freeze every request in this worker.
-    def _verify_user_id() -> int:
+    def _verify_user_id(recheck: bool = False) -> int:
+        from auth import verify_ws_ticket
+
         db = OperationalSessionLocal()
         try:
-            return verify_session_token(session_id, db)
+            if session_id:
+                return verify_session_token(session_id, db)
+            # recheck: the ticket's 60 s limit is for connecting only (round 10).
+            return verify_ws_ticket(ticket, db, recheck=recheck)
         finally:
             db.close()
 
     try:
         user_id = await run_in_threadpool(_verify_user_id)
-    except Exception:
-        await websocket.close(code=1008)
+    except HTTPException as exc:
+        code = WS_CLOSE_SESSION_REFUSED if exc.status_code == 401 else WS_CLOSE_TRY_AGAIN_LATER
+        await _refuse_websocket(websocket, code, selected_subprotocol)
+        return
+    except Exception:  # noqa: BLE001 - pool timeout, DB down: not the user's fault
+        await _refuse_websocket(websocket, WS_CLOSE_TRY_AGAIN_LATER, selected_subprotocol)
         return
 
-    await notification_hub.connect(user_id, websocket, selected_subprotocol)
+    if not await notification_hub.connect(user_id, websocket, selected_subprotocol):
+        return
+
+    async def _keepalive():
+        # The server's own beat: a background browser tab only pings about
+        # once a minute (Chrome throttles its timers), which lets a 60 s proxy
+        # idle timeout (nginx's default) cut the socket - the live logs showed
+        # ~9 reconnects a minute from one office. "pong" is what browsers
+        # already ignore (and count as a sign of life).
+        recheck_every = _ws_int_env("NOTIFICATION_WS_RECHECK_SECONDS", 300, 30)
+        last_check = time.monotonic()
+        try:
+            while True:
+                await asyncio.sleep(NOTIFICATION_WS_KEEPALIVE_SECONDS)
+                await websocket.send_text("pong")
+                # Round 9 (SEC-B2-02): the session was only checked at connect, so
+                # after logout / revoke / deactivation an open socket kept getting
+                # DMs, group messages and task events. Re-check it periodically.
+                if time.monotonic() - last_check >= recheck_every:
+                    last_check = time.monotonic()
+                    try:
+                        await run_in_threadpool(_verify_user_id, True)
+                    except HTTPException as exc:
+                        if exc.status_code == 401:
+                            notification_hub.disconnect(user_id, websocket)
+                            await websocket.close(code=WS_CLOSE_SESSION_REFUSED)
+                            return
+                    except Exception:  # noqa: BLE001 - DB trouble: keep the socket, check next time
+                        pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - the socket closed; the receive loop ends too
+            return
+
+    keepalive = asyncio.create_task(_keepalive())
     try:
         while True:
             message = await websocket.receive_text()
-            # The browser pings every ~25 s and treats a missing pong as a dead
-            # connection (sleep, Wi-Fi switch, proxy idle timeout) so it can
+            # The browser pings every ~20 s and treats an unanswered ping as a
+            # dead connection (sleep, Wi-Fi switch, proxy idle timeout) so it can
             # reconnect instead of silently missing notifications.
             if message == "ping":
                 await websocket.send_text("pong")
@@ -5895,10 +6450,11 @@ async def notifications_ws(websocket: WebSocket):
     except Exception:
         logger.debug("Notification socket closed with an error for user_id=%s", user_id, exc_info=True)
     finally:
+        keepalive.cancel()
         notification_hub.disconnect(user_id, websocket)
 
 
-async def assign_task_members(
+def assign_task_members(
     task_id: int,
     payload: TaskAssignPayload,
     db: Session = Depends(get_operational_db),
@@ -5907,9 +6463,13 @@ async def assign_task_members(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    # BUG-017: a completed, cancelled or rejected task can't be reopened by
+    # assigning or forwarding it (that silently undid the terminal state).
+    if task.status in TASK_TERMINAL_STATUSES:
+        raise HTTPException(status_code=400, detail=f"This task is already {task.status.value} and can't be assigned.")
     ensure_task_not_held(task)
     if not can_assign(current_user, task):
         raise HTTPException(status_code=403, detail="Permission denied")
@@ -5945,7 +6505,7 @@ async def assign_task_members(
         raise HTTPException(status_code=400, detail="Select at least one assignee")
 
     assignee_users = (
-        db.query(User)
+        db.query(User).options(defer(User.avatar))
         .filter(User.id.in_(requested_assignee_ids), User.is_active == True)
         .all()
     )
@@ -6005,7 +6565,7 @@ async def assign_task_members(
     )
 
     db.commit()
-    await invalidate_task_lane_b_cache()
+    _await_from_thread(invalidate_task_lane_b_cache)
 
     return {
         "success": True,
@@ -6020,7 +6580,7 @@ async def assign_task_members(
     }
 
 
-async def submit_task(
+def submit_task(
     task_id: int,
     payload: TaskActionPayload,
     db: Session = Depends(get_operational_db),
@@ -6029,21 +6589,21 @@ async def submit_task(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     ensure_task_not_held(task)
     if _is_workflow_task(task):
         try:
             result = _submit_workflow_stage(task, payload, db, current_user)
-            await invalidate_task_lane_b_cache()
+            _await_from_thread(invalidate_task_lane_b_cache)
             return result
         except HTTPException:
             db.rollback()
             raise
         except Exception as exc:
             db.rollback()
-            raise HTTPException(status_code=400, detail=str(exc))
+            _raise_task_error(exc)
 
     is_assignee = user_is_participant(task.id, current_user.id, ParticipantRole.ASSIGNEE, db)
     is_creator_assignee = _is_creator_assignee(task, current_user.id, db)
@@ -6057,6 +6617,7 @@ async def submit_task(
         is_creator_assignee and viewer_already_submitted and task.status == TaskStatus.SUBMITTED
     ):
         raise HTTPException(status_code=400, detail="Start the task before submitting")
+    verify_attachments(db, current_user, payload.result_attachments)  # round 9 (SEC-B1-04): only files you uploaded or can already open
     has_result_update = bool(payload.result_text or payload.result_links or payload.result_attachments)
     submission_mode = _get_task_submission_mode(task)
     assigned_user_ids = [
@@ -6109,6 +6670,19 @@ async def submit_task(
 
     if has_result_update:
         meta = dict(task.metadata_json or {})
+        # Re-audit 2026-12-04 (same rule as edit_task_result): a resubmission
+        # over an already-SUBMITTED task changes the result the approvers voted
+        # on, so stale 'all'-mode votes must not let it complete unseen.
+        if (
+            task.status == TaskStatus.SUBMITTED
+            and result_before is not None
+            and (
+                result_before.get("resultText") != task.result_text
+                or result_before.get("resultLinks") != meta.get("resultLinks", [])
+                or result_before.get("resultAttachments") != meta.get("resultAttachments", [])
+            )
+        ):
+            _clear_task_approval_votes(task)
         db.add(
             TaskEditLog(
                 task_id=task.id,
@@ -6166,7 +6740,7 @@ async def submit_task(
             },
         )
         db.commit()
-        await invalidate_task_lane_b_cache()
+        _await_from_thread(invalidate_task_lane_b_cache)
         return {"success": True, "message": "Your part was submitted. Waiting for the remaining assignees."}
 
     task.status = TaskStatus.SUBMITTED
@@ -6178,7 +6752,7 @@ async def submit_task(
 
     add_history(db, task, current_user.id, "submitted", TaskStatus.SUBMITTED.value, payload.comments)
 
-    spocs = db.query(User).filter(
+    spocs = db.query(User).options(defer(User.avatar)).filter(
         User.is_active == True,
         User.department == task.to_department,
         User.position.ilike("%spoc%"),
@@ -6207,11 +6781,11 @@ async def submit_task(
     )
 
     db.commit()
-    await invalidate_task_lane_b_cache()
+    _await_from_thread(invalidate_task_lane_b_cache)
     return {"success": True, "message": "Task submitted for SPOC review"}
 
 
-async def start_task_work(
+def start_task_work(
     task_id: int,
     payload: TaskActionPayload,
     db: Session = Depends(get_operational_db),
@@ -6220,21 +6794,21 @@ async def start_task_work(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     ensure_task_not_held(task)
     if _is_workflow_task(task):
         try:
             result = _start_workflow_stage(task, payload, db, current_user)
-            await invalidate_task_lane_b_cache()
+            _await_from_thread(invalidate_task_lane_b_cache)
             return result
         except HTTPException:
             db.rollback()
             raise
         except Exception as exc:
             db.rollback()
-            raise HTTPException(status_code=400, detail=str(exc))
+            _raise_task_error(exc)
 
     is_assignee = user_is_participant(task.id, current_user.id, ParticipantRole.ASSIGNEE, db)
     if not is_assignee:
@@ -6247,6 +6821,8 @@ async def start_task_work(
 
     now = datetime.utcnow()
     _record_task_worker_started(task, current_user, now)
+    # The rework has begun, so an improvement request can no longer be withdrawn.
+    _clear_pending_improvement_request(task)
     task.status = TaskStatus.IN_PROGRESS
     task.workflow_stage = "in_progress"
     task.started_at = task.started_at or now
@@ -6283,11 +6859,11 @@ async def start_task_work(
         )
 
     db.commit()
-    await invalidate_task_lane_b_cache()
+    _await_from_thread(invalidate_task_lane_b_cache)
     return {"success": True, "message": "Task marked as in progress"}
 
 
-async def approve_task(
+def approve_task(
     task_id: int,
     payload: TaskActionPayload,
     db: Session = Depends(get_operational_db),
@@ -6296,7 +6872,7 @@ async def approve_task(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     ensure_task_not_held(task)
@@ -6307,20 +6883,25 @@ async def approve_task(
     # back to can_approve-only (final approval isn't scoped to one stage's
     # approver list).
     current_stage_for_permission = _get_current_workflow_stage(task, db) if _is_workflow_task(task) else None
+    # Round 9 (SEC-B2-04): while FINAL approval is pending, current_stage_id still
+    # points at the last stage, so that stage's designated approver passed here
+    # and gave the final sign-off. Final approval is creator/HOD/SPOC only.
+    if (task.metadata_json or {}).get(WORKFLOW_FINAL_PENDING_META_KEY):
+        current_stage_for_permission = None
     if not can_approve_stage(current_user, task, current_stage_for_permission):
         raise HTTPException(status_code=403, detail="Permission denied")
     _repair_legacy_hod_approval_if_needed(task)
     if _is_workflow_task(task):
         try:
             result = _approve_workflow_stage(task, payload, db, current_user)
-            await invalidate_task_lane_b_cache()
+            _await_from_thread(invalidate_task_lane_b_cache)
             return result
         except HTTPException:
             db.rollback()
             raise
         except Exception as exc:
             db.rollback()
-            raise HTTPException(status_code=400, detail=str(exc))
+            _raise_task_error(exc)
 
     actor_roles = role_set(current_user)
     designated_approver_ids = _task_approver_ids(task)
@@ -6360,7 +6941,7 @@ async def approve_task(
                     actor=current_user,
                 )
             db.commit()
-            await invalidate_task_lane_b_cache()
+            _await_from_thread(invalidate_task_lane_b_cache)
             return {
                 "success": True,
                 "message": "Approval recorded - awaiting other designated approvers",
@@ -6375,6 +6956,22 @@ async def approve_task(
     elif current_user.id == task.creator_id and task.status in {TaskStatus.SUBMITTED, TaskStatus.APPROVED}:
         task.status = TaskStatus.COMPLETED
         task.workflow_stage = "creator_approved"
+        task.task_edit_locked = True
+        task.result_edit_locked = True
+    elif is_designated_approver:
+        # A specifically chosen approver stands in for the creator's own
+        # sign-off - that is the whole point of naming one (most often
+        # after self-assigning, so the creator isn't the one approving
+        # their own submitted work). See _task_approver_ids/can_approve.
+        # (The "require all" case is handled above - this is the single
+        # approver / "any one approver" path.)
+        # This branch must come BEFORE the generic SPOC/HOD role branches:
+        # a designated approver whose position happens to read HOD/SPOC
+        # would otherwise set APPROVED forever ("ready for final creator
+        # approval") on a self-assigned task whose creator can never give
+        # that final approval, leaving the task stuck.
+        task.status = TaskStatus.COMPLETED
+        task.workflow_stage = "approver_approved"
         task.task_edit_locked = True
         task.result_edit_locked = True
     elif "spoc" in actor_roles:
@@ -6409,17 +7006,6 @@ async def approve_task(
             payload.comments or "HOD has approved the submitted result.",
             actor=current_user,
         )
-    elif is_designated_approver:
-        # A specifically chosen approver stands in for the creator's own
-        # sign-off - that is the whole point of naming one (most often
-        # after self-assigning, so the creator isn't the one approving
-        # their own submitted work). See _task_approver_ids/can_approve.
-        # (The "require all" case is handled above - this is the single
-        # approver / "any one approver" path.)
-        task.status = TaskStatus.COMPLETED
-        task.workflow_stage = "approver_approved"
-        task.task_edit_locked = True
-        task.result_edit_locked = True
     else:
         task.status = TaskStatus.APPROVED
         task.workflow_stage = "approved"
@@ -6444,11 +7030,320 @@ async def approve_task(
         )
 
     db.commit()
-    await invalidate_task_lane_b_cache()
+    _await_from_thread(invalidate_task_lane_b_cache)
     return {"success": True, "message": "Task approved", "status": task.status.value}
 
 
-async def request_improvement(
+# ---------------------------------------------------------------------------
+# Withdrawing a "Need Improvement" request
+#
+# Asking for improvement is destructive: on a plain task it clears the
+# per-worker submissions, progress and approval votes (see
+# request_improvement); on a workflow stage it moves the stage to
+# revision_requested and clears the stage approvers' sign-offs. So the request
+# saves exactly what it is about to change, and the reviewer who asked can
+# put it all back while nobody has acted on the request yet.
+#
+# "Nobody has acted on it" is checked, not assumed:
+#   plain task:    still need_improvement, and the result (text, links, files,
+#                  version) and the active assignees are unchanged since the
+#                  request. Starting the rework or editing the result ends it.
+#   workflow task: the same stage is still revision_requested, its current
+#                  submission and its assignees are unchanged.
+# The submitted result itself (result_text / resultLinks / resultAttachments /
+# submitted_at / submitted_by, or the stage's TaskStageSubmission rows) is
+# never touched by either the request or the withdrawal.
+# ---------------------------------------------------------------------------
+TASK_IMPROVEMENT_REQUEST_META_KEY = "pendingImprovementRequest"
+# Exactly the metadata keys request_improvement clears on a plain task.
+TASK_IMPROVEMENT_CLEARED_META_KEYS = (
+    TASK_WORKER_SUBMISSIONS_META_KEY,
+    "lastWorkerSubmission",
+    TASK_WORKER_PROGRESS_META_KEY,
+    TASK_APPROVAL_VOTES_META_KEY,
+)
+IMPROVEMENT_REQUEST_KIND_TASK = "task"
+IMPROVEMENT_REQUEST_KIND_WORKFLOW_STAGE = "workflow_stage"
+
+
+def _json_copy(value):
+    """Deep copy that is also guaranteed JSON-storable (metadata_json)."""
+    return json.loads(json.dumps(value, default=str))
+
+
+def _pending_improvement_request(task: Task) -> Optional[dict]:
+    meta = task.metadata_json if isinstance(task.metadata_json, dict) else {}
+    request = meta.get(TASK_IMPROVEMENT_REQUEST_META_KEY)
+    return request if isinstance(request, dict) and request.get("requestedById") else None
+
+
+def _clear_pending_improvement_request(task: Task) -> None:
+    meta = task.metadata_json if isinstance(task.metadata_json, dict) else {}
+    if TASK_IMPROVEMENT_REQUEST_META_KEY in meta:
+        meta = dict(meta)
+        meta.pop(TASK_IMPROVEMENT_REQUEST_META_KEY, None)
+        task.metadata_json = meta
+
+
+def _active_task_assignee_ids(task: Task, db: Session) -> List[int]:
+    rows = (
+        db.query(TaskParticipant.user_id)
+        .filter(
+            TaskParticipant.task_id == task.id,
+            TaskParticipant.role == ParticipantRole.ASSIGNEE,
+            TaskParticipant.is_active == True,
+        )
+        .all()
+    )
+    return sorted({int(row.user_id) for row in rows if row.user_id})
+
+
+def _task_result_fingerprint(task: Task) -> dict:
+    meta = task.metadata_json if isinstance(task.metadata_json, dict) else {}
+    digest = hashlib.sha256(
+        json.dumps(
+            [task.result_text or "", meta.get("resultLinks") or [], meta.get("resultAttachments") or []],
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+    return {"resultVersion": int(task.result_version or 0), "resultDigest": digest}
+
+
+def _current_stage_submission(stage: TaskStage, db: Session) -> Optional[TaskStageSubmission]:
+    return (
+        db.query(TaskStageSubmission)
+        .filter(TaskStageSubmission.stage_id == stage.id, TaskStageSubmission.is_current == True)
+        .first()
+    )
+
+
+def _stage_improvement_fingerprint(stage: TaskStage, db: Session) -> dict:
+    submission = _current_stage_submission(stage, db)
+    return {
+        "submissionId": submission.id if submission else None,
+        "submissionVersion": submission.version if submission else None,
+        "assigneeIds": sorted(int(user_id) for user_id in _stage_assignee_ids(stage)),
+    }
+
+
+def _improvement_request_base(current_user: User, payload: TaskActionPayload, kind: str) -> dict:
+    return {
+        "kind": kind,
+        "requestedById": int(current_user.id),
+        "requestedByName": current_user.name,
+        "requestedAt": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "comments": payload.comments or "",
+    }
+
+
+def _improvement_withdrawal_block_reason(task: Task, user: User, db: Optional[Session]) -> Optional[str]:
+    """Why `user` cannot withdraw the improvement request on `task` right now,
+    or None when they can. With db=None only the checks that need no query
+    run (used to decide whether to show the button on task lists); the
+    endpoint always passes db and so runs every check."""
+    request = _pending_improvement_request(task)
+    if not request:
+        return "There is no improvement request to withdraw on this task."
+    if int(request.get("requestedById") or 0) != int(user.id or 0):
+        requester = request.get("requestedByName") or "the reviewer"
+        return f"Only {requester}, who asked for the improvement, can withdraw it."
+    if is_task_hold_active(task):
+        return "Task is currently on hold"
+    reworked = "The employee has already started the rework, so the request can no longer be withdrawn."
+
+    if request.get("kind") == IMPROVEMENT_REQUEST_KIND_WORKFLOW_STAGE:
+        if not _is_workflow_task(task) or task.status != TaskStatus.NEED_IMPROVEMENT:
+            return reworked
+        if int(task.current_stage_id or 0) != int(request.get("stageId") or 0):
+            return reworked
+        if db is None:
+            return None
+        stage = (
+            db.query(TaskStage)
+            .filter(TaskStage.id == int(request.get("stageId") or 0), TaskStage.task_id == task.id)
+            .first()
+        )
+        if not stage or stage.status != TaskStageStatus.REVISION_REQUESTED.value:
+            return reworked
+        fingerprint = request.get("fingerprint") or {}
+        current = _stage_improvement_fingerprint(stage, db)
+        if current["submissionId"] != fingerprint.get("submissionId"):
+            return "A new version of this stage was submitted after your request. Review that version instead."
+        if current["assigneeIds"] != fingerprint.get("assigneeIds"):
+            return "The people on this stage changed after your request, so it can no longer be withdrawn."
+        if request.get("stageStatus") not in TASK_STAGE_STATUS_MACHINE.transitions.get(TaskStageStatus.REVISION_REQUESTED.value, set()):
+            return "This stage cannot be returned to its earlier state."
+        return None
+
+    if _is_workflow_task(task) or task.status != TaskStatus.NEED_IMPROVEMENT:
+        return reworked
+    fingerprint = request.get("fingerprint") or {}
+    current_result = _task_result_fingerprint(task)
+    if (
+        current_result["resultVersion"] != fingerprint.get("resultVersion")
+        or current_result["resultDigest"] != fingerprint.get("resultDigest")
+    ):
+        return "The submitted result was changed after your request. Review the new result instead."
+    previous_status = f"{request.get('previousStatus') or ''}"
+    if previous_status == TaskStatus.CANCELLED.value or previous_status not in TASK_STATUS_MACHINE.transitions.get(
+        TaskStatus.NEED_IMPROVEMENT.value, set()
+    ):
+        return "This task cannot be returned to its earlier state."
+    if db is not None and _active_task_assignee_ids(task, db) != fingerprint.get("assigneeIds"):
+        return "The assigned employees changed after your request, so it can no longer be withdrawn."
+    return None
+
+
+def _can_withdraw_improvement(task: Task, user: User) -> bool:
+    """Cheap, query-free gate for the action list (the endpoint re-checks fully)."""
+    request = _pending_improvement_request(task)
+    if not request or int(request.get("requestedById") or 0) != int(user.id or 0):
+        return False
+    return _improvement_withdrawal_block_reason(task, user, None) is None
+
+
+def withdraw_improvement_request(
+    task_id: int,
+    payload: TaskActionPayload,
+    db: Session = Depends(get_operational_db),
+    current_user: User = Depends(get_current_user_from_session),
+):
+    """Undo the caller's own "Need Improvement" / "Request Revision": the task
+    (or workflow stage) goes back to exactly where it was, with the worker
+    submissions, progress, approval votes and approver sign-offs it had, so
+    it can be approved without the employee resubmitting."""
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    task = (
+        db.query(Task)
+        .filter(Task.id == task_id, Task.is_deleted == False)
+        .with_for_update()
+        .first()
+    )
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    request = _pending_improvement_request(task)
+    if request and int(request.get("requestedById") or 0) != int(current_user.id):
+        raise HTTPException(status_code=403, detail=_improvement_withdrawal_block_reason(task, current_user, db))
+    blocked = _improvement_withdrawal_block_reason(task, current_user, db)
+    if blocked:
+        raise HTTPException(status_code=409, detail=blocked)
+
+    now = datetime.utcnow()
+    note = (payload.comments or "").strip()
+    history_meta = {
+        "requestedAt": request.get("requestedAt"),
+        "requestComments": request.get("comments") or "",
+    }
+
+    try:
+        if request.get("kind") == IMPROVEMENT_REQUEST_KIND_WORKFLOW_STAGE:
+            stage = (
+                db.query(TaskStage)
+                .filter(TaskStage.id == int(request["stageId"]), TaskStage.task_id == task.id)
+                .first()
+            )
+            restored_approvals = request.get("approverApprovals") or {}
+            for assignee in stage.assignees or []:
+                approved_at = restored_approvals.get(str(assignee.id))
+                if assignee.role == WORKFLOW_APPROVER_ROLE and approved_at:
+                    assignee.approved_at = datetime.fromisoformat(approved_at)
+            stage.status = request["stageStatus"]
+            stage.revision_notes = request.get("revisionNotes")
+            stage.updated_at = now
+            history_meta.update({"stageId": stage.id, "stageOrder": stage.stage_order, "stageTitle": stage.title})
+
+            task_meta = dict(task.metadata_json or {})
+            task_meta[WORKFLOW_FINAL_PENDING_META_KEY] = bool(request.get("finalPending"))
+            task_meta.pop(TASK_IMPROVEMENT_REQUEST_META_KEY, None)
+            task.metadata_json = task_meta
+
+            # add_history reads status_from off the task, so record it before
+            # the summary sync moves the status.
+            status_from = task.status
+            _sync_task_workflow_summary(task, db, now=now)
+            history_meta["restoredStatus"] = task.status.value
+            db.add(
+                TaskStatusHistory(
+                    task_id=task.id,
+                    user_id=current_user.id,
+                    status_from=status_from.value if status_from else None,
+                    status_to=task.status.value,
+                    action="workflow_stage_revision_withdrawn",
+                    comments=note or "Revision request withdrawn",
+                    metadata_json=history_meta,
+                    timestamp=now,
+                )
+            )
+            _post_stage_comment(
+                db, task, stage, current_user.id,
+                note or "Revision request withdrawn - no changes needed",
+                "improvement_withdrawn",
+            )
+            recipients = set(_stage_assignee_ids(stage))
+        else:
+            restored_status = TaskStatus(request["previousStatus"])
+            history_meta["restoredStatus"] = restored_status.value
+            add_history(
+                db,
+                task,
+                current_user.id,
+                "need_improvement_withdrawn",
+                restored_status.value,
+                note or "Improvement request withdrawn",
+                history_meta,
+            )
+            task_meta = dict(task.metadata_json or {})
+            for key in TASK_IMPROVEMENT_CLEARED_META_KEYS:
+                task_meta.pop(key, None)
+            task_meta.update(_json_copy(request.get("clearedMetadata") or {}))
+            task_meta.pop(TASK_IMPROVEMENT_REQUEST_META_KEY, None)
+            task.metadata_json = task_meta
+            task.status = restored_status
+            task.workflow_stage = request.get("previousWorkflowStage")
+            task.task_edit_locked = bool(request.get("taskEditLocked"))
+            task.result_edit_locked = bool(request.get("resultEditLocked"))
+            post_system_comment(
+                db, task, current_user.id,
+                note or "Improvement request withdrawn - no changes needed",
+                "improvement_withdrawn",
+            )
+            recipients = set(_active_task_assignee_ids(task, db))
+
+        task.updated_at = now
+        recipients.add(task.creator_id)
+        recipients.discard(current_user.id)
+        for user_id in recipients:
+            create_notification(
+                db,
+                task,
+                user_id,
+                "need_improvement_withdrawn",
+                f"Improvement request withdrawn: {task.title}",
+                note or f"{current_user.name} withdrew the improvement request. No changes are needed.",
+                actor=current_user,
+                metadata_json={"restoredStatus": task.status.value},
+            )
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Withdrawing the improvement request on task %s failed", task_id)
+        raise HTTPException(status_code=400, detail=f"Could not withdraw the improvement request: {exc}")
+
+    _await_from_thread(invalidate_task_lane_b_cache)
+    return {
+        "success": True,
+        "message": "Improvement request withdrawn",
+        "status": task.status.value,
+    }
+
+
+def request_improvement(
     task_id: int,
     payload: TaskActionPayload,
     db: Session = Depends(get_operational_db),
@@ -6457,7 +7352,7 @@ async def request_improvement(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     ensure_task_not_held(task)
@@ -6466,17 +7361,28 @@ async def request_improvement(
     if _is_workflow_task(task):
         try:
             result = _request_workflow_stage_improvement(task, payload, db, current_user)
-            await invalidate_task_lane_b_cache()
+            _await_from_thread(invalidate_task_lane_b_cache)
             return result
         except HTTPException:
             db.rollback()
             raise
         except Exception as exc:
             db.rollback()
-            raise HTTPException(status_code=400, detail=str(exc))
+            _raise_task_error(exc)
 
     previous_status = task.status
     meta = dict(task.metadata_json or {})
+    # Saved BEFORE anything below clears it, so the reviewer can withdraw
+    # this request (withdraw_improvement_request) and put it all back.
+    meta[TASK_IMPROVEMENT_REQUEST_META_KEY] = {
+        **_improvement_request_base(current_user, payload, IMPROVEMENT_REQUEST_KIND_TASK),
+        "previousStatus": previous_status.value if previous_status else None,
+        "previousWorkflowStage": task.workflow_stage,
+        "taskEditLocked": bool(task.task_edit_locked),
+        "resultEditLocked": bool(task.result_edit_locked),
+        "clearedMetadata": _json_copy({key: meta[key] for key in TASK_IMPROVEMENT_CLEARED_META_KEYS if key in meta}),
+        "fingerprint": {**_task_result_fingerprint(task), "assigneeIds": _active_task_assignee_ids(task, db)},
+    }
     if TASK_WORKER_SUBMISSIONS_META_KEY in meta:
         meta[TASK_WORKER_SUBMISSIONS_META_KEY] = {}
         meta.pop("lastWorkerSubmission", None)
@@ -6524,11 +7430,11 @@ async def request_improvement(
         )
 
     db.commit()
-    await invalidate_task_lane_b_cache()
+    _await_from_thread(invalidate_task_lane_b_cache)
     return {"success": True, "message": "Task marked as Need Improvement"}
 
 
-async def forward_task(
+def forward_task(
     task_id: int,
     payload: TaskForwardPayload,
     db: Session = Depends(get_operational_db),
@@ -6537,14 +7443,24 @@ async def forward_task(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    # BUG-017: a completed, cancelled or rejected task can't be reopened by
+    # assigning or forwarding it (that silently undid the terminal state).
+    if task.status in TASK_TERMINAL_STATUSES:
+        raise HTTPException(status_code=400, detail=f"This task is already {task.status.value} and can't be forwarded.")
     ensure_task_not_held(task)
+    # Fix-check (round 9, BUG-B2-12): a workflow task moves through its stages -
+    # forwarding it set FORWARDED while its stage rows stayed active (the dashboard
+    # never offers Forward on workflow tasks).
+    if _is_workflow_task(task):
+        raise HTTPException(status_code=400, detail="Workflow tasks move through their stages and can't be forwarded")
 
     roles = role_set(current_user)
     is_assignee = user_is_participant(task.id, current_user.id, ParticipantRole.ASSIGNEE, db)
-    if not ("super_admin" in roles or "hod" in roles or "spoc" in roles or (is_assignee and task.status == TaskStatus.APPROVED)):
+    hod_or_spoc_here = ("hod" in roles or "spoc" in roles) and hod_spoc_in_scope(current_user, task, db)
+    if not ("super_admin" in roles or hod_or_spoc_here or (is_assignee and task.status == TaskStatus.APPROVED)):
         raise HTTPException(status_code=403, detail="Permission denied")
 
     normalized_user_ids = sorted({uid for uid in (payload.to_user_ids or []) if uid})
@@ -6556,7 +7472,7 @@ async def forward_task(
 
     target_users: List[User] = []
     if normalized_user_ids:
-        users = db.query(User).filter(User.id.in_(normalized_user_ids), User.is_active == True).all()
+        users = db.query(User).options(defer(User.avatar)).filter(User.id.in_(normalized_user_ids), User.is_active == True).all()
         existing_ids = {u.id for u in users}
         missing_ids = [uid for uid in normalized_user_ids if uid not in existing_ids]
         if missing_ids:
@@ -6635,11 +7551,11 @@ async def forward_task(
     )
 
     db.commit()
-    await invalidate_task_lane_b_cache()
+    _await_from_thread(invalidate_task_lane_b_cache)
     return {"success": True, "message": "Task forwarded", "recipientCount": len(target_users)}
 
 
-async def revoke_task(
+def revoke_task(
     task_id: int,
     payload: TaskActionPayload,
     db: Session = Depends(get_operational_db),
@@ -6648,7 +7564,7 @@ async def revoke_task(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
@@ -6719,7 +7635,7 @@ async def revoke_task(
         )
 
     db.commit()
-    await invalidate_task_lane_b_cache()
+    _await_from_thread(invalidate_task_lane_b_cache)
     return {
         "success": True,
         "message": "Task revoked successfully",
@@ -6728,7 +7644,7 @@ async def revoke_task(
     }
 
 
-async def hold_task(
+def hold_task(
     task_id: int,
     payload: TaskHoldPayload,
     db: Session = Depends(get_operational_db),
@@ -6737,7 +7653,7 @@ async def hold_task(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     if current_user.id != task.creator_id:
@@ -6805,7 +7721,7 @@ async def hold_task(
         )
 
     db.commit()
-    await invalidate_task_lane_b_cache()
+    _await_from_thread(invalidate_task_lane_b_cache)
     return {
         "success": True,
         "message": "Task held successfully",
@@ -6814,7 +7730,7 @@ async def hold_task(
     }
 
 
-async def unhold_task(
+def unhold_task(
     task_id: int,
     payload: TaskActionPayload,
     db: Session = Depends(get_operational_db),
@@ -6823,7 +7739,7 @@ async def unhold_task(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     if current_user.id != task.creator_id:
@@ -6879,7 +7795,7 @@ async def unhold_task(
         )
 
     db.commit()
-    await invalidate_task_lane_b_cache()
+    _await_from_thread(invalidate_task_lane_b_cache)
     return {
         "success": True,
         "message": "Task unheld successfully",
@@ -6888,7 +7804,7 @@ async def unhold_task(
     }
 
 
-async def edit_task_details(
+def edit_task_details(
     task_id: int,
     payload: TaskUpdate,
     db: Session = Depends(get_operational_db),
@@ -6897,13 +7813,18 @@ async def edit_task_details(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     if current_user.id != task.creator_id:
         raise HTTPException(status_code=403, detail="Only creator can edit task details")
     if task.task_edit_locked:
         raise HTTPException(status_code=400, detail="Task editing is locked")
+    # Round 11 (SEC-R11-B2-01): the same rule the UI uses (can_edit_task_details) - a submitted,
+    # under-review, approved or (workflow-)completed task could still have its assignees,
+    # approvers, deadline and department rewritten through this endpoint.
+    if not can_edit_task_details(current_user, task):
+        raise HTTPException(status_code=400, detail="Task details can't be edited once the task is submitted or finished")
 
     update_fields = {
         field_name
@@ -7023,6 +7944,7 @@ async def edit_task_details(
     if "links" in update_fields:
         meta["links"] = normalize_task_links(payload.links)
     if "attachments" in update_fields:
+        verify_attachments(db, current_user, payload.attachments)  # round 9 (SEC-B1-04): only files you uploaded or can already open
         meta["attachments"] = normalize_task_attachments(payload.attachments)
     if "submissionMode" in update_fields:
         current_submission_mode = _normalize_task_submission_mode(meta.get(TASK_SUBMISSION_MODE_META_KEY))
@@ -7109,7 +8031,7 @@ async def edit_task_details(
 
         if workflow_config:
             assignee_users = (
-                db.query(User)
+                db.query(User).options(defer(User.avatar))
                 .filter(User.id.in_(workflow_assignee_ids), User.is_active == True)
                 .all()
             ) if workflow_assignee_ids else []
@@ -7164,12 +8086,59 @@ async def edit_task_details(
             db.flush()
             _sync_task_workflow_summary(task, db)
 
+            # Mirror create_task: the plain task's own designated approvers
+            # are retired (approver_ids_to_apply=[] above never reaches the
+            # "if not task.workflow_enabled" block once workflow is on, so
+            # clear approver_ids_json and the stale APPROVER participant
+            # rows here), and each stage's approvers become participants
+            # and get notified - otherwise the task never shows in their
+            # Inbox and old plain-task approvers keep approval rights.
+            task.approver_ids_json = []
+            meta[TASK_APPROVAL_VOTES_META_KEY] = []
+            stage_approver_ids = {
+                approver_id
+                for stage_payload in normalized_workflow_stages
+                for approver_id in (stage_payload.approverIds or [])
+                if approver_id
+            }
+            existing_approver_rows = db.query(TaskParticipant).filter(
+                TaskParticipant.task_id == task.id,
+                TaskParticipant.role == ParticipantRole.APPROVER,
+            ).all()
+            for participant in existing_approver_rows:
+                participant.is_active = participant.user_id in stage_approver_ids
+                if participant.is_active:
+                    participant.is_read = False
+                    participant.read_at = None
+            for approver_id in sorted(stage_approver_ids):
+                ensure_participant(db, task.id, approver_id, ParticipantRole.APPROVER)
+            for stage_index, stage in enumerate(created_stages):
+                stage_payload = normalized_workflow_stages[stage_index]
+                for approver_id in sorted(set(stage_payload.approverIds or [])):
+                    create_notification(
+                        db,
+                        task,
+                        approver_id,
+                        "workflow_stage_approver_designated",
+                        f"You approve stage {stage.stage_order}: {stage.title}",
+                        (
+                            f"{current_user.name} designated you to approve stage "
+                            f"{stage.stage_order} of this task once it's submitted."
+                        ),
+                        actor=current_user,
+                        metadata_json={
+                            "stageOrder": stage.stage_order,
+                            "stageTitle": stage.title,
+                            "workflowEvent": "stage_approver_designated",
+                        },
+                    )
+
     if assignee_ids_to_apply is not None:
         valid_assignee_ids = set()
         if assignee_ids_to_apply:
             valid_assignee_ids = {
                 user.id
-                for user in db.query(User).filter(User.id.in_(assignee_ids_to_apply), User.is_active == True).all()
+                for user in db.query(User).options(defer(User.avatar)).filter(User.id.in_(assignee_ids_to_apply), User.is_active == True).all()
             }
             missing_assignee_ids = sorted(set(assignee_ids_to_apply) - valid_assignee_ids)
             if missing_assignee_ids:
@@ -7208,7 +8177,7 @@ async def edit_task_details(
         if approver_ids_to_apply:
             valid_approver_ids = {
                 user.id
-                for user in db.query(User).filter(User.id.in_(approver_ids_to_apply), User.is_active == True).all()
+                for user in db.query(User).options(defer(User.avatar)).filter(User.id.in_(approver_ids_to_apply), User.is_active == True).all()
             }
             missing_approver_ids = sorted(set(approver_ids_to_apply) - valid_approver_ids)
             if missing_approver_ids:
@@ -7336,11 +8305,11 @@ async def edit_task_details(
         )
 
     db.commit()
-    await invalidate_task_lane_b_cache()
+    _await_from_thread(invalidate_task_lane_b_cache)
     return {"success": True, "message": "Task updated", "data": serialize_task(task, db, current_user)}
 
 
-async def edit_task_result(
+def edit_task_result(
     task_id: int,
     payload: ResultEditPayload,
     db: Session = Depends(get_operational_db),
@@ -7349,7 +8318,7 @@ async def edit_task_result(
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).first()
+    task = db.query(Task).filter(Task.id == task_id, Task.is_deleted == False).with_for_update().first()  # BUG-004: row lock, no lost metadata updates
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     ensure_task_not_held(task)
@@ -7362,6 +8331,7 @@ async def edit_task_result(
     links_were_set = payload_field_was_set(payload, "result_links")
     attachments_were_set = payload_field_was_set(payload, "result_attachments")
     normalized_links = _normalize_result_links(payload.result_links)
+    verify_attachments(db, current_user, payload.result_attachments)  # round 9 (SEC-B1-04): only files you uploaded or can already open
     normalized_attachments = _normalize_result_attachments(payload.result_attachments)
     has_payload = bool(result_text or normalized_links or normalized_attachments)
     if not has_payload:
@@ -7394,7 +8364,7 @@ async def edit_task_result(
         effective_links = (
             normalized_links
             if links_were_set
-            else _normalize_result_links(before_submission.get("links"))
+            else _normalize_result_links(before_submission.get("links"), strict=False)
         )
         effective_attachments = (
             normalized_attachments
@@ -7423,6 +8393,19 @@ async def edit_task_result(
             task.submitted_at = now
         task.updated_at = now
         meta_after = dict(task.metadata_json or {})
+        # A changed submitted result invalidates any in-flight "require
+        # every approver" votes - same reasoning as the clear sites in
+        # request_improvement and the approval-mode/approver-list edits:
+        # approvals cast against the old content must not carry over, or
+        # the task completes without every approver seeing the final
+        # version.
+        if (
+            before["resultText"] != task.result_text
+            or before["resultLinks"] != meta_after.get("resultLinks", [])
+            or before["resultAttachments"] != meta_after.get("resultAttachments", [])
+        ):
+            _clear_task_approval_votes(task)
+            meta_after = dict(task.metadata_json or {})
 
         db.add(
             TaskEditLog(
@@ -7474,7 +8457,7 @@ async def edit_task_result(
             )
 
         db.commit()
-        await invalidate_task_lane_b_cache()
+        _await_from_thread(invalidate_task_lane_b_cache)
         return {"success": True, "message": "Submitted result updated"}
 
     if task.result_edit_locked:
@@ -7486,7 +8469,7 @@ async def edit_task_result(
         "resultLinks": meta_before.get("resultLinks", []),
         "resultAttachments": meta_before.get("resultAttachments", []),
     }
-    effective_links = normalized_links if links_were_set else _normalize_result_links(meta_before.get("resultLinks"))
+    effective_links = normalized_links if links_were_set else _normalize_result_links(meta_before.get("resultLinks"), strict=False)
     effective_attachments = (
         normalized_attachments
         if attachments_were_set
@@ -7542,7 +8525,7 @@ async def edit_task_result(
         )
 
     db.commit()
-    await invalidate_task_lane_b_cache()
+    _await_from_thread(invalidate_task_lane_b_cache)
     return {"success": True, "message": "Result updated"}
 
 
@@ -7568,6 +8551,7 @@ def add_comment(
         stage = _get_task_workflow_stage(payload.stage_id, task.id, db)
 
     comment_text = (payload.comment or "").strip()
+    verify_attachments(db, current_user, payload.attachments)  # round 9 (SEC-B1-04): only files you uploaded or can already open
     attachments = _normalize_task_comment_attachments(payload.attachments)
     if not comment_text and not attachments:
         raise HTTPException(status_code=400, detail="Comment or attachment is required")
@@ -7632,6 +8616,11 @@ def add_comment(
             metadata_json=comment_meta,
         )
     db.commit()
+    # Round 11 (BUG-R11-B2-04): the new "task_comment" notifications must show on the next fetch,
+    # not after the 15 s notifications / outbox-unread caches expire.
+    _await_from_thread(invalidate_pattern, TASK_NOTIFICATIONS_CACHE_PATTERN)
+    _await_from_thread(invalidate_pattern, TASK_OUTBOX_UNREAD_CACHE_PATTERN)
+    queue_edge_cache_purge(("tasks_notifications:", "tasks_outbox_unread:"))
     db.refresh(new_comment)
 
     return {
@@ -7663,6 +8652,7 @@ def get_comments(
     include_history: bool = Query(False),
     include_seen_by: bool = Query(True),
     include_total: bool = Query(False),
+    latest: bool = Query(False),
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(get_current_user_from_session),
 ):
@@ -7695,7 +8685,19 @@ def get_comments(
             .scalar()
             or 0
         )
-    comment_rows = comments_query.offset((page - 1) * page_size).limit(page_size).all()
+    if latest:
+        # Round 9 (BUG-F3-06): the NEWEST page_size comments (still returned oldest
+        # first). The chat asked for page 1 of an ascending list, so on a task with
+        # more comments than that, new ones - even one just sent - never showed.
+        comment_rows = list(reversed(
+            db.query(TaskComment, User)
+            .join(User, User.id == TaskComment.user_id)
+            .filter(TaskComment.task_id == task_id)
+            .order_by(TaskComment.created_at.desc(), TaskComment.id.desc())
+            .offset((page - 1) * page_size).limit(page_size).all()
+        ))
+    else:
+        comment_rows = comments_query.offset((page - 1) * page_size).limit(page_size).all()
 
     response = [
         {
@@ -7720,7 +8722,7 @@ def get_comments(
     seen_by_rows = []
     if include_seen_by:
         try:
-            seen_by_rows = (
+            seen_by_rows = _dedupe_views(
                 db.query(TaskView, User)
                 .join(User, User.id == TaskView.user_id)
                 .filter(TaskView.task_id == task_id)
@@ -7739,7 +8741,7 @@ def get_comments(
         if history_user_ids:
             history_user_lookup = {
                 user.id: user
-                for user in db.query(User).filter(User.id.in_(history_user_ids)).all()
+                for user in db.query(User).options(defer(User.avatar)).filter(User.id.in_(history_user_ids)).all()
             }
     db.commit()
 
@@ -7853,7 +8855,7 @@ def get_outbox_unread_count(
     return {"success": True, "unreadCount": count}
 
 
-async def mark_notification_read(
+def mark_notification_read(
     notification_id: int,
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(get_current_user_from_session),
@@ -7871,12 +8873,39 @@ async def mark_notification_read(
     n.is_read = True
     n.read_at = datetime.utcnow()
     db.commit()
-    await invalidate_pattern(TASK_NOTIFICATIONS_CACHE_PATTERN)
-    await invalidate_pattern(TASK_OUTBOX_UNREAD_CACHE_PATTERN)
+    _await_from_thread(invalidate_pattern, TASK_NOTIFICATIONS_CACHE_PATTERN)
+    _await_from_thread(invalidate_pattern, TASK_OUTBOX_UNREAD_CACHE_PATTERN)
     return {"success": True, "message": "Notification marked as read"}
 
 
-async def delete_notification(
+class NotificationsReadAllIn(BaseModel):
+    ids: Optional[List[int]] = Field(None, max_length=1000)
+
+
+def mark_all_notifications_read(
+    payload: Optional[NotificationsReadAllIn] = None,
+    db: Session = Depends(get_operational_db),
+    current_user: User = Depends(get_current_user_from_session),
+):
+    """Round 9 (PERF-F4-01): 'Mark all read' sent one POST per unread notification
+    (up to 200 at once - each a commit and two cache invalidations). One UPDATE
+    for the caller's own unread rows (optionally only the given ids)."""
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    query = db.query(TaskNotification).filter(
+        TaskNotification.user_id == current_user.id,
+        TaskNotification.is_read == False,  # noqa: E712
+    )
+    if payload is not None and payload.ids:
+        query = query.filter(TaskNotification.id.in_(payload.ids))
+    marked = query.update({TaskNotification.is_read: True, TaskNotification.read_at: datetime.utcnow()}, synchronize_session=False)
+    db.commit()
+    _await_from_thread(invalidate_pattern, TASK_NOTIFICATIONS_CACHE_PATTERN)
+    _await_from_thread(invalidate_pattern, TASK_OUTBOX_UNREAD_CACHE_PATTERN)
+    return {"success": True, "marked": int(marked or 0)}
+
+
+def delete_notification(
     notification_id: int,
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(get_current_user_from_session),
@@ -7893,8 +8922,8 @@ async def delete_notification(
 
     db.delete(n)
     db.commit()
-    await invalidate_pattern(TASK_NOTIFICATIONS_CACHE_PATTERN)
-    await invalidate_pattern(TASK_OUTBOX_UNREAD_CACHE_PATTERN)
+    _await_from_thread(invalidate_pattern, TASK_NOTIFICATIONS_CACHE_PATTERN)
+    _await_from_thread(invalidate_pattern, TASK_OUTBOX_UNREAD_CACHE_PATTERN)
     return {"success": True, "message": "Notification removed"}
 
 
@@ -7968,8 +8997,23 @@ def subscribe_web_push(
     subscription.is_active = True
     subscription.failure_reason = None
     subscription.last_failure_at = None
+    db.flush()
+    # Round 9 (PERF-B2-07): a user keeps at most WEB_PUSH_MAX_SUBSCRIPTIONS_PER_USER
+    # active subscriptions (default 10); the oldest are switched off.
+    keep = _web_push_max_subscriptions()
+    stale_ids = [
+        row.id for row in db.query(WebPushSubscription.id)
+        .filter(WebPushSubscription.user_id == current_user.id, WebPushSubscription.is_active == True)
+        .order_by(WebPushSubscription.updated_at.desc(), WebPushSubscription.id.desc())
+        .offset(keep)
+        .all()
+    ]
+    if stale_ids:
+        db.query(WebPushSubscription).filter(WebPushSubscription.id.in_(stale_ids)).update(
+            {WebPushSubscription.is_active: False}, synchronize_session=False)
 
     db.commit()
+    _push_subscribers.added(current_user.id)   # round 11: pushes reach this device at once
     return {"success": True, "enabled": True}
 
 

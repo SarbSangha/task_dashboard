@@ -3,6 +3,7 @@ import { subscribeRealtimeNotifications, taskAPI } from '../../../services/api';
 import { formatDateTimeIndia } from '../../../utils/dateTime';
 import { loadSoundConfig } from '../../../utils/notificationSoundPlayer';
 import NotificationSoundSettings from './NotificationSoundSettings';
+import { isSilentRealtimeEvent } from '../../../hooks/useBackgroundRealtimeAlerts';
 import './NotificationCenter.css';
 
 // Settings -> Notifications. Replaces NotificationsPanel.jsx (kept on disk)
@@ -133,36 +134,75 @@ export default function NotificationCenter({ isOpen, onClose, onUnreadChange }) 
     onUnreadChange?.(unreadCount);
   }, [unreadCount, onUnreadChange]);
 
+  // Round 11 (BUG-R11-F4-02): one list load at a time. Every realtime event used to start
+  // another GET, answers arrived in any order and the last one won - a burst (a task forwarded
+  // to 20 people) sent N parallel reads and an older list could flip read items back to
+  // unread. Now: events within 400 ms are one reload, a trigger during a load just asks for one
+  // more afterwards, and an answer started before a local change (mark read / remove) is
+  // dropped (loadSeqRef is bumped by those changes).
+  const loadSeqRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const pendingRef = useRef(false);
+  const reloadTimerRef = useRef(null);
+  const loadRef = useRef(null);
   const load = useCallback(async () => {
+    if (inFlightRef.current) {
+      pendingRef.current = true;
+      return;
+    }
+    inFlightRef.current = true;
+    const seq = ++loadSeqRef.current;
     if (loadedOnceRef.current) setRefreshing(true);
     else setInitialLoading(true);
     try {
       const response = await taskAPI.getNotifications(false);
-      setItems(response?.notifications || []);
-      setError('');
-      loadedOnceRef.current = true;
+      if (seq === loadSeqRef.current) {
+        setItems(response?.notifications || []);
+        setError('');
+        loadedOnceRef.current = true;
+      }
     } catch (err) {
-      setError(errorText(err, 'Could not load notifications.'));
+      if (seq === loadSeqRef.current) setError(errorText(err, 'Could not load notifications.'));
     } finally {
+      inFlightRef.current = false;
       setInitialLoading(false);
       setRefreshing(false);
       setNow(Date.now());
+      if (pendingRef.current) {
+        pendingRef.current = false;
+        void loadRef.current?.();
+      }
     }
   }, []);
+  loadRef.current = load;
+  const scheduleReload = useCallback(() => {
+    if (reloadTimerRef.current) window.clearTimeout(reloadTimerRef.current);
+    reloadTimerRef.current = window.setTimeout(() => {
+      reloadTimerRef.current = null;
+      void loadRef.current?.();
+    }, 400);
+  }, []);
+  // a local change makes any list already on its way out of date
+  const supersedeLoads = () => {
+    loadSeqRef.current += 1;
+    if (inFlightRef.current) pendingRef.current = true;
+  };
 
   useEffect(() => {
     if (!isOpen) {
       loadedOnceRef.current = false;
+      loadSeqRef.current += 1;          // an answer arriving after close is not applied
+      pendingRef.current = false;
       setSoundOpen(false);
       return undefined;
     }
     void load();
     const unsubscribe = subscribeRealtimeNotifications({
       onMessage: (payload) => {
-        if (!payload || payload.eventType === 'group_message') return;
-        void load();
+        if (!payload || payload.eventType === 'group_message' || isSilentRealtimeEvent(payload.eventType)) return;
+        scheduleReload();
       },
-      onOpen: () => void load(),
+      onOpen: () => scheduleReload(),
     });
     const poll = window.setInterval(() => {
       if (document.visibilityState === 'visible') void load();
@@ -173,8 +213,10 @@ export default function NotificationCenter({ isOpen, onClose, onUnreadChange }) 
       unsubscribe();
       window.clearInterval(poll);
       window.clearInterval(tick);
+      if (reloadTimerRef.current) window.clearTimeout(reloadTimerRef.current);
+      reloadTimerRef.current = null;
     };
-  }, [isOpen, load]);
+  }, [isOpen, load, scheduleReload]);
 
   const refreshSoundSummary = useCallback(async () => {
     try {
@@ -193,6 +235,7 @@ export default function NotificationCenter({ isOpen, onClose, onUnreadChange }) 
     setBusyId(id);
     try {
       await taskAPI.markNotificationRead(id);
+      supersedeLoads();
       setItems((prev) => prev.map((item) => (item.id === id ? { ...item, isRead: true } : item)));
     } catch (err) {
       setError(errorText(err, 'Could not mark that notification as read.'));
@@ -206,8 +249,11 @@ export default function NotificationCenter({ isOpen, onClose, onUnreadChange }) 
     if (!ids.length) return;
     setMarkingAll(true);
     try {
-      await Promise.all(ids.map((id) => taskAPI.markNotificationRead(id)));
-      setItems((prev) => prev.map((item) => ({ ...item, isRead: true })));
+      // Round 9 (PERF-F4-01): one bulk call (was one POST per notification, up to 200).
+      await taskAPI.markNotificationsRead(ids);
+      const sent = new Set(ids);
+      supersedeLoads();
+      setItems((prev) => prev.map((item) => (sent.has(item.id) ? { ...item, isRead: true } : item)));
     } catch (err) {
       setError(errorText(err, 'Could not mark all notifications as read.'));
       void load();
@@ -220,6 +266,7 @@ export default function NotificationCenter({ isOpen, onClose, onUnreadChange }) 
     setBusyId(id);
     try {
       await taskAPI.deleteNotification(id);
+      supersedeLoads();
       setItems((prev) => prev.filter((item) => item.id !== id));
     } catch (err) {
       setError(errorText(err, 'Could not remove that notification.'));

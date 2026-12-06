@@ -9,8 +9,10 @@
  *
  * Script Properties (Project Settings -> Script Properties):
  *   RANKING_RESULTS_URL  https://dashboard.ritzmediaworld.in/api/sheets/ranking-results
- *   WEBHOOK_SECRET       same value as the backend's SHEET_ACTIVITY_WEBHOOK_SECRET
- *                        (already set if Code.gs is in this project too)
+ *   WEBHOOK_SECRET       THIS spreadsheet's own key - print it with
+ *                        python backend/scripts/sheet_activity_key.py <spreadsheet id>
+ *                        (already set if Code.gs is in this project too; never the
+ *                        backend's shared SHEET_ACTIVITY_WEBHOOK_SECRET)
  *
  * Use, inside the job:
  *
@@ -120,13 +122,50 @@ function saveRankingReport_(report) {
     sheet.getRange(1, 1, 1, 4).setValues([['savedAt', 'tab', 'report', 'sent']]).setFontWeight('bold');
     sheet.hideSheet();
   }
+  // Round 11 (BUG-R11-B6-03): never cut the JSON - a sliced string can't be parsed, so the
+  // hourly resend skipped it forever. A report too big for one cell (50,000 characters) is
+  // split into smaller reports for the same run, one row each.
+  var now = new Date().toISOString();
+  rankingReportChunks_(report).forEach(function (json) {
+    sheet.getRange(sheet.getLastRow() + 1, 1, 1, 4).setNumberFormat('@')
+      .setValues([[now, report.tab, json, 'false']]);
+  });
+}
+
+var RANKING_LOG_CELL_MAX = 49000;
+
+/** JSON strings of `report`, each under one cell's limit (results split in halves as needed). */
+function rankingReportChunks_(report) {
   var json = JSON.stringify(report);
-  if (json.length > 49000) {                       // one cell holds 50,000 characters
-    report.results.forEach(function (r) { r.raw = null; });
-    json = JSON.stringify(report).slice(0, 49000);
+  if (json.length <= RANKING_LOG_CELL_MAX) return [json];
+  var results = report.results || [];
+  if (results.some(function (r) { return r.raw; })) {
+    var lean = shallowCopy_(report);
+    lean.results = results.map(function (r) { var c = shallowCopy_(r); c.raw = null; return c; });
+    return rankingReportChunks_(lean);
   }
-  sheet.getRange(sheet.getLastRow() + 1, 1, 1, 4).setNumberFormat('@')
-    .setValues([[new Date().toISOString(), report.tab, json, 'false']]);
+  if (results.length <= 1) {                        // one result alone is too long: shorten its texts
+    var single = shallowCopy_(report);
+    single.errors = (report.errors || []).slice(0, 20);
+    single.results = results.map(function (r) {
+      var c = shallowCopy_(r);
+      Object.keys(c).forEach(function (k) { if (typeof c[k] === 'string') c[k] = c[k].slice(0, 2000); });
+      return c;
+    });
+    return [JSON.stringify(single)];
+  }
+  var half = Math.ceil(results.length / 2);
+  var first = shallowCopy_(report), second = shallowCopy_(report);
+  first.results = results.slice(0, half);
+  second.results = results.slice(half);
+  second.errors = [];                               // run-level errors travel with the first part only
+  return rankingReportChunks_(first).concat(rankingReportChunks_(second));
+}
+
+function shallowCopy_(obj) {
+  var out = {};
+  Object.keys(obj).forEach(function (k) { out[k] = obj[k]; });
+  return out;
 }
 
 /** Resend saved reports. Add an hourly time trigger for this, or run it by hand. */
@@ -137,7 +176,14 @@ function resendRankingLog() {
   rows.forEach(function (row, i) {
     if (String(row[3]).toLowerCase() === 'true') return;
     var report;
-    try { report = JSON.parse(row[2]); } catch (err) { return; }
+    try {
+      report = JSON.parse(row[2]);
+    } catch (err) {
+      // Round 11: say so instead of skipping silently (rows saved before the split fix).
+      console.error('%s row %s is not readable JSON and cannot be resent: %s', RANKING_LOG_SHEET, i + 2, err);
+      sheet.getRange(i + 2, 4).setValue('unreadable');
+      return;
+    }
     if (postRankingReport_(report)) sheet.getRange(i + 2, 4).setValue('true');
   });
 }

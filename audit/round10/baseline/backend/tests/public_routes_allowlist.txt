@@ -1,0 +1,84 @@
+# ARCH-008: endpoints that do NOT use a shared session dependency
+# (utils.permissions get_current_user / get_optional_user / require_* / FeatureChecker,
+# or services.workplace_access_service). Each one authenticates another way on purpose:
+# login/register/reset/health are public; extension, capture and tool endpoints use
+# tickets or API keys; report asset links are HMAC-signed; webhooks use a shared secret;
+# /api/debug/pool answers local requests only.
+# tests/route_auth_guard_smoke.py fails when a NEW endpoint is missing from both.
+# Adding a line here is a security review decision - say why in the PR.
+GET /
+GET /api/ai-library/google/callback
+GET /api/ai-library/preview/{token}
+GET /api/auth/avatar
+GET /api/auth/departments
+GET /api/auth/me
+GET /api/avatars/{key}
+GET /api/clients/active
+GET /api/debug/pool
+GET /api/extension-release/extension.zip
+GET /api/extension-release/version.json
+GET /api/health
+GET /api/health/live
+GET /api/it-tools/launch/{ticket}
+GET /api/reports/asset/{record_id}
+GET /api/tasks/my-active
+GET /docs
+GET /docs/oauth2-redirect
+GET /openapi.json
+GET /redoc
+POST /api/auth/forgot-password
+POST /api/auth/login
+POST /api/auth/logout
+POST /api/auth/register
+POST /api/auth/reset-password
+POST /api/it-tools/extension/chatgpt/subscription
+POST /api/it-tools/extension/claude/subscription
+POST /api/it-tools/extension/elevenlabs/balance
+POST /api/it-tools/extension/envato/subscription
+POST /api/it-tools/extension/epidemic-sound/balance
+POST /api/it-tools/extension/figma/subscription
+POST /api/it-tools/extension/flow/balance
+POST /api/it-tools/extension/freepik/balance
+POST /api/it-tools/extension/heygen/balance
+POST /api/it-tools/extension/higgsfield/balance
+POST /api/it-tools/extension/kling/balance
+POST /api/it-tools/extension/kling/trade-credits
+POST /api/it-tools/extension/session/release
+POST /api/it-tools/extension/session/status
+POST /api/it-tools/extension/splice/subscription
+POST /api/it-tools/extension/suno/balance
+POST /api/it-tools/extension/usage-event
+POST /api/providers/claude-code/connect
+POST /api/providers/claude-code/disconnect
+POST /api/providers/claude-code/otlp/v1/logs
+POST /api/providers/claude-code/otlp/v1/metrics
+POST /api/providers/claude-code/otlp/v1/traces
+POST /api/providers/cursor/capture/prompts
+POST /api/providers/cursor/connect
+POST /api/providers/elevenlabs/capture/events
+POST /api/providers/envato/capture/events
+POST /api/providers/envato/capture/health
+POST /api/providers/envato/sync/cursor
+POST /api/providers/epidemicsound/capture/events
+POST /api/providers/epidemicsound/capture/health
+POST /api/providers/figma/capture/events
+POST /api/providers/flow/capture/assets/needed
+POST /api/providers/flow/capture/assets/{media_id}
+POST /api/providers/flow/capture/events
+POST /api/providers/freepik/capture/events
+POST /api/providers/freepik/capture/health
+POST /api/providers/freepik/sync/cursor
+POST /api/providers/grammarly-docs/capture/events
+POST /api/providers/heygen/capture/events
+POST /api/providers/heygen/capture/health
+POST /api/providers/heygen/sync/cursor
+POST /api/providers/higgsfield/capture/events
+POST /api/providers/higgsfield/capture/health
+POST /api/providers/higgsfield/sync/cursor
+POST /api/providers/splice/capture/events
+POST /api/providers/splice/capture/health
+POST /api/providers/suno/capture/events
+POST /api/sheet-activity
+POST /api/sheets/ranking-results
+WS /api/it-tools/extension/session/presence
+WS /ws/notifications

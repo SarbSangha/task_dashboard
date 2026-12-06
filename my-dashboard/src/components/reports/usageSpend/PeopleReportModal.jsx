@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ToolLogo, { toolColor } from '../../common/ToolLogo';
 import Dropdown from './Dropdown';
+import { csvSafeCell } from '../utils/csvSafe';
 import {
   Avatar,
   DeptPill,
@@ -119,7 +120,7 @@ export default function PeopleReportModal({ open, onClose, users, log, period, l
       headers.join(','),
       ...rows.map((u) =>
         [u.userName, u.department, u.toolsUsedText, u.topClient, u.generations, u.activeDays, u.credits, u.spendRupees, u.avgSpendPerOutput, u.sharePct]
-          .map((v) => `"${v == null ? '' : String(v).replace(/"/g, '""')}"`)
+          .map((v) => `"${csvSafeCell(v).replace(/"/g, '""')}"`)
           .join(',')
       ),
     ];

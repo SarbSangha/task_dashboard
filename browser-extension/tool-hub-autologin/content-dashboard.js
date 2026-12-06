@@ -9,25 +9,27 @@ const EXTENSION_WINDOW_LAUNCH_MESSAGE_TYPE = 'RMW_TOOL_HUB_EXTENSION_WINDOW_LAUN
 const EXTENSION_WINDOW_LAUNCH_RESULT_MESSAGE_TYPE = 'RMW_TOOL_HUB_EXTENSION_WINDOW_LAUNCH_RESULT';
 const EXTENSION_AUTH_SYNC_MESSAGE_TYPE = 'TOOL_HUB_SYNC_AUTH_CONTEXT';
 const MAX_LAUNCH_USES = 3;
+// Exact dashboard hosts only. Never trust a hosting suffix such as
+// *.onrender.com or *.workers.dev: anyone can create a free page there, and a
+// trusted page can redirect the extension (and the user's session token) to
+// its own server. Keep this list identical to DASHBOARD_HOSTS in
+// background-main.js and to the content-dashboard.js matches in manifest.json.
 const DASHBOARD_HOSTS = new Set([
   'dashboard.ritzmediaworld.in',
   'dashboard.ritzmediaworld.com',
+  'task-dashboard-fg5d.onrender.com',
+  'task-dashboard-1-um9m.onrender.com',
   'localhost',
   '127.0.0.1',
-  '192.168.1.15',
 ]);
-const DASHBOARD_HOST_SUFFIXES = [
-  '.ritzmediaworld.in',
-  '.ritzmediaworld.com',
-  '.onrender.com',
-  '.workers.dev',
-];
+// Local development hosts (this computer only) are the only ones allowed over
+// plain http. The office LAN IP 192.168.1.15 is no longer trusted (SEC-004).
+const DASHBOARD_LOCAL_HOSTS = new Set(['localhost', '127.0.0.1']);
 
 function isAllowedDashboardPage() {
   const hostname = `${window.location.hostname || ''}`.toLowerCase();
-  if (DASHBOARD_HOSTS.has(hostname)) return true;
-  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(hostname)) return true;
-  return DASHBOARD_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
+  if (!DASHBOARD_HOSTS.has(hostname)) return false;
+  return window.location.protocol === 'https:' || DASHBOARD_LOCAL_HOSTS.has(hostname);
 }
 // tool da na standardize karna
 function normalizeToolSlug(value) {
@@ -334,8 +336,15 @@ function queueSync(options = {}) {
 // "last confirmed at" timestamp every call), so this costs one cheap runtime
 // message every few seconds, not a real storage churn.
 const TOKEN_POLL_INTERVAL_MS = 3000;
+// PERF-005 (round 10): ONE poll (a second 5 s interval did the same sync), and a hidden
+// dashboard tab resyncs every 30 s instead of every 3 s - capture keeps working while the
+// dashboard sits in the background, and focus / visibility / storage events resync at once.
+const HIDDEN_POLL_EVERY_N_TICKS = 10;
+let tokenPollTick = 0;
 function pollForTokenChange() {
   if (!isAllowedDashboardPage()) return;
+  tokenPollTick += 1;
+  if (document.hidden && tokenPollTick % HIDDEN_POLL_EVERY_N_TICKS !== 0) return;
   syncSessionToken().catch(() => {});
 }
 
@@ -375,15 +384,8 @@ window.addEventListener('message', (event) => {
     requestIncognitoWindow(event.data);
   }
 });
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) {
-    queueSync();
-  }
-});
-
-window.setInterval(() => {
-  syncSessionToken().catch(() => {});
-}, 5000);
+// (PERF-005, round 10: a duplicate visibilitychange resync and a second 5 s sync
+// interval were removed - the listener and the poll above already cover both.)
 
 ignoreChromePromise(chrome.storage?.local?.remove?.('rememberedToolLaunches'));
 queueSync();

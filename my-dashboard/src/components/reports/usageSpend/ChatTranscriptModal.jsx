@@ -1,3 +1,4 @@
+import { safeHref } from '../../../utils/safeUrl';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { creditReportAPI } from '../../../services/reports';
@@ -181,7 +182,7 @@ export default function ChatTranscriptModal({ row, onClose, notify }) {
             Copy chat
           </button>
           {data?.webUrl && (
-            <a className="zrs-btn" href={data.webUrl} target="_blank" rel="noopener noreferrer">
+            <a className="zrs-btn" href={safeHref(data.webUrl)} target="_blank" rel="noopener noreferrer">
               <Icon d={ICONS.external} size={14} />
               Open in {row.tool}
             </a>

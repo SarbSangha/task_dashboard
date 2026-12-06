@@ -37,8 +37,11 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
+
+from utils.safe_fetch import fetch_to_spool  # SEC-028 / LEAK-002: public hosts only, size-capped, streamed
 from sqlalchemy.orm import Session
 
+from utils.mirror_errors import changed_since_loaded, is_transient_mirror_error, snapshot_row, still_retryable  # round 9
 from providers.elevenlabs.constants import CONTENT_GENERATION_SOURCE_BY_MODALITY, PROVIDER
 from providers.elevenlabs.models import ElevenlabsGeneration
 from utils import r2_storage
@@ -114,16 +117,17 @@ def _mirror_one_asset(http_client: httpx.Client, r2_client, *, source_urls: list
     last_exc: Optional[Exception] = None
     for source_url in source_urls:
         try:
-            response = http_client.get(source_url, timeout=FETCH_TIMEOUT_SECONDS)
-            response.raise_for_status()
+            body, content_type, _size = fetch_to_spool(http_client, source_url, timeout=FETCH_TIMEOUT_SECONDS)
         except Exception as exc:  # noqa: BLE001 - try the next candidate, only the last failure is ever raised
             last_exc = exc
             continue
         finally:
             time.sleep(REQUEST_PACING_SECONDS)
-        content_type = response.headers.get("content-type", "application/octet-stream")
-        key = f"{key_prefix}{_guess_extension(source_url, content_type)}"
-        r2_storage.put_object(key, response.content, content_type=content_type, client=r2_client)
+        try:
+            key = f"{key_prefix}{_guess_extension(source_url, content_type)}"
+            r2_storage.put_fileobj(key, body, content_type=content_type, client=r2_client)
+        finally:
+            body.close()
         return key
     raise last_exc
 
@@ -147,6 +151,13 @@ def _mirror_generation(db: Session, generation: ElevenlabsGeneration, *, http_cl
             http_client, r2_client, source_urls=asset_candidates, key_prefix=f"{key_root}-asset",
         )
     except Exception as exc:  # noqa: BLE001 - deliberately broad: any fetch/upload failure is just "failed", not a crash
+        # Round 9 (REL-B4-06): a temporary problem (timeout, DNS, 429/5xx, R2 5xx)
+        # leaves the row pending - the next sweep retries it - until the retry
+        # window after capture ends; only then, or for a permanent error, "failed".
+        if is_transient_mirror_error(exc) and still_retryable(generation):
+            generation.asset_mirror_attempted_at = datetime.utcnow()
+            generation.asset_mirror_error = f"retrying after a temporary error: {exc}"[:500]
+            return "retry"
         generation.asset_mirror_status = "failed"
         generation.asset_mirror_attempted_at = datetime.utcnow()
         generation.asset_mirror_error = str(exc)[:500]
@@ -201,19 +212,29 @@ def mirror_pending_generations(
     rows = query.order_by(ElevenlabsGeneration.provider_created_at.desc()).limit(limit).all()
     if not rows:
         return stats
+    # Give the connection back before the downloads and R2 uploads below (they
+    # can take minutes on a slow CDN). The rows stay loaded (expire_on_commit
+    # is off) and each row's own commit takes a connection just for its write.
+    db.commit()
 
+    snapshots = {g.id: snapshot_row(ElevenlabsGeneration, g) for g in rows}  # round 9 (BUG-B4-01)
     r2_client = r2_storage.build_client()
     with httpx.Client(follow_redirects=True) as http_client:
         for generation in rows:
             stats["scanned"] += 1
             try:
                 outcome = _mirror_generation(db, generation, http_client=http_client, r2_client=r2_client)
+                if changed_since_loaded(db, ElevenlabsGeneration, generation, snapshots.get(generation.id)):
+                    # Round 9 (BUG-B4-01): someone else updated the row while we
+                    # downloaded (media push / admin upload / fresh link) - keep theirs.
+                    db.expire(generation)
+                    outcome = "superseded"
                 db.commit()
             except Exception as exc:  # noqa: BLE001 - a DB-layer failure on one row must not kill the whole sweep
                 db.rollback()
                 logger.warning("ElevenLabs asset mirror commit failed for generation id=%s: %s", generation.id, exc)
                 continue
-            stats[outcome] += 1
+            stats[outcome] = stats.get(outcome, 0) + 1
 
     return stats
 

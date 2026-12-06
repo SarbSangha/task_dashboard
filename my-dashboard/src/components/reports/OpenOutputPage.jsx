@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { creditReportAPI } from '../../services/reports';
 import { savePendingOutput } from '../../utils/pendingOutput';
+import { safeHref } from '../../utils/safeUrl';
 
 /**
  * Landing page for the Credit Report workbook's "Open output" links
@@ -54,7 +55,12 @@ export default function OpenOutputPage() {
     let cancelled = false;
     creditReportAPI.outputUrl(parsed.tool, parsed.id)
       .then((data) => {
-        if (!cancelled && data?.url) window.location.replace(data.url);
+        if (cancelled || !data?.url) return;
+        // Only ever navigate to an http(s) address (SEC-015): the URL comes
+        // from captured third-party data and runs with no click.
+        const target = safeHref(data.url);
+        if (target) window.location.replace(target);
+        else setError('This output link is not a web address, so it was blocked.');
       })
       .catch((err) => {
         if (cancelled) return;

@@ -1,3 +1,4 @@
+import { safeHref } from '../../utils/safeUrl';
 import React, { useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -18,7 +19,7 @@ function renderPreviewBody(file, previewUrl) {
       <div className="file-preview-modal-empty">
         <p>Preview is not available for this file.</p>
         {downloadUrl ? (
-          <a href={downloadUrl} className="file-preview-modal-download">
+          <a href={safeHref(downloadUrl)} className="file-preview-modal-download">
             Download file
           </a>
         ) : null}
@@ -43,14 +44,14 @@ function renderPreviewBody(file, previewUrl) {
   }
 
   if (previewKind === 'pdf' || previewKind === 'frame') {
-    return <iframe src={previewUrl} title={label} className="file-preview-modal-frame" />;
+    return <iframe src={safeHref(previewUrl)} title={label} className="file-preview-modal-frame" />;
   }
 
   return (
     <div className="file-preview-modal-empty">
       <p>This file type cannot be previewed inside the dashboard yet.</p>
       {downloadUrl ? (
-        <a href={downloadUrl} className="file-preview-modal-download">
+        <a href={safeHref(downloadUrl)} className="file-preview-modal-download">
           Download file
         </a>
       ) : null}

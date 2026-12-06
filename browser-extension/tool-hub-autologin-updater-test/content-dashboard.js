@@ -9,25 +9,33 @@ const EXTENSION_WINDOW_LAUNCH_MESSAGE_TYPE = 'RMW_TOOL_HUB_EXTENSION_WINDOW_LAUN
 const EXTENSION_WINDOW_LAUNCH_RESULT_MESSAGE_TYPE = 'RMW_TOOL_HUB_EXTENSION_WINDOW_LAUNCH_RESULT';
 const EXTENSION_AUTH_SYNC_MESSAGE_TYPE = 'TOOL_HUB_SYNC_AUTH_CONTEXT';
 const MAX_LAUNCH_USES = 3;
+// Exact dashboard hosts only. Never trust a hosting suffix such as
+// *.onrender.com or *.workers.dev: anyone can create a free page there, and a
+// trusted page can redirect the extension (and the user's session token) to
+// its own server. Keep this list identical to DASHBOARD_HOSTS in
+// background-main.js and to the content-dashboard.js matches in manifest.json.
 const DASHBOARD_HOSTS = new Set([
   'dashboard.ritzmediaworld.in',
   'dashboard.ritzmediaworld.com',
+  'task-dashboard-fg5d.onrender.com',
+  'task-dashboard-1-um9m.onrender.com',
   'localhost',
   '127.0.0.1',
-  '192.168.1.15',
 ]);
-const DASHBOARD_HOST_SUFFIXES = [
-  '.ritzmediaworld.in',
-  '.ritzmediaworld.com',
-  '.onrender.com',
-  '.workers.dev',
-];
+// Local development hosts (this computer only) are the only ones allowed over
+// plain http. The office LAN IP 192.168.1.15 is no longer trusted (SEC-004).
+const DASHBOARD_LOCAL_HOSTS = new Set(['localhost', '127.0.0.1']);
+// Round 11 (SEC-R11-E-03): a local dashboard is trusted only on its own ports - the Vite dev
+// server (5173), Vite preview (4173) and the backend serving the built dashboard (8000). Any
+// other local web app (another project's dev server, a tool, a malicious dev dependency) on
+// localhost could otherwise point the extension at its own API server with its own token.
+const DASHBOARD_LOCAL_PORTS = new Set(['5173', '4173', '8000']);
 
 function isAllowedDashboardPage() {
   const hostname = `${window.location.hostname || ''}`.toLowerCase();
-  if (DASHBOARD_HOSTS.has(hostname)) return true;
-  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(hostname)) return true;
-  return DASHBOARD_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
+  if (!DASHBOARD_HOSTS.has(hostname)) return false;
+  if (DASHBOARD_LOCAL_HOSTS.has(hostname)) return DASHBOARD_LOCAL_PORTS.has(`${window.location.port || ''}`);
+  return window.location.protocol === 'https:';
 }
 // tool da na standardize karna
 function normalizeToolSlug(value) {
@@ -57,38 +65,12 @@ function ignoreChromePromise(result) {
   }
 }
 
+// Round 11 (BUG-R11-E-06): saved by the service worker, under the same lock as every other
+// write of the launch records - this page used to rewrite pendingExtensionLaunches itself,
+// racing the worker's consumePendingLaunch.
 async function savePendingLaunch(detail) {
-  const toolSlug = normalizeToolSlug(detail?.toolSlug);
-  const ticket = `${detail?.ticket || ''}`.trim();
-  const expiresAt = Number(detail?.expiresAt || 0);
-  const hostname = normalizeHostname(detail?.launchUrl || detail?.hostname);
-
-  if (!toolSlug || !ticket || !expiresAt) {
-    return;
-  }
-
-  const stored = await chrome.storage.local.get(['pendingExtensionLaunches']);
-  const launches = { ...(stored.pendingExtensionLaunches || {}) };
-  const now = Date.now();
-
-  Object.keys(launches).forEach((key) => {
-    const item = launches[key];
-    if (!item || Number(item.expiresAt || 0) <= now) {
-      delete launches[key];
-    }
-  });
-
-  launches[toolSlug] = {
-    ticket,
-    expiresAt,
-    hostname,
-    usageTrackingTicket: `${detail?.usageTrackingTicket || ''}`.trim(),
-    usageTrackingTicketExpiresAt: Number(detail?.usageTrackingTicketExpiresAt || 0),
-    remainingUses: MAX_LAUNCH_USES,
-    savedAt: now,
-  };
-
-  await chrome.storage.local.set({ pendingExtensionLaunches: launches });
+  const response = await chrome.runtime.sendMessage({ type: 'TOOL_HUB_SAVE_PENDING_LAUNCH', detail });
+  if (response && response.ok === false && response.error) throw new Error(response.error);
 }
 
 function emitLaunchStored(toolSlug) {
@@ -158,12 +140,11 @@ function appendExtensionLaunchParams(launchUrl, detail) {
 
   try {
     const url = new URL(rawUrl);
-    if (ticket && !url.searchParams.get('rmw_extension_ticket')) {
-      url.searchParams.set('rmw_extension_ticket', ticket);
-    }
-    if (usageTicket && !url.searchParams.get('rmw_usage_ticket')) {
-      url.searchParams.set('rmw_usage_ticket', usageTicket);
-    }
+    // Round 11 (SEC-R11-F2-04): tickets only in the #fragment (SEC-057) - this incognito path
+    // (always used for ChatGPT and Flow) still put them in the QUERY, which the browser sends
+    // to the tool's servers on the first request. Content scripts read the fragment.
+    url.searchParams.delete('rmw_extension_ticket');
+    url.searchParams.delete('rmw_usage_ticket');
     if (toolSlug && !url.searchParams.get('rmw_tool_slug')) {
       url.searchParams.set('rmw_tool_slug', toolSlug);
     }
@@ -334,8 +315,15 @@ function queueSync(options = {}) {
 // "last confirmed at" timestamp every call), so this costs one cheap runtime
 // message every few seconds, not a real storage churn.
 const TOKEN_POLL_INTERVAL_MS = 3000;
+// PERF-005 (round 10): ONE poll (a second 5 s interval did the same sync), and a hidden
+// dashboard tab resyncs every 30 s instead of every 3 s - capture keeps working while the
+// dashboard sits in the background, and focus / visibility / storage events resync at once.
+const HIDDEN_POLL_EVERY_N_TICKS = 10;
+let tokenPollTick = 0;
 function pollForTokenChange() {
   if (!isAllowedDashboardPage()) return;
+  tokenPollTick += 1;
+  if (document.hidden && tokenPollTick % HIDDEN_POLL_EVERY_N_TICKS !== 0) return;
   syncSessionToken().catch(() => {});
 }
 
@@ -394,15 +382,8 @@ window.addEventListener('message', (event) => {
     requestIncognitoWindow(event.data);
   }
 });
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) {
-    queueSync();
-  }
-});
-
-window.setInterval(() => {
-  syncSessionToken().catch(() => {});
-}, 5000);
+// (PERF-005, round 10: a duplicate visibilitychange resync and a second 5 s sync
+// interval were removed - the listener and the poll above already cover both.)
 
 ignoreChromePromise(chrome.storage?.local?.remove?.('rememberedToolLaunches'));
 queueSync();

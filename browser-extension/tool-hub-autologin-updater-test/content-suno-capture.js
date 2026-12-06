@@ -1146,21 +1146,48 @@ async function walkSunoReconciliation() {
     return;
   }
 
-  let newestSeenThisWalk = null;
+  // Round 11 (BUG-R11-E-09): the cursor used to move to the NEWEST row even while that clip was
+  // still generating, so a song that finished while no Suno tab watched was never reported
+  // again (no final status, no audio). Rows older than the cursor are never revisited, so the
+  // cursor now stops just below the OLDEST clip still in progress - those clips are walked
+  // (and re-reported, which the backend dedupes) until they finish.
+  const walked = [];
   for (const row of rows) {
     const id = getSunoRowIdentity(row);
     if (id && lastSeenId && id === lastSeenId) break; // reached a row already seen last walk - nothing new past this point
     await reportSunoClipRow(row, { isReconciliation: true });
     if (sunoRowIsReadyForDownload(row)) proactivelyFetchSunoAudio(row);
-    if (!newestSeenThisWalk && id) newestSeenThisWalk = id;
+    walked.push({ id, inProgress: sunoRowStillInProgress(row) });
   }
+  const nextCursor = nextSunoCursor(walked, lastSeenId);
 
   if (json.has_more) {
     console.debug('[RMW Suno Sync] feed response indicates more pages exist - pagination not attempted this walk (request cursor shape unconfirmed, see this file\'s header)');
   }
 
-  await patchSunoSyncState({ lastSeenId: newestSeenThisWalk || lastSeenId });
-  console.debug('[RMW Suno Sync] walk finished', { lastSeenId: newestSeenThisWalk || lastSeenId });
+  await patchSunoSyncState({ lastSeenId: nextCursor });
+  console.debug('[RMW Suno Sync] walk finished', { lastSeenId: nextCursor });
+}
+
+// A clip Suno is still making (queued -> submitted -> streaming). One stuck in that state for
+// SUNO_IN_PROGRESS_MAX_AGE_MS no longer holds the cursor back. Unknown statuses (error...) are final.
+const SUNO_IN_PROGRESS_STATUSES = new Set(['queued', 'submitted', 'streaming']);
+const SUNO_IN_PROGRESS_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+
+function sunoRowStillInProgress(row) {
+  if (!SUNO_IN_PROGRESS_STATUSES.has(`${row?.status || ''}`.toLowerCase())) return false;
+  const createdAt = Date.parse(row?.created_at || row?.createdAt || '');
+  return !Number.isFinite(createdAt) || Date.now() - createdAt < SUNO_IN_PROGRESS_MAX_AGE_MS;
+}
+
+// walked: this walk's rows, newest first, as {id, inProgress}. Everything older than the cursor
+// must be final, so the new cursor is the row just older than the oldest in-progress one (with
+// none in progress: the newest row). When no such row was walked, the old cursor stays.
+function nextSunoCursor(walked, previousCursor) {
+  let oldestInProgress = -1;
+  walked.forEach((row, index) => { if (row.inProgress) oldestInProgress = index; });
+  const candidate = walked.slice(oldestInProgress + 1).find((row) => row.id);
+  return candidate?.id || previousCursor || null;
 }
 
 // Accelerated one-off poll fired after arming (see armSunoGeneration) so

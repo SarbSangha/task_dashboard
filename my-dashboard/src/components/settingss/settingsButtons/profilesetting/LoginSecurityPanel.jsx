@@ -19,8 +19,13 @@ const LoginSecurityPanel = ({ isOpen, onClose }) => {
   const handleToggle = () => {
     const newValue = toggle();
     setSyncedEnabled(newValue);
-    setMessage(newValue ? 'You will stay logged in for 30 days.' : 'Your session will now expire after 24 hours.');
-    setTimeout(() => setMessage(''), 3000);
+    // Round 9 (SEC-F4-02): the session length is fixed when you sign in - this switch
+    // can't change the current one (it used to claim it did). It sets the default for
+    // the next sign-in; to end this session on a shared computer, log out.
+    setMessage(newValue
+      ? 'From your next sign-in you will stay logged in for 30 days.'
+      : 'From your next sign-in your session will end after 24 hours. To end this session now, log out.');
+    setTimeout(() => setMessage(''), 5000);
   };
 
   const handleOpenForgotPassword = () => {
@@ -36,7 +41,7 @@ const LoginSecurityPanel = ({ isOpen, onClose }) => {
       onClose={onClose}
       footer={(
         <span className="sps-footer-note">
-          Tip: turn off “Keep me logged in” on shared or public computers.
+          Tip: on shared or public computers, turn this off and log out when you are done.
         </span>
       )}
     >
@@ -55,7 +60,7 @@ const LoginSecurityPanel = ({ isOpen, onClose }) => {
             <label className="sps-row-text" htmlFor="keepLoggedIn" style={{ cursor: 'pointer' }}>
               <span className="sps-row-title">Keep me logged in</span>
               <span className="sps-row-hint">
-                {syncedEnabled ? 'On — you stay signed in for 30 days.' : 'Off — your session ends after 24 hours.'}
+                {syncedEnabled ? 'On — next sign-in stays signed in for 30 days.' : 'Off — next sign-in ends after 24 hours.'}
               </span>
             </label>
             <span className="sps-switch">

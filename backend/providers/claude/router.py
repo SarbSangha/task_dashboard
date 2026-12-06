@@ -174,9 +174,13 @@ def report_capture_health(
     current_user: User = Depends(require_user),
 ):
     tool = resolve_claude_tool(db)
-    credential_id = payload.credential_id
-    if tool and not credential_id:
-        credential = resolve_claude_credential(db, tool_id=tool.id, user_id=current_user.id)
+    # Round 9 (SEC-B4-04): the client's credential_id is only a hint, checked like
+    # every capture report (the caller's own / launched account) - never stored raw.
+    credential_id = None
+    if tool:
+        credential = resolve_claude_credential(
+            db, tool_id=tool.id, user_id=current_user.id, explicit_credential_id=payload.credential_id,
+        )
         credential_id = credential.id if credential else None
 
     record = record_health_ping(

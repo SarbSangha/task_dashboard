@@ -1,0 +1,84 @@
+Traceback (most recent call last):
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\urllib3\connectionpool.py", line 793, in urlopen
+    response = self._make_request(
+               ^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\urllib3\connectionpool.py", line 540, in _make_request
+    response = conn.getresponse()
+               ^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\urllib3\connection.py", line 638, in getresponse
+    httplib_response = super().getresponse()
+                       ^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Programs\Python\Python312\Lib\http\client.py", line 1430, in getresponse
+    response.begin()
+  File "C:\Users\sarbs\AppData\Local\Programs\Python\Python312\Lib\http\client.py", line 331, in begin
+    version, status, reason = self._read_status()
+                              ^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Programs\Python\Python312\Lib\http\client.py", line 300, in _read_status
+    raise RemoteDisconnected("Remote end closed connection without"
+http.client.RemoteDisconnected: Remote end closed connection without response
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\requests\adapters.py", line 696, in send
+    resp = conn.urlopen(
+           ^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\urllib3\connectionpool.py", line 847, in urlopen
+    retries = retries.increment(
+              ^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\urllib3\util\retry.py", line 510, in increment
+    raise reraise(type(error), error, _stacktrace)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\urllib3\util\util.py", line 38, in reraise
+    raise value.with_traceback(tb)
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\urllib3\connectionpool.py", line 793, in urlopen
+    response = self._make_request(
+               ^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\urllib3\connectionpool.py", line 540, in _make_request
+    response = conn.getresponse()
+               ^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\urllib3\connection.py", line 638, in getresponse
+    httplib_response = super().getresponse()
+                       ^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Programs\Python\Python312\Lib\http\client.py", line 1430, in getresponse
+    response.begin()
+  File "C:\Users\sarbs\AppData\Local\Programs\Python\Python312\Lib\http\client.py", line 331, in begin
+    version, status, reason = self._read_status()
+                              ^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Programs\Python\Python312\Lib\http\client.py", line 300, in _read_status
+    raise RemoteDisconnected("Remote end closed connection without"
+urllib3.exceptions.ProtocolError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Scripts\pip-audit.exe\__main__.py", line 7, in <module>
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\pip_audit\_cli.py", line 554, in audit
+    for spec, vulns in auditor.audit(source):
+                       ^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\pip_audit\_audit.py", line 68, in audit
+    for dep, vulns in self._service.query_all(specs):
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\pip_audit\_service\interface.py", line 180, in query_all
+    yield self.query(spec)
+          ^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\pip_audit\_service\pypi.py", line 64, in query
+    response: requests.Response = self.session.get(url=url, timeout=self.timeout)
+                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\requests\sessions.py", line 671, in get
+    return self.request("GET", url, params=params, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\requests\sessions.py", line 651, in request
+    resp = self.send(prep, **send_kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\requests\sessions.py", line 784, in send
+    r = adapter.send(request, **kwargs)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\cachecontrol\adapter.py", line 76, in send
+    resp = super().send(request, stream, timeout, verify, cert, proxies)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sarbs\AppData\Local\Temp\claude\02cc8658122c366e\bfda1dd9-239b-4aeb-a6d8-16758e218c47\scratchpad\scanvenv\Lib\site-packages\requests\adapters.py", line 711, in send
+    raise ConnectionError(err, request=request)
+requests.exceptions.ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))

@@ -124,6 +124,19 @@ GROUPS = "Groups"
 # The filter-sync macro (vba/ThisWorkbook.cls, built into vba/vbaProject.bin by vba/build_vba.ps1):
 # a filter picked on any sheet becomes every sheet's. The workbook is saved as .xlsm.
 VBA_DIR = Path(__file__).resolve().parent / "vba"
+# Round 9 (SEC-B5-09): the macro binary is pinned - a swapped vbaProject.bin would be
+# embedded in every export users are told to open with macros on. After rebuilding it
+# with build_vba.ps1 (and reviewing the .cls/.frm diff), update this hash.
+VBA_PROJECT_SHA256 = "259bd465c1550919a98f5473ab2c56cafc6e6cee386854406ed15583fda3c096"
+
+
+def pinned_vba_project() -> bytes:
+    import hashlib
+
+    data = (VBA_DIR / "vbaProject.bin").read_bytes()
+    if hashlib.sha256(data).hexdigest() != VBA_PROJECT_SHA256:
+        raise RuntimeError("vbaProject.bin does not match its pinned hash - refusing to embed the macro")
+    return data
 
 # Every sheet has its own filter bar (an Excel cell can be picked from in one
 # place only, so one set of filters cannot be changed from every sheet). A
@@ -2477,7 +2490,7 @@ def write_dashboard_workbook(data: DashboardData, path: str, *, initial: Optiona
     for name, refs in merges.items():
         apply_merges(path, name, refs)
     if macros:
-        add_vba_project(path, (VBA_DIR / "vbaProject.bin").read_bytes())
+        add_vba_project(path, pinned_vba_project())
 
 
 def generate_dashboard_workbook(db: Session, filters: ReportFilters, path: str, *, dashboard_url: str = "",

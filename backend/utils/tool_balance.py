@@ -22,6 +22,7 @@ and parse_flow_credits below.
 
 from __future__ import annotations
 
+import math
 import logging
 from datetime import datetime, timedelta
 from typing import Iterable, Optional
@@ -49,7 +50,11 @@ def _number(value) -> Optional[float]:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    return number if number == number and number >= 0 else None     # rejects NaN and negatives
+    # Round 9 (BUG-B3-05): also rejects Infinity / 1e999 (int(inf) raised OverflowError
+    # -> 500) and anything above the sane cap.
+    if not math.isfinite(number) or number < 0 or number > MAX_REASONABLE_BALANCE:
+        return None
+    return number
 
 
 def _iso_to_dt(value) -> Optional[datetime]:

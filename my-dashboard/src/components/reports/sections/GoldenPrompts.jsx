@@ -1,3 +1,4 @@
+import { safeHref } from '../../../utils/safeUrl';
 import React, { useMemo, useState } from 'react';
 import PromptDetailModal from './PromptDetailModal';
 import { useQuery, keepPreviousData } from '@tanstack/react-query';
@@ -41,7 +42,7 @@ const PromptExtras = ({ item }) => {
           {outputs.map((u, i) => (
             <a
               key={u}
-              href={u}
+              href={safeHref(u)}
               target="_blank"
               rel="noopener noreferrer"
               className="rpt-golden-output"

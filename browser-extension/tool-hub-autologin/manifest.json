@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "RMW Tool Hub Auto Login",
   "description": "Auto-fills approved company tool credentials from the RMW Tool Hub.",
-  "version": "0.1.91",
+  "version": "0.1.92",
   "incognito": "split",
   "icons": {
     "16": "icons/icon16.png",
@@ -14,7 +14,6 @@
   "host_permissions": [
     "http://localhost/*",
     "http://127.0.0.1/*",
-    "http://192.168.1.15/*",
     "https://localhost/*",
     "https://127.0.0.1/*",
     "https://dashboard.ritzmediaworld.in/*",
@@ -25,7 +24,6 @@
     "http://dashboard.ritzmediaworld.com/*",
     "https://*.ritzmediaworld.com/*",
     "http://*.ritzmediaworld.com/*",
-    "https://192.168.1.15/*",
     "https://behance.net/*",
     "https://*.behance.net/*",
     "https://auth.services.adobe.com/*",
@@ -81,8 +79,8 @@
     "https://login.microsoftonline.com/*",
     "https://login.live.com/*",
     "https://login.microsoft.com/*",
-    "https://*.onrender.com/*",
-    "https://*.workers.dev/*"
+    "https://task-dashboard-fg5d.onrender.com/*",
+    "https://task-dashboard-1-um9m.onrender.com/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -91,21 +89,13 @@
     {
       "matches": [
         "https://dashboard.ritzmediaworld.in/*",
-        "http://dashboard.ritzmediaworld.in/*",
-        "https://*.ritzmediaworld.in/*",
-        "http://*.ritzmediaworld.in/*",
         "https://dashboard.ritzmediaworld.com/*",
-        "http://dashboard.ritzmediaworld.com/*",
-        "https://*.ritzmediaworld.com/*",
-        "http://*.ritzmediaworld.com/*",
-        "https://*.onrender.com/*",
-        "https://*.workers.dev/*",
+        "https://task-dashboard-fg5d.onrender.com/*",
+        "https://task-dashboard-1-um9m.onrender.com/*",
         "http://localhost/*",
         "http://127.0.0.1/*",
-        "http://192.168.1.15/*",
         "https://localhost/*",
-        "https://127.0.0.1/*",
-        "https://192.168.1.15/*"
+        "https://127.0.0.1/*"
       ],
       "js": ["content-dashboard.js"],
       "run_at": "document_idle"

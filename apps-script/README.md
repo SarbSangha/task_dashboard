@@ -36,7 +36,13 @@ account.
 2. Replace the contents of `Code.gs` with this folder's `Code.gs` and save.
 3. **Project Settings → Script Properties**, add:
    - `BACKEND_URL` = `https://dashboard.ritzmediaworld.in/api/sheet-activity`
-   - `WEBHOOK_SECRET` = the same value as `SHEET_ACTIVITY_WEBHOOK_SECRET`
+   - `WEBHOOK_SECRET` = **this spreadsheet's own key**, not the shared secret. Print it on the
+     server (or any machine with the same `SHEET_ACTIVITY_WEBHOOK_SECRET`):
+     `cd backend && python scripts/sheet_activity_key.py <spreadsheet id>`.
+     Every editor of a sheet can read its script properties, so each sheet gets a key that
+     only works for that sheet. The shared secret is still accepted until you set
+     `SHEET_ACTIVITY_ACCEPT_SHARED_SECRET=0` - do that once every sheet has its own key
+     (round 10, SEC-059).
 4. In the editor, choose `setupTriggers` and click **Run**. Approve the
    permissions prompt. This installs three triggers:
    - `handleEdit` on edit

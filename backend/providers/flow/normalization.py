@@ -21,12 +21,15 @@ providers/freepik/normalization.py's module docstring describes).
 """
 import hashlib
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any, List, Optional
 
 from sqlalchemy.orm import Session
 
 from models_new import GenerationRecord
+from providers.normalize_retry import normalize_with_race_retry
+from providers.owner_guard import apply_attribution, guarded_merge, is_other_owners_row  # round 11 (SEC-R11-B4-01)
 from providers.flow.constants import (
     EVENT_TYPE_MEDIA_URL_RESOLVED,
     GENERATION_SOURCE_LIVE_CAPTURE,
@@ -121,6 +124,68 @@ def _find_existing_generation(db: Session, *, creation_id: Optional[str]) -> Opt
         .filter(FlowGeneration.provider == PROVIDER, FlowGeneration.provider_creation_id == creation_id)
         .first()
     )
+
+
+_TITLE_ELLIPSIS_RE = re.compile(r"(?:\.\.\.|…)\s*$")
+
+
+def _comparable(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+_TITLE_STOPWORDS = frozenset(
+    "a an the and or of in on at to for with by from is are it its as this that into over under without their his her "
+    "them he she we you your our one two some very more".split()
+)
+
+
+_TITLE_MIN_EXTRA_CHARS = 20  # same as content-flow.js FLOW_TITLE_MIN_EXTRA_CHARS
+
+
+def _title_words(text: str) -> list[str]:
+    return [w for w in re.split(r"[^a-z0-9]+", _comparable(text)) if len(w) >= 3 and w not in _TITLE_STOPWORDS]
+
+
+def _stem(word: str) -> str:
+    return re.sub(r"(ing|ings|ed|es|er|ers|ly|s|e)$", "", word) if len(word) > 4 else word
+
+
+def _words_match(a: str, b: str) -> bool:
+    x, y = _stem(a), _stem(b)
+    return x == y or (min(len(x), len(y)) >= 4 and (x.startswith(y) or y.startswith(x)))
+
+
+_TITLE_MIN_WORD_SHARE = 0.6  # same as content-flow.js FLOW_TITLE_MIN_WORD_SHARE
+
+
+def _summary_matches(stem: str, whole: str) -> bool:
+    title_words = _title_words(stem)
+    if len(title_words) < 2:
+        return False
+    prompt_words = _title_words(whole)
+    found = sum(1 for w in title_words if any(_words_match(w, p) for p in prompt_words))
+    return found >= 2 and found / len(title_words) >= _TITLE_MIN_WORD_SHARE
+
+
+def is_cut_title_of(title: Optional[str], full: Optional[str]) -> bool:
+    """True when `title` is Flow's shortened name for the prompt `full`, so a later
+    snapshot carrying it must not replace the full prompt the extension recorded
+    (content-flow.js withFullFlowPrompt). Flow's title forms (all seen 2026-12-01):
+    the prompt's first ~32 characters + "..."; a summary + "..." ("Residential tower
+    and residents ..."); a summary with no "..." ("Red racing car speeding") - the
+    summaries paraphrase, so words are compared by stem and most (60 %, at least 2) of
+    the title's words must be in the prompt. Without "..." the prompt must also be
+    clearly longer than the title."""
+    if not isinstance(title, str) or not isinstance(full, str):
+        return False
+    has_ellipsis = bool(_TITLE_ELLIPSIS_RE.search(title))
+    stem = _comparable(_TITLE_ELLIPSIS_RE.sub("", title))
+    whole = _comparable(full)
+    if not stem or len(whole) <= len(stem):
+        return False
+    if not has_ellipsis:
+        return len(whole) >= len(stem) + _TITLE_MIN_EXTRA_CHARS and _summary_matches(stem, whole)
+    return whole.startswith(stem) or _summary_matches(stem, whole)
 
 
 def _extract_fields(payload: dict) -> dict:
@@ -268,6 +333,10 @@ def normalize_capture_event(db: Session, event: FlowCaptureEvent) -> Optional[Fl
         return None
 
     existing = _find_existing_generation(db, creation_id=fields["provider_creation_id"])
+    if existing is not None and is_cut_title_of(fields.get("prompt"), existing.prompt):
+        # A later snapshot carries Flow's short title again ("… stamp i...");
+        # the full prompt the extension recorded stays (None never overwrites).
+        fields["prompt"] = fields["prompt_length"] = fields["prompt_hash"] = None
 
     is_reconciliation = event.ownership_confidence == "reconciliation"
     generation = existing or FlowGeneration(provider=PROVIDER)
@@ -280,6 +349,8 @@ def normalize_capture_event(db: Session, event: FlowCaptureEvent) -> Optional[Fl
     # outright older snapshot leaves stored columns untouched, and otherwise
     # a None never overwrites a value already present.
     is_stale_snapshot = (not is_new) and _is_stale_snapshot(generation, fields)
+    # Round 11 (SEC-R11-B4-01): someone else's generation seen by a teammate - providers/owner_guard.py.
+    other_owners_row = is_other_owners_row(generation, event, is_new=is_new)
     if is_stale_snapshot:
         logger.info(
             "flow normalization: keeping stored columns for creation_id=%s - "
@@ -290,9 +361,7 @@ def normalize_capture_event(db: Session, event: FlowCaptureEvent) -> Optional[Fl
             generation.provider_updated_at,
         )
     else:
-        for field_name, value in fields.items():
-            if is_new or value is not None:
-                setattr(generation, field_name, value)
+        guarded_merge(generation, fields, is_new=is_new, other_owners_row=other_owners_row, own_metadata="replace")
         # Generation settings (content-flow.js's metadata.rmwSettings) only
         # ride on live captures; a later snapshot without them must not
         # blank out what was already recorded.
@@ -302,18 +371,7 @@ def normalize_capture_event(db: Session, event: FlowCaptureEvent) -> Optional[Fl
 
     if not is_stale_snapshot:
         generation.source_capture_event_id = event.id
-    generation.tool_id = event.tool_id
-    generation.credential_id = event.credential_id
-    # Task Mapping - sticky like ownership below: only ever set from an event
-    # that actually carries a validated task, never cleared by a later
-    # reconciliation/history-scan re-normalization pass that naturally has
-    # no task attribution of its own.
-    if event.linked_task_id is not None:
-        generation.linked_task_id = event.linked_task_id
-        generation.linked_task_name = event.linked_task_name
-    if event.linked_client_id is not None:
-        generation.linked_client_id = event.linked_client_id
-        generation.linked_client_name = event.linked_client_name
+    apply_attribution(generation, event, other_owners_row=other_owners_row)  # round 11 (SEC-R11-B4-01)
     if not is_stale_snapshot:
         generation.generation_method = "history_scan" if is_reconciliation else "network_intercept"
         generation.generation_source = GENERATION_SOURCE_RECONCILIATION if is_reconciliation else GENERATION_SOURCE_LIVE_CAPTURE
@@ -438,15 +496,13 @@ def normalize_capture_events_batch(db: Session, events: List[FlowCaptureEvent]) 
         return stats
     pending_since_commit = 0
     for event in events:
-        savepoint = db.begin_nested()
         try:
-            generation = normalize_capture_event(db, event)
-            savepoint.commit()
+            # BUG-014 (round 10): one retry after a lost insert race (providers/normalize_retry.py).
+            generation = normalize_with_race_retry(db, normalize_capture_event, event)
             # A None return is the deliberate "no identity field in this
             # payload" skip, not a failure.
             stats["normalized" if generation is not None else "skipped"] += 1
         except Exception:
-            savepoint.rollback()
             stats["errors"] += 1
             logger.exception(
                 "flow normalization failed for capture_event_id=%s - skipped this cycle, "

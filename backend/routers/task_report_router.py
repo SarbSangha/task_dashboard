@@ -12,8 +12,10 @@ were for anything still calling them.
 """
 
 from __future__ import annotations
+from utils.xlsx_safe import xlsx_safe, xlsx_safe_row  # SEC-031
 
 import io
+import os
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
@@ -82,9 +84,16 @@ def _now():
     return datetime.now(timezone.utc)
 
 
+def _now_naive_utc():
+    """Naive-UTC 'now' for comparisons with the naive-UTC DateTime columns.
+    Comparing an aware datetime with a `timestamp without time zone` column makes
+    Postgres convert via the session TimeZone (see reports_router._utc_bound)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def deadline_state_expr():
     done_at = completed_at_expr()
-    now = _now()
+    now = _now_naive_utc()
     return case(
         (Task.deadline.is_(None), "no_deadline"),
         (and_(Task.status.in_(DONE), done_at.isnot(None), done_at <= Task.deadline), "met"),
@@ -111,8 +120,13 @@ def _any_assignee_subquery():
 
 
 def _ist_bounds(start: Optional[date], end: Optional[date]):
-    low = datetime.combine(start, time.min, tzinfo=IST) if start else None
-    high = datetime.combine(end + timedelta(days=1), time.min, tzinfo=IST) if end else None
+    """IST day bounds as naive-UTC instants, matching the naive-UTC columns
+    (same convention as reports_router._utc_bound)."""
+    def to_naive_utc(aware):
+        return aware.astimezone(timezone.utc).replace(tzinfo=None)
+
+    low = to_naive_utc(datetime.combine(start, time.min, tzinfo=IST)) if start else None
+    high = to_naive_utc(datetime.combine(end + timedelta(days=1), time.min, tzinfo=IST)) if end else None
     return low, high
 
 
@@ -375,7 +389,7 @@ def _kpis(query) -> dict:
         flag(Task.status.notin_(NOT_OPEN)),
         flag(Task.status.in_(DONE)),
         flag(Task.status.in_(CLOSED)),
-        flag(and_(Task.status.notin_(NOT_OPEN), Task.deadline.isnot(None), Task.deadline < _now())),
+        flag(and_(Task.status.notin_(NOT_OPEN), Task.deadline.isnot(None), Task.deadline < _now_naive_utc())),
         flag(and_(Task.status.in_(DONE), Task.deadline.isnot(None))),
         flag(and_(Task.status.in_(DONE), Task.deadline.isnot(None), done_at.isnot(None), done_at <= Task.deadline)),
     ).one()
@@ -458,7 +472,9 @@ def task_report_options(
     state = deadline_state_expr()
     deadline_counts = dict(base.with_entities(state, func.count(Task.id)).group_by(state).all())
     low, high = base.with_entities(func.min(Task.created_at), func.max(Task.created_at)).one()
-    to_ist = lambda v: v.astimezone(IST).date().isoformat() if v else None
+    # created_at is naive UTC: attach UTC before converting, or Python reads it
+    # as the host's local time and the range shifts by up to a day.
+    to_ist = lambda v: v.replace(tzinfo=timezone.utc).astimezone(IST).date().isoformat() if v else None
     return {
         "success": True,
         "statuses": [{"value": s, "label": STATUS_LABELS[s], "count": int(statuses.get(TaskStatus(s), 0))}
@@ -540,6 +556,16 @@ def task_report_detail(
     }
 
 
+def _history_ist(timestamp):
+    """Round 9 (BUG-B5-10): TaskStatusHistory.timestamp is naive UTC (datetime.utcnow);
+    it was written to the 'When (IST)' column unconverted - 5.5 h early."""
+    if not timestamp:
+        return None
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.astimezone(IST).replace(tzinfo=None)
+
+
 @router.get("/export.xlsx")
 def task_report_export(
     filters: TaskReportFilters = Depends(),
@@ -548,19 +574,67 @@ def task_report_export(
     db: Session = Depends(get_operational_db),
     current_user: User = Depends(require_admin),
 ):
+    """Round 9 (PERF-B5-11): the workbook is built in memory, so exports share the
+    RMW export's per-worker slot (RMW_EXPORT_MAX_CONCURRENT, 503 when busy)."""
+    from routers.rmw_data_export_router import _export_slot
+
+    with _export_slot(db=db):   # round 11 (PERF-R11-A-01): connection released while waiting
+        return _task_report_export(filters, sort, include_history, db, current_user)
+
+
+def _task_report_export(filters, sort, include_history, db, current_user):
     """Workbook: Summary (filters, KPIs, breakdowns), Tasks (one row per task)
     and, optionally, Status history (every status change)."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
-    from routers.rmw_data_export_router import TITLE_FONT, _style_header, _write_table
+    from openpyxl.utils import get_column_letter
+    from routers.rmw_data_export_router import BRAND_FILL, HEADER_FONT, TITLE_FONT, _write_table
 
     if sort not in SORTS:
         sort = "newest"
     query = apply_filters(db.query(Task), filters)
-    tasks = _order(query, sort).limit(EXPORT_CAP).all()
+    export_cap = max(1, int(os.getenv("TASK_EXPORT_CAP") or EXPORT_CAP))
+    # Round 9 (PERF-B5-11): the big JSON columns (attachments / submissions /
+    # assignee lists) are never written to the workbook - don't load 50,000 copies.
+    from sqlalchemy.orm import defer as _defer
+
+    tasks = (
+        _order(query, sort)
+        .options(_defer(Task.metadata_json), _defer(Task.current_assignee_ids_json), _defer(Task.approver_ids_json))
+        .limit(export_cap)
+        .all()
+    )
     rows = _task_rows(db, tasks)
     kpis = _kpis(query)
     by_id = {t.id: t for t in tasks}
+    # Round 9 (PERF-B5-11): read everything the workbook needs FIRST - the status
+    # history too, capped at TASK_EXPORT_MAX_HISTORY_ROWS - then give the pooled
+    # connection back before the (slow, CPU-heavy) workbook build. It used to stay
+    # checked out for the whole build of up to 50,000 tasks + all their history.
+    filter_description = "; ".join(filters.describe(db)) or "None (every task)"
+    generated_by = f"{current_user.name} ({current_user.email})"
+    task_text = {t.id: ((t.result_text or "")[:32000], (t.description or "")[:32000], t.task_number, t.title) for t in tasks}
+    history_rows = []
+    history_truncated = False
+    if include_history and tasks:
+        max_history = max(1, int(os.getenv("TASK_EXPORT_MAX_HISTORY_ROWS") or 200_000))
+        ids = [t.id for t in tasks]
+        for chunk_start in range(0, len(ids), 1000):
+            if len(history_rows) >= max_history:
+                history_truncated = True
+                break
+            chunk = ids[chunk_start:chunk_start + 1000]
+            for h, name in (
+                db.query(TaskStatusHistory, User.name).outerjoin(User, TaskStatusHistory.user_id == User.id)
+                .filter(TaskStatusHistory.task_id.in_(chunk))
+                .order_by(TaskStatusHistory.task_id.asc(), TaskStatusHistory.timestamp.asc())
+                .limit(max_history - len(history_rows) + 1).all()
+            ):
+                if len(history_rows) >= max_history:
+                    history_truncated = True
+                    break
+                history_rows.append((h.task_id, h.timestamp, h.status_from, h.status_to, h.action, name, h.comments))
+    db.close()
 
     def ist_naive(iso):
         if not iso:
@@ -568,19 +642,24 @@ def task_report_export(
         value = datetime.fromisoformat(iso.replace("Z", "+00:00"))
         return value.astimezone(IST).replace(tzinfo=None)
 
-    wb = Workbook()
-    ws = wb.active
+    # Round 10 (PERF-B5-11): Tasks / Status history STREAM (write-only workbook, rows go to
+    # temp files - 50,000 tasks were ~1M openpyxl cell objects in memory). The small
+    # Summary is still built cell by cell in a scratch workbook and copied in.
+    from utils.xlsx_stream import cell as _cell, copy_sheet_into, discard, stream_workbook
+
+    scratch = Workbook()
+    ws = scratch.active
     ws.title = "Summary"
     ws["A1"] = "Task Report"
     ws["A1"].font = TITLE_FONT
     meta = [
         ("Generated", datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")),
-        ("Generated by", f"{current_user.name} ({current_user.email})"),
-        ("Filters", "; ".join(filters.describe(db)) or "None (every task)"),
+        ("Generated by", generated_by),
+        ("Filters", filter_description),
     ]
     for offset, (label, value) in enumerate(meta, start=3):
         ws.cell(row=offset, column=1, value=label).font = Font(bold=True)
-        ws.cell(row=offset, column=2, value=value).alignment = Alignment(wrap_text=True, vertical="top")
+        ws.cell(row=offset, column=2, value=xlsx_safe(value)).alignment = Alignment(wrap_text=True, vertical="top")
     row_no = _write_table(ws, 4 + len(meta), "Key figures", ["Measure", "Value"], [
         ["Tasks", kpis["total"]], ["Open", kpis["open"]], ["Finished (completed/approved)", kpis["done"]],
         ["Cancelled / rejected", kpis["closed"]], ["Overdue (open, past deadline)", kpis["overdue"]],
@@ -600,7 +679,7 @@ def task_report_export(
                 s[3] += r["deadlineState"] == "overdue"
         ordered = sorted(stats.items(), key=lambda kv: (-kv[1][0], str(kv[0])))[:40]
         row_no = _write_table(ws, row_no, title, [title.split("By ")[-1].capitalize(), "Tasks", "Open", "Finished", "Overdue"],
-                              [[k, *v] for k, v in ordered])
+                              [xlsx_safe_row([k, *v]) for k, v in ordered])  # SEC-031
 
     breakdown("By status", lambda r: [r["statusLabel"] or "Unknown"])
     breakdown("By assignee", lambda r: [a["name"] for a in r["assignees"]] or ["Nobody yet"])
@@ -612,68 +691,76 @@ def task_report_export(
     for letter, width in zip("ABCDE", (34, 60, 10, 10, 10)):
         ws.column_dimensions[letter].width = width
 
-    sheet = wb.create_sheet("Tasks")
-    headers = ["Task #", "Title", "Project", "Category", "Priority", "Status", "Workflow stage", "Assigned by",
-               "Assignees", "HOD / approvers", "From dept", "To dept", "Created (IST)", "Deadline (IST)",
-               "Completed (IST)", "Deadline status", "Days open / to finish", "Comments", "Result", "Description",
-               "Last activity (IST)"]
-    widths = [22, 40, 22, 16, 10, 16, 18, 20, 28, 24, 16, 16, 18, 18, 18, 22, 12, 10, 40, 50, 18]
-    sheet.append(headers)
-    _style_header(sheet, 1, len(headers))
-    state_labels = {**DEADLINE_STATES, "closed": "Closed"}
-    late_fill = PatternFill("solid", fgColor="FDE2E1")
-    for r in rows:
-        task = by_id[r["id"]]
-        sheet.append([
-            r["taskNumber"], r["title"], r["projectName"], r["category"], (r["priority"] or "").title(), r["statusLabel"],
-            r["stageTitle"], (r["assignedBy"] or {}).get("name"), ", ".join(a["name"] for a in r["assignees"]) or "Nobody yet",
-            ", ".join(p["name"] for p in r["hods"] + r["approvers"]), r["fromDepartment"], r["toDepartment"],
-            ist_naive(r["createdAt"]), ist_naive(r["deadline"]), ist_naive(r["completedAt"]),
-            state_labels.get(r["deadlineState"], r["deadlineState"]), r["ageDays"], r["commentCount"],
-            (task.result_text or "")[:32000], (task.description or "")[:32000], ist_naive(r["updatedAt"]),
-        ])
-        if r["deadlineState"] in ("overdue", "missed"):
-            sheet.cell(row=sheet.max_row, column=16).fill = late_fill
-    for index, width in enumerate(widths, start=1):
-        sheet.column_dimensions[sheet.cell(row=1, column=index).column_letter].width = width
-    for col in ("M", "N", "O", "U"):
-        for cell in sheet[col][1:]:
-            cell.number_format = "dd mmm yyyy, hh:mm"
-    for col in ("B", "S", "T"):
-        for cell in sheet[col][1:]:
-            cell.alignment = Alignment(wrap_text=True, vertical="top")
-    sheet.freeze_panes = "C2"
-    if rows:
-        sheet.auto_filter.ref = f"A1:U{len(rows) + 1}"
+    wb = stream_workbook()
+    try:
+        copy_sheet_into(ws, wb.create_sheet("Summary"))
+        sheet = wb.create_sheet("Tasks")
+        headers = ["Task #", "Title", "Project", "Category", "Priority", "Status", "Workflow stage", "Assigned by",
+                   "Assignees", "HOD / approvers", "From dept", "To dept", "Created (IST)", "Deadline (IST)",
+                   "Completed (IST)", "Deadline status", "Days open / to finish", "Comments", "Result", "Description",
+                   "Last activity (IST)"]
+        widths = [22, 40, 22, 16, 10, 16, 18, 20, 28, 24, 16, 16, 18, 18, 18, 22, 12, 10, 40, 50, 18]
+        for index, width in enumerate(widths, start=1):
+            sheet.column_dimensions[get_column_letter(index)].width = width
+        sheet.freeze_panes = "C2"
+        if rows:
+            sheet.auto_filter.ref = f"A1:U{len(rows) + 1}"
+        header_font, header_fill = HEADER_FONT, BRAND_FILL  # the same header style as before
+        header_alignment = Alignment(vertical="center", wrap_text=True)
+        sheet.row_dimensions[1].height = 22
+        sheet.append([_cell(sheet, h, font=header_font, fill=header_fill, alignment=header_alignment) for h in headers])
+        state_labels = {**DEADLINE_STATES, "closed": "Closed"}
+        late_fill = PatternFill("solid", fgColor="FDE2E1")
+        wrap_top = Alignment(wrap_text=True, vertical="top")
+        date_cols, wrap_cols, late_col = {13, 14, 15, 21}, {2, 19, 20}, 16
+        for r in rows:
+            result_text, description_text, _num, _title = task_text[r["id"]]
+            values = xlsx_safe_row([  # SEC-031: titles / results / descriptions are user text
+                r["taskNumber"], r["title"], r["projectName"], r["category"], (r["priority"] or "").title(), r["statusLabel"],
+                r["stageTitle"], (r["assignedBy"] or {}).get("name"), ", ".join(a["name"] for a in r["assignees"]) or "Nobody yet",
+                ", ".join(p["name"] for p in r["hods"] + r["approvers"]), r["fromDepartment"], r["toDepartment"],
+                ist_naive(r["createdAt"]), ist_naive(r["deadline"]), ist_naive(r["completedAt"]),
+                state_labels.get(r["deadlineState"], r["deadlineState"]), r["ageDays"], r["commentCount"],
+                result_text, description_text, ist_naive(r["updatedAt"]),
+            ])
+            late = r["deadlineState"] in ("overdue", "missed")
+            sheet.append([
+                _cell(sheet, value,
+                      number_format="dd mmm yyyy, hh:mm" if col in date_cols else None,
+                      alignment=wrap_top if col in wrap_cols else None,
+                      fill=late_fill if (late and col == late_col) else None)
+                for col, value in enumerate(values, start=1)
+            ])
 
-    if include_history and tasks:
-        hist = wb.create_sheet("Status history")
-        hist.append(["Task #", "Title", "When (IST)", "From", "To", "Action", "By", "Comment"])
-        _style_header(hist, 1, 8)
-        ids = [t.id for t in tasks]
-        for chunk_start in range(0, len(ids), 1000):
-            chunk = ids[chunk_start:chunk_start + 1000]
-            for h, name in (
-                db.query(TaskStatusHistory, User.name).outerjoin(User, TaskStatusHistory.user_id == User.id)
-                .filter(TaskStatusHistory.task_id.in_(chunk))
-                .order_by(TaskStatusHistory.task_id.asc(), TaskStatusHistory.timestamp.asc()).all()
-            ):
-                task = by_id.get(h.task_id)
-                when = h.timestamp.astimezone(IST).replace(tzinfo=None) if h.timestamp and h.timestamp.tzinfo else h.timestamp
-                hist.append([
-                    task.task_number if task else h.task_id, task.title if task else None, when,
-                    STATUS_LABELS.get((h.status_from or "").lower(), h.status_from),
-                    STATUS_LABELS.get((h.status_to or "").lower(), h.status_to), h.action, name, h.comments,
+        if include_history and tasks:
+            hist = wb.create_sheet("Status history")
+            for index, width in enumerate((22, 40, 18, 16, 16, 18, 20, 50), start=1):
+                hist.column_dimensions[get_column_letter(index)].width = width
+            hist.freeze_panes = "C2"
+            hist.auto_filter.ref = f"A1:H{len(history_rows) + 1 + (1 if history_truncated else 0)}"
+            hist.row_dimensions[1].height = 22
+            hist.append([_cell(hist, h, font=header_font, fill=header_fill, alignment=header_alignment)
+                         for h in ["Task #", "Title", "When (IST)", "From", "To", "Action", "By", "Comment"]])
+            for task_id, timestamp, status_from, status_to, action, name, comments in history_rows:
+                info = task_text.get(task_id)
+                when = _history_ist(timestamp)
+                values = xlsx_safe_row([
+                    info[2] if info else task_id, info[3] if info else None, when,
+                    STATUS_LABELS.get((status_from or "").lower(), status_from),
+                    STATUS_LABELS.get((status_to or "").lower(), status_to), action, name, comments,
                 ])
-        for index, width in enumerate((22, 40, 18, 16, 16, 18, 20, 50), start=1):
-            hist.column_dimensions[hist.cell(row=1, column=index).column_letter].width = width
-        for cell in hist["C"][1:]:
-            cell.number_format = "dd mmm yyyy, hh:mm"
-        hist.freeze_panes = "C2"
-        hist.auto_filter.ref = f"A1:H{hist.max_row}"
+                hist.append([_cell(hist, value, number_format="dd mmm yyyy, hh:mm" if col == 3 else None)
+                             for col, value in enumerate(values, start=1)])
+            if history_truncated:
+                hist.append([_cell(hist, "(history cut at TASK_EXPORT_MAX_HISTORY_ROWS - narrow the filters for the rest)")])
 
-    buffer = io.BytesIO()
-    wb.save(buffer)
+        buffer = io.BytesIO()
+        from utils.xlsx_safe import neutralize_formulas  # SEC-031: every cell above is guarded per cell too
+        neutralize_formulas(wb)
+        wb.save(buffer)
+    except BaseException:
+        discard(wb)  # no half-written temp files left behind
+        raise
     stamp = datetime.now(IST).strftime("%Y-%m-%d")
     return Response(
         content=excel_safe(buffer.getvalue()),

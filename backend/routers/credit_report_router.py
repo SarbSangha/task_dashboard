@@ -11,12 +11,14 @@ and forwards the browser to the file. All endpoints are read-only.
 import logging
 import os
 import tempfile
+import threading
 from datetime import datetime, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 import httpx
 from fastapi.responses import FileResponse, StreamingResponse
+from utils.http_headers import content_disposition  # round 11 (SEC-R11-B1-01 / BUG-R11-B6-09)
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
@@ -45,7 +47,7 @@ from utils.credit_report.display import DisplayConfig
 from utils.credit_report.facts import load_account_logins
 from utils.credit_report.purchases import load_tool_purchases
 from utils.credit_report.xlsx_styles import XLSM_MIMETYPE
-from utils.credit_report.live_cache import shared_build
+from utils.credit_report.live_cache import BuildBusy, shared_build
 from utils.credit_report.live_sheet import build_live_sheet, seed_demo_ai_usage
 from utils.credit_report.output_media import (
     TOOL_KIND,
@@ -53,12 +55,14 @@ from utils.credit_report.output_media import (
     chat_transcript,
     iter_and_close,
     open_output_stream,
+    output_download_max_bytes,
+    output_download_slot,
     output_filename,
     output_kind,
 )
 
 IST_OFFSET_MINUTES = 330
-from utils.permissions import require_credit_report_access, require_user
+from utils.permissions import require_credit_report_access, require_user, require_admin
 
 logger = logging.getLogger(__name__)
 
@@ -76,12 +80,21 @@ def _parse_iso_date(value: Optional[str], name: str) -> Optional[str]:
 
 REPORT_DB_ENV = "CREDIT_REPORT_DATABASE_URL"   # a SELECT-only role (report_ro); unset = the app's connection
 _report_engine = None
+_report_engine_lock = threading.Lock()   # round 9 (LEAK-B5-13)
+
+
+_MAX_ACCOUNT_FILTER_IDS = 50
+_INT4_MAX = 2_147_483_647
 
 
 def _parse_account_ids(value: Optional[str]) -> list:
     ids = [p.strip() for p in (value or "").split(",") if p.strip()]
     if not all(p.isdigit() for p in ids):
         raise HTTPException(status_code=400, detail="account must be comma-separated account ids")
+    # Round 11 (SEC-R11-B5-06): an id beyond the INTEGER column reached the query as a DataError
+    # (500), and the list had no length limit.
+    if len(ids) > _MAX_ACCOUNT_FILTER_IDS or any(int(p) > _INT4_MAX for p in ids):
+        raise HTTPException(status_code=400, detail=f"account takes at most {_MAX_ACCOUNT_FILTER_IDS} valid account ids")
     return [int(p) for p in ids]
 
 
@@ -92,8 +105,12 @@ def _report_bind():
     if not url:
         return OperationalSessionLocal.kw["bind"]
     if _report_engine is None:
-        from database_config import _create_engine
-        _report_engine = _create_engine(url)
+        # Round 9 (LEAK-B5-13): two first exports at once each built an engine and the
+        # loser's connection pool was never disposed. Double-checked lock.
+        with _report_engine_lock:
+            if _report_engine is None:
+                from database_config import _create_engine
+                _report_engine = _create_engine(url)
     return _report_engine
 
 
@@ -215,7 +232,12 @@ def credit_report_live_sheet(
 
     # Hand the auth check's connection back before the long build.
     db.close()
-    payload = shared_build(key, build, fresh=fresh, stale=LIVE_SHEET_STALE_SECONDS if allowStale else 0.0)
+    try:
+        payload = shared_build(key, build, fresh=fresh, stale=LIVE_SHEET_STALE_SECONDS if allowStale else 0.0)
+    except BuildBusy:
+        # Round 11 (PERF-R11-B5-05): every distinct filter / search started its own full build.
+        raise HTTPException(status_code=503, detail="The report is busy with other builds - try again in a moment",
+                            headers={"Retry-After": "5"})
     if limit >= build_limit:
         return payload
     return {**payload, "sheets": {**payload["sheets"], "log": payload["sheets"]["log"][:limit]}}
@@ -236,10 +258,15 @@ def credit_report_tool_purchases(
     start_iso = _parse_iso_date(start, "start")
     end_iso = _parse_iso_date(end, "end")
     today = (datetime.utcnow() + timedelta(minutes=IST_OFFSET_MINUTES)).date()
-    end_day = datetime.strptime(end_iso, "%Y-%m-%d").date() if end_iso else today
-    start_day = datetime.strptime(start_iso, "%Y-%m-%d").date() if start_iso else end_day - timedelta(days=29)
+    # Round 11 (SEC-R11-B5-06): the same date guards as the rest of the Credit Report - year 0001
+    # overflowed in "end - 29 days" (500) and a 0001..9999 window was accepted.
+    from utils.usage_intelligence.service import bounded_year, check_period_bounds
+
+    end_day = bounded_year(datetime.strptime(end_iso, "%Y-%m-%d").date()) if end_iso else today
+    start_day = bounded_year(datetime.strptime(start_iso, "%Y-%m-%d").date()) if start_iso else end_day - timedelta(days=29)
     if start_day > end_day:
         raise HTTPException(status_code=400, detail="start must be on or before end")
+    check_period_bounds(start_day, end_day)
     clean_tool = (tool or "").strip()
     display = DisplayConfig.load()
     display.account_logins = load_account_logins(db)
@@ -331,7 +358,7 @@ def credit_report_live_balances(
 @router.post("/seed-demo")
 def seed_credit_report_demo(
     db: Session = Depends(get_operational_db),
-    _: User = Depends(require_credit_report_access),
+    _: User = Depends(require_admin),  # round 9 (SEC-B5-06): admins only (was any credit-report user)
 ):
     """Populate realistic RMW AI tool usage, users, tools, and ₹ costs when
     running on a fresh local database."""
@@ -361,8 +388,13 @@ def _export_dashboard(db: Session, start_iso: Optional[str], end_iso: Optional[s
     os.close(fd)
     report_db = _snapshot_session()
     try:
-        generate_dashboard_workbook(report_db, filters, path, dashboard_url=public_dashboard_url() or "",
-                                    selection=selection)
+        # Round 11 (PERF-R11-B5-07): one export build slot per worker, shared with the RMW data and
+        # task exports (busy -> 503 + Retry-After); released before the file streams.
+        from routers.rmw_data_export_router import _export_slot
+
+        with _export_slot():
+            generate_dashboard_workbook(report_db, filters, path, dashboard_url=public_dashboard_url() or "",
+                                        selection=selection)
     except DashboardTooLarge as exc:
         _remove(path)
         raise HTTPException(status_code=413, detail=str(exc))
@@ -436,8 +468,11 @@ def export_credit_report(
     fd, path = tempfile.mkstemp(prefix="credit-report-", suffix=".xlsx")
     os.close(fd)
     report_db = _snapshot_session()
+    from routers.rmw_data_export_router import _export_slot  # round 11 (PERF-R11-B5-07)
+
     try:
-        generate_report(report_db, filters, path, dashboard_url=public_dashboard_url() or "", version=version)
+        with _export_slot():
+            generate_report(report_db, filters, path, dashboard_url=public_dashboard_url() or "", version=version)
     except Exception:
         _remove(path)
         raise
@@ -447,7 +482,8 @@ def export_credit_report(
     if format == "pdf":
         pdf_path = path[:-5] + ".pdf"
         try:
-            to_pdf(path, pdf_path)
+            with _export_slot():
+                to_pdf(path, pdf_path)
         except PdfUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc))
         finally:
@@ -462,17 +498,49 @@ def export_credit_report(
     )
 
 
+def _output_owner_ids(db: Session, tool: str, record_id: int) -> set:
+    """Who owns one Generation Log row (record ids are the ones the report prints)."""
+    from models_new import GenerationRecord, ITPortalToolUsageEvent
+    from utils.credit_report.facts import CONVERSATION_TOOLS, KLING, SOURCES_BY_NAME, ConversationPrompt, ConversationRecord
+
+    if tool == KLING:  # the row id is the usage event's
+        ids = {db.query(ITPortalToolUsageEvent.user_id).filter(ITPortalToolUsageEvent.id == record_id).scalar()}
+        ids.add(db.query(GenerationRecord.owner_user_id).filter(GenerationRecord.source_usage_event_id == record_id).scalar())
+    elif tool in dict(CONVERSATION_TOOLS):
+        ids = {db.query(ConversationRecord.owner_user_id)
+               .join(ConversationPrompt, ConversationPrompt.conversation_id == ConversationRecord.id)
+               .filter(ConversationPrompt.id == record_id).scalar()}
+    else:
+        src = SOURCES_BY_NAME.get(tool)
+        ids = {db.query(src.model.owner_user_id).filter(src.model.id == record_id).scalar()} if src else set()
+    return {i for i in ids if i is not None}
+
+
+def _require_output_access(db: Session, user: User, tool: str, record_id: int) -> None:
+    """SEC-030 (round 10): Usage & Spend grantees (the report and RMW AI links), or the
+    generation's own owner. Any logged-in employee could step through record ids and
+    fetch every other person's AI outputs before. 404, not 403, so ids don't leak."""
+    from services.feature_access_service import has_feature_access
+
+    if has_feature_access(user, "credit_report"):
+        return
+    if user.id in _output_owner_ids(db, tool, record_id):
+        return
+    raise HTTPException(status_code=404, detail="This generation has no stored output")
+
+
 @router.get("/output/{tool}/{record_id}")
 def generation_output_url(
     tool: str,
     record_id: int,
     db: Session = Depends(get_operational_db),
-    _: User = Depends(require_user),
+    current_user: User = Depends(require_user),
 ):
     """Resolve a Generation Log "Open output" link to a URL the browser can
     open right now (mirrored files get a freshly signed link)."""
     if tool not in TOOL_NAMES:
         raise HTTPException(status_code=404, detail="Unknown tool")
+    _require_output_access(db, current_user, tool, record_id)
     url = resolve_output_url(db, tool, record_id)
     if not url:
         raise HTTPException(status_code=404, detail="This generation has no stored output")
@@ -507,26 +575,46 @@ def generation_output_download(
     tool: str,
     record_id: int,
     db: Session = Depends(get_operational_db),
-    _: User = Depends(require_user),
+    current_user: User = Depends(require_user),
 ):
     """Stream a generation's output back as an attachment, so the dashboard
     can save provider / R2 files the browser would otherwise only open."""
     if tool not in TOOL_NAMES or output_kind("", tool) == "chat":
         raise HTTPException(status_code=404, detail="This generation has no downloadable output")
+    _require_output_access(db, current_user, tool, record_id)  # SEC-030 (round 10)
     url = resolve_output_url(db, tool, record_id)
     # The fetch and the whole streamed download happen after this, and the
     # request's session would otherwise stay checked out until the stream ends.
     db.close()
     if not url:
         raise HTTPException(status_code=404, detail="This generation has no stored output")
+    # Round 11 (SEC-R11-B5-07): at most OUTPUT_DOWNLOAD_MAX_CONCURRENT proxied downloads per worker,
+    # each with an overall deadline and a byte cap (iter_and_close) - a drip-fed or endless source
+    # used to hold a threadpool thread per download indefinitely.
+    if not output_download_slot.acquire(timeout=1):
+        raise HTTPException(status_code=503, detail="Too many downloads are running - try again in a moment",
+                            headers={"Retry-After": "5"})
+    handed_over = False
     try:
-        resp, client = open_output_stream(url)
-    except OutputFetchError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
-    except httpx.HTTPError:
-        raise HTTPException(status_code=502, detail="Could not reach the output source")
-    content_type = resp.headers.get("content-type") or "application/octet-stream"
-    headers = {"Content-Disposition": f'attachment; filename="{output_filename(url, tool, record_id, content_type)}"'}
-    if resp.headers.get("content-length"):
-        headers["Content-Length"] = resp.headers["content-length"]
-    return StreamingResponse(iter_and_close(resp, client), media_type=content_type, headers=headers)
+        try:
+            resp, client = open_output_stream(url)
+        except OutputFetchError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        except httpx.HTTPError:
+            raise HTTPException(status_code=502, detail="Could not reach the output source")
+        declared = resp.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > output_download_max_bytes():
+            resp.close()
+            client.close()
+            raise HTTPException(status_code=413, detail="This output is too large to download through the dashboard")
+        content_type = resp.headers.get("content-type") or "application/octet-stream"
+        headers = {"Content-Disposition": content_disposition(output_filename(url, tool, record_id, content_type))}
+        if declared:
+            headers["Content-Length"] = declared
+        response = StreamingResponse(iter_and_close(resp, client, release=output_download_slot.release),
+                                     media_type=content_type, headers=headers)
+        handed_over = True
+        return response
+    finally:
+        if not handed_over:
+            output_download_slot.release()

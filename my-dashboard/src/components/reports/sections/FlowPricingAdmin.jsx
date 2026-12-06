@@ -1,3 +1,4 @@
+import { toISODate } from '../utils/format';
 import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { reportsAPI } from '../../../services/reports';
@@ -15,7 +16,7 @@ import CollapsibleSection from './CollapsibleSection';
 const muted = { fontSize: 12, color: 'var(--color-text-muted, #888)' };
 const label = { fontSize: 11, color: 'var(--color-text-muted, #888)' };
 const rowBorder = { padding: '10px 0', borderBottom: '1px solid var(--color-border, #2a2a2a)' };
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => toISODate(new Date()); // round 9: local date, not UTC
 const fmtDate = (iso) => (iso ? new Date(`${iso}T00:00:00`).toLocaleDateString(undefined, {
   day: '2-digit', month: 'short', year: 'numeric',
 }) : 'now');

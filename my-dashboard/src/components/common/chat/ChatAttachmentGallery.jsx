@@ -1,6 +1,8 @@
+import { safeHref } from '../../../utils/safeUrl';
 import React, { useEffect, useMemo, useState } from 'react';
 import { getAttachmentDisplayName, getFileRelativePath } from '../../../utils/fileUploads';
 import FilePreviewModal from '../FilePreviewModal';
+import api from '../../../services/api';
 import './ChatAttachmentGallery.css';
 
 const FILES_API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -29,6 +31,7 @@ function buildAttachmentOpenUrl(attachment) {
   const params = new URLSearchParams();
   if (attachment?.path) params.set('path', attachment.path);
   else if (attachment?.url) params.set('url', attachment.url);
+  if (attachment?.uploaderSig) params.set('sig', attachment.uploaderSig); // round 9 (SEC-B1-04): own upload
   return `${FILES_API_BASE}/api/files/open?${params.toString()}`;
 }
 
@@ -36,6 +39,7 @@ function buildAttachmentDownloadUrl(attachment) {
   const params = new URLSearchParams();
   if (attachment?.path) params.set('path', attachment.path);
   else if (attachment?.url) params.set('url', attachment.url);
+  if (attachment?.uploaderSig) params.set('sig', attachment.uploaderSig); // round 9 (SEC-B1-04): own upload
   if (attachment?.originalName || attachment?.filename) {
     params.set('filename', attachment.originalName || attachment.filename);
   }
@@ -45,8 +49,10 @@ function buildAttachmentDownloadUrl(attachment) {
 function buildFolderDownloadUrl(folderGroup) {
   const params = new URLSearchParams();
   folderGroup.attachments.forEach((attachment, index) => {
-    if (attachment?.path) params.append('path', attachment.path);
-    else if (attachment?.url) params.append('path', attachment.url);
+    if (attachment?.path || attachment?.url) {
+      params.append('path', attachment.path || attachment.url);
+      params.append('sig', attachment?.uploaderSig || '');
+    }
 
     const relativePath = normalizePath(getFileRelativePath(attachment));
     params.append(
@@ -56,6 +62,39 @@ function buildFolderDownloadUrl(folderGroup) {
   });
   params.set('name', folderGroup.name);
   return `${FILES_API_BASE}/api/files/download-folder?${params.toString()}`;
+}
+
+// Round 9 (BUG-F1-09): a big folder's GET link runs past server URL limits
+// (414/400 above ~60-100 files). Those are sent with POST instead and saved as a
+// file; small folders keep the plain link.
+const MAX_FOLDER_GET_URL = 6000;
+
+async function handleFolderDownloadClick(event, folderGroup) {
+  if (buildFolderDownloadUrl(folderGroup).length <= MAX_FOLDER_GET_URL) return; // the normal link works
+  event.preventDefault();
+  const items = folderGroup.attachments
+    .map((attachment, index) => ({
+      path: attachment?.path || attachment?.url || '',
+      sig: attachment?.uploaderSig || undefined,
+      relativePath: normalizePath(getFileRelativePath(attachment))
+        || attachment?.originalName || attachment?.filename || `file-${index + 1}`,
+    }))
+    .filter((item) => item.path);
+  try {
+    // fix-check: no 15 s client timeout - a big folder takes longer than that to arrive.
+    const response = await api.post('/api/files/download-folder', { name: folderGroup.name, items }, { responseType: 'blob', timeout: 0 });
+    const blobUrl = URL.createObjectURL(response.data);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = `${folderGroup.name || 'folder'}.zip`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+  } catch (error) {
+    console.error('Folder download failed', error);
+    window.alert?.('The folder could not be downloaded. Please try again or download the files one by one.');
+  }
 }
 
 function isImageAttachment(attachment) {
@@ -219,7 +258,7 @@ function AttachmentFileCard({ attachment, onPreview }) {
         <button type="button" className="chat-attachment-action" onClick={() => openUrl && onPreview?.(attachment)}>
           Preview
         </button>
-        <a className="chat-attachment-action" href={downloadUrl} target="_blank" rel="noreferrer">
+        <a className="chat-attachment-action" href={safeHref(downloadUrl)} target="_blank" rel="noreferrer">
           Download
         </a>
       </div>
@@ -249,7 +288,7 @@ function FolderPreviewModal({ folderGroup, onClose, onPreviewFile }) {
             <p>{folderGroup.fileCount} files{folderGroup.subfolderCount ? ` • ${folderGroup.subfolderCount} subfolders` : ''}</p>
           </div>
           <div className="chat-folder-preview-header-actions">
-            <a className="chat-folder-preview-download" href={buildFolderDownloadUrl(folderGroup)} target="_blank" rel="noreferrer">
+            <a className="chat-folder-preview-download" href={safeHref(buildFolderDownloadUrl(folderGroup))} target="_blank" rel="noreferrer" onClick={(event) => handleFolderDownloadClick(event, folderGroup)}>
               Download Folder
             </a>
             <button type="button" className="chat-folder-preview-close" onClick={onClose}>
@@ -298,7 +337,7 @@ function FolderPreviewModal({ folderGroup, onClose, onPreviewFile }) {
                   </div>
                   <div className="chat-folder-entry-actions">
                     <button type="button" onClick={() => onPreviewFile?.(file.attachment)}>Preview</button>
-                    <a href={buildAttachmentDownloadUrl(file.attachment)} target="_blank" rel="noreferrer">Download</a>
+                    <a href={safeHref(buildAttachmentDownloadUrl(file.attachment))} target="_blank" rel="noreferrer">Download</a>
                   </div>
                 </div>
               ))}
@@ -325,7 +364,7 @@ function FolderAttachmentCard({ folderGroup, onPreview }) {
         <button type="button" className="chat-attachment-action" onClick={onPreview}>
           Preview
         </button>
-        <a className="chat-attachment-action" href={buildFolderDownloadUrl(folderGroup)} target="_blank" rel="noreferrer">
+        <a className="chat-attachment-action" href={safeHref(buildFolderDownloadUrl(folderGroup))} target="_blank" rel="noreferrer" onClick={(event) => handleFolderDownloadClick(event, folderGroup)}>
           Download
         </a>
       </div>

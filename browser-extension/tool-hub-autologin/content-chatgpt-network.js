@@ -114,6 +114,7 @@
       if (event.data?.type !== 'CHATGPT_CAPTURE_FLAGS_SYNC') return;
       captureEnabled = Boolean(event.data.payload?.enabled);
       debugEnabled = Boolean(event.data.payload?.debug);
+      syncRawFrameDebugHooks();
     } catch {}
   }, false);
 
@@ -421,13 +422,31 @@
   // assigned frame objects into its working message and patched them in
   // place, which silently rewrote the archive). Capped so a long-lived tab
   // doesn't grow without bound.
+  //
+  // MNT-001 (round 10): only while capture DEBUG is on (CHATGPT_CAPTURE_FLAGS_SYNC). It
+  // used to run for every user all the time - up to 3000 full conversation frames kept in
+  // the page's memory and exposed on window with export/clear hooks. Switching debug off
+  // empties the archive and removes the hooks.
   const MAX_ARCHIVED_FRAMES = 3000;
   const rawFrameArchive = [];
   function archiveRawFrame(correlationId, frameIndex, frame) {
+    if (!debugEnabled) return;
     rawFrameArchive.push({ correlationId, frameIndex, arrivalTimestamp: Date.now(), frame });
     if (rawFrameArchive.length > MAX_ARCHIVED_FRAMES) rawFrameArchive.splice(0, rawFrameArchive.length - MAX_ARCHIVED_FRAMES);
   }
-  try {
+  function syncRawFrameDebugHooks() {
+    try {
+      if (!debugEnabled) {
+        rawFrameArchive.length = 0;
+        delete window.__rmwRawFrameArchive;
+        delete window.__rmwExportRawFrames;
+        delete window.__rmwClearRawFrameArchive;
+        return;
+      }
+      installRawFrameDebugHooks();
+    } catch {}
+  }
+  function installRawFrameDebugHooks() {
     window.__rmwRawFrameArchive = rawFrameArchive;
     window.__rmwExportRawFrames = () => {
       const filename = `raw-frame-archive-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
@@ -443,7 +462,7 @@
       return { entries: rawFrameArchive.length, filename };
     };
     window.__rmwClearRawFrameArchive = () => { rawFrameArchive.length = 0; };
-  } catch {}
+  }
 
   // ---- Conversation-send stream pump -----------------------------------------
   // All wire-format knowledge lives in chatgpt-stream-reducer.js (loaded just

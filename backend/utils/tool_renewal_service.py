@@ -43,7 +43,7 @@ for that account going forward.
 from datetime import date, datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from models_new import GenerationRecord, ITPortalToolCredential, ITPortalToolUsageEvent, ToolCreditRate
@@ -236,6 +236,58 @@ def _sum_credits_burned_since(db: Session, credential_id: int, since) -> float:
     return float(query.scalar() or 0)
 
 
+def _sum_credits_burned_since_many(db: Session, since_by_credential_id: dict) -> dict:
+    """{credential id: credits burned since its own start} in ONE grouped query (round 11
+    follow-up: GET /api/it-tools/tools ran one sum per company account)."""
+    if not since_by_credential_id:
+        return {}
+    floor = datetime(1900, 1, 1)
+    starts = {
+        cid: datetime.combine(since, datetime.min.time()) if since else floor
+        for cid, since in since_by_credential_id.items()
+    }
+    since_expr = case(starts, value=ITPortalToolUsageEvent.credential_id, else_=floor)
+    rows = (
+        db.query(ITPortalToolUsageEvent.credential_id, func.coalesce(func.sum(GenerationRecord.credits_burned), 0))
+        .join(GenerationRecord, GenerationRecord.source_usage_event_id == ITPortalToolUsageEvent.id)
+        .filter(
+            GenerationRecord.archived_at.is_(None),
+            ITPortalToolUsageEvent.credential_id.in_(list(starts)),
+            GenerationRecord.created_at >= since_expr,
+        )
+        .group_by(ITPortalToolUsageEvent.credential_id)
+        .all()
+    )
+    used = {cid: 0.0 for cid in starts}
+    used.update({int(cid): float(total or 0) for cid, total in rows})
+    return used
+
+
+def credit_usage_many(db: Session, credentials, rate_by_credential_id: dict,
+                      today: Optional[date] = None) -> dict:
+    """credit_usage() for many accounts with their rates already batched: {credential id:
+    usage dict or None}, one query for every account's credits used."""
+    plans = {}
+    out = {}
+    for credential in credentials:
+        out[credential.id] = None
+        if not credential.credit_enabled or normalize_renewal_type(credential.renewal_type) == NOT_PURCHASED:
+            continue
+        rate = rate_by_credential_id.get(credential.id)
+        if rate is None or rate.package_credits is None:
+            continue
+        start, resets_on = credit_period(credential, today)
+        if start is None:
+            start = rate.effective_from
+        plans[credential.id] = (float(rate.package_credits), start, resets_on)
+    used_by_id = _sum_credits_burned_since_many(db, {cid: plan[1] for cid, plan in plans.items()})
+    for cid, (total, start, resets_on) in plans.items():
+        used = used_by_id.get(cid, 0.0)
+        out[cid] = {"total": total, "used": used, "remaining": max(total - used, 0.0),
+                    "periodStart": start, "resetsOn": resets_on}
+    return out
+
+
 def credit_usage(
     db: Session,
     credential: ITPortalToolCredential,
@@ -294,6 +346,13 @@ def calculate_next_renewal_date(renewal_date: date, months: int = 1) -> date:
             return renewal_date.replace(year=year, month=month, day=day)
         except ValueError:
             day -= 1  # walk back to the last valid day of that month
+
+
+def _on_billing_day(month_start: date, day: int) -> date:
+    """`day` in month_start's month, clamped to the month's last day."""
+    import calendar
+
+    return month_start.replace(day=min(day, calendar.monthrange(month_start.year, month_start.month)[1]))
 
 
 def calculate_renewal_status(
@@ -373,9 +432,21 @@ def process_auto_renewal(db: Session, credential: ITPortalToolCredential, today:
     next_date = credential.renewal_date
     last_renewed = None
     guard = 0
+    # Round 9 (BUG-B6-08): roll on the account's billing DAY, not from the previous
+    # (clamped) date - Jan 31 -> Feb 28 -> Mar 28 drifted for good. After a roll the
+    # renewal and purchase dates always keep the full day between them.
+    # The renewal date's own day is the billing day. Only when it sits on a month's
+    # last day (so it may have been clamped, e.g. Feb 28 for a 31st) does a later
+    # purchase day win - an account billed on the 5th that was bought on the 31st
+    # keeps the 5th (verifier regression, 2026-11-30).
+    renewal = credential.renewal_date
+    anchor_day = renewal.day
+    purchase = credential.purchase_date
+    if purchase and purchase.day > anchor_day and (renewal + timedelta(days=1)).month != renewal.month:
+        anchor_day = purchase.day
     while next_date <= today and guard < 240:  # 240 periods safety cap
         last_renewed = next_date
-        next_date = calculate_next_renewal_date(next_date, months)
+        next_date = _on_billing_day(calculate_next_renewal_date(next_date.replace(day=1), months), anchor_day)
         guard += 1
     if next_date == original:
         return False

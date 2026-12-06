@@ -1,5 +1,6 @@
 from typing import Iterable, Optional
 
+import logging
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -84,9 +85,12 @@ def ensure_super_admin(db: Session, email: Optional[str] = None) -> Optional[Use
     """
     email = (email or "").strip().lower()
     if email:
+        # Round 9 (SEC-B1-03): only an ACTIVE account. Taking over the configured
+        # address is blocked where it could happen (register / approved email change,
+        # see is_reserved_super_admin_email) - changing SUPER_ADMIN_EMAIL still moves it.
         user = (
             db.query(User)
-            .filter(func.lower(func.trim(User.email)) == email, User.is_deleted == False)  # noqa: E712
+            .filter(func.lower(func.trim(User.email)) == email, User.is_deleted == False, User.is_active == True)  # noqa: E712
             .order_by(User.id.asc())
             .first()
         )
@@ -106,3 +110,30 @@ def ensure_super_admin(db: Session, email: Optional[str] = None) -> Optional[Use
     grant_role(db, user, ADMIN_ROLE)
     grant_role(db, user, SUPER_ADMIN_ROLE)
     return user
+
+
+def is_reserved_super_admin_email(email: Optional[str], user_id: Optional[int] = None, db: Optional[Session] = None) -> bool:
+    """Round 9 (SEC-B1-03): True when `email` is the configured SUPER_ADMIN_EMAIL, a
+    super admin already exists, and `user_id` is not that super admin - so nobody
+    else can register with, or get an approved email change to, the address startup
+    grants super admin to. With no super admin yet (fresh setup) it is not reserved."""
+    import os
+
+    # The same address startup grants super admin to (main.py: SUPER_ADMIN_EMAIL, else
+    # DEFAULT_ADMIN_EMAIL - .env.example sets only the latter; verifier, 2026-11-30).
+    configured = (os.getenv("SUPER_ADMIN_EMAIL") or os.getenv("DEFAULT_ADMIN_EMAIL") or "").strip().lower()
+    candidate = (email or "").strip().lower()
+    if not configured or candidate != configured:
+        return False
+    if db is None:
+        return True
+    holder_ids = {
+        row[0]
+        for row in db.query(User.id)
+        .join(UserRole, (UserRole.user_id == User.id) & (UserRole.role == SUPER_ADMIN_ROLE))
+        .filter(User.is_deleted == False, User.is_active == True)  # noqa: E712
+        .all()
+    }
+    if not holder_ids:
+        return False
+    return user_id not in holder_ids

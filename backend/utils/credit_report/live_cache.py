@@ -33,6 +33,29 @@ TTL_SECONDS = 30
 MAX_ENTRIES = 16
 
 
+class BuildBusy(RuntimeError):
+    """Round 11 (PERF-R11-B5-05): every build slot of this worker is in use."""
+
+
+def _env_int(name: str, default: int) -> int:
+    import os
+
+    try:
+        return max(1, int((os.getenv(name) or "").strip() or default))
+    except ValueError:
+        return default
+
+
+# Round 11 (PERF-R11-B5-05): single-flight only merged IDENTICAL requests, so every distinct
+# filter / search combination started another full build (own DB connection + thread), and a
+# build the browser abandoned ran on. At most LIVE_SHEET_MAX_BUILDS builds run at once per
+# worker; a new one waits LIVE_SHEET_BUILD_WAIT_SECONDS for a slot, then BuildBusy (the router
+# answers 503 + Retry-After). Callers joining a running build and stale serves take no slot; a
+# background refresh that finds no free slot keeps the older payload.
+_build_slots = threading.BoundedSemaphore(_env_int("LIVE_SHEET_MAX_BUILDS", 2))
+_BUILD_WAIT_SECONDS = float(_env_int("LIVE_SHEET_BUILD_WAIT_SECONDS", 15))
+
+
 class _Flight:
     def __init__(self):
         self.done = threading.Event()
@@ -53,6 +76,27 @@ def shared_build(key: Hashable, build: Callable[[], dict], fresh: bool = False, 
         # Read at call time, not fixed when this module loaded, so TTL_SECONDS
         # can still be changed at runtime (config, tests).
         ttl = TTL_SECONDS
+    if not fresh:
+        with _lock:
+            hit = _finished.get(key)
+            if hit and time.monotonic() - hit[0] < ttl:
+                return hit[1]
+    # Round 11 (ARCH-R11-06): a build, or the wait for one, holds a request thread - it takes
+    # a slot of the shared slow-work bulkhead first (BuildBusy -> 503 when that is full).
+    from utils.bulkhead import SlowWorkBusy, slow_work
+
+    try:
+        bulkhead = slow_work("live-sheet")
+        bulkhead.__enter__()
+    except SlowWorkBusy as exc:
+        raise BuildBusy("the server is busy with other long-running requests") from exc
+    try:
+        return _shared_build(key, build, fresh, ttl, stale)
+    finally:
+        bulkhead.__exit__(None, None, None)
+
+
+def _shared_build(key: Hashable, build: Callable[[], dict], fresh: bool, ttl: float, stale: float) -> dict:
     with _lock:
         now = time.monotonic()
         hit = _finished.get(key)
@@ -77,14 +121,20 @@ def shared_build(key: Hashable, build: Callable[[], dict], fresh: bool = False, 
     return _run(key, flight, build, max(ttl, stale))
 
 
-def _run(key: Hashable, flight: _Flight, build: Callable[[], dict], keep: float) -> dict:
+def _run(key: Hashable, flight: _Flight, build: Callable[[], dict], keep: float, wait: float | None = None) -> dict:
+    slot = False
     try:
+        slot = _build_slots.acquire(timeout=_BUILD_WAIT_SECONDS if wait is None else wait)
+        if not slot:
+            raise BuildBusy("every report build slot is in use")
         flight.result = build()
         return flight.result
     except BaseException as exc:
         flight.error = exc
         raise
     finally:
+        if slot:
+            _build_slots.release()
         with _lock:
             _running.pop(key, None)
             if flight.error is None:
@@ -101,6 +151,8 @@ def _run(key: Hashable, flight: _Flight, build: Callable[[], dict], keep: float)
 def _run_quietly(key: Hashable, flight: _Flight, build: Callable[[], dict], keep: float) -> None:
     """A background refresh: its failure keeps the older payload and is logged."""
     try:
-        _run(key, flight, build, keep)
+        _run(key, flight, build, keep, wait=0)
+    except BuildBusy:
+        logger.info("background refresh of %r skipped: every build slot is in use", key)
     except Exception:  # noqa: BLE001 - nobody is waiting on a background refresh
         logger.exception("background refresh of %r failed; the previous result stays in use", key)

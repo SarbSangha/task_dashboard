@@ -37,6 +37,8 @@ from typing import Any, List, Optional
 from sqlalchemy.orm import Session
 
 from models_new import GenerationRecord
+from providers.normalize_retry import normalize_with_race_retry
+from providers.owner_guard import apply_attribution, guarded_merge, is_other_owners_row  # round 11 (SEC-R11-B4-01)
 from providers.suno.constants import (
     GENERATION_SOURCE_LIVE_CAPTURE,
     GENERATION_SOURCE_RECONCILIATION,
@@ -258,6 +260,8 @@ def normalize_capture_event(db: Session, event: SunoCaptureEvent) -> Optional[Su
     # outright older snapshot leaves stored columns untouched, and otherwise
     # a None never overwrites a value already present.
     is_stale_snapshot = (not is_new) and _is_stale_snapshot(generation, fields)
+    # Round 11 (SEC-R11-B4-01): someone else's generation seen by a teammate - providers/owner_guard.py.
+    other_owners_row = is_other_owners_row(generation, event, is_new=is_new)
     if is_stale_snapshot:
         logger.info(
             "suno normalization: keeping stored columns for creation_id=%s - "
@@ -268,24 +272,11 @@ def normalize_capture_event(db: Session, event: SunoCaptureEvent) -> Optional[Su
             generation.provider_updated_at,
         )
     else:
-        for field_name, value in fields.items():
-            if is_new or value is not None:
-                setattr(generation, field_name, value)
+        guarded_merge(generation, fields, is_new=is_new, other_owners_row=other_owners_row, own_metadata="replace")
 
     if not is_stale_snapshot:
         generation.source_capture_event_id = event.id
-    generation.tool_id = event.tool_id
-    generation.credential_id = event.credential_id
-    # Task Mapping - sticky like ownership below: only ever set from an event
-    # that actually carries a validated task, never cleared by a later
-    # reconciliation/feed-scan re-normalization pass that naturally has no
-    # task attribution of its own.
-    if event.linked_task_id is not None:
-        generation.linked_task_id = event.linked_task_id
-        generation.linked_task_name = event.linked_task_name
-    if event.linked_client_id is not None:
-        generation.linked_client_id = event.linked_client_id
-        generation.linked_client_name = event.linked_client_name
+    apply_attribution(generation, event, other_owners_row=other_owners_row)  # round 11 (SEC-R11-B4-01)
     if not is_stale_snapshot:
         generation.generation_method = "feed_scan" if is_reconciliation else "network_intercept"
         generation.generation_source = GENERATION_SOURCE_RECONCILIATION if is_reconciliation else GENERATION_SOURCE_LIVE_CAPTURE
@@ -408,15 +399,13 @@ def normalize_capture_events_batch(db: Session, events: List[SunoCaptureEvent]) 
         return stats
     pending_since_commit = 0
     for event in events:
-        savepoint = db.begin_nested()
         try:
-            generation = normalize_capture_event(db, event)
-            savepoint.commit()
+            # BUG-014 (round 10): one retry after a lost insert race (providers/normalize_retry.py).
+            generation = normalize_with_race_retry(db, normalize_capture_event, event)
             # A None return is the deliberate "no identity field in this
             # payload" skip, not a failure.
             stats["normalized" if generation is not None else "skipped"] += 1
         except Exception:
-            savepoint.rollback()
             stats["errors"] += 1
             logger.exception(
                 "suno normalization failed for capture_event_id=%s - skipped this cycle, "

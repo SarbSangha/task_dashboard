@@ -11,19 +11,26 @@ const USAGE_EVENT_RETRY_ALARM = 'retryPendingUsageEvents';
 const USAGE_EVENT_RETRY_QUEUE_LIMIT = 200;
 const USAGE_EVENT_RETRY_MAX_ATTEMPTS = 8;
 const USAGE_EVENT_RETRY_BATCH_LIMIT = 20;
+// Exact dashboard / API hosts only (see content-dashboard.js). A hosting
+// suffix like *.onrender.com or *.workers.dev must never be trusted: anyone
+// can create a free page there and point the extension, with the user's real
+// session token, at their own server.
 const DASHBOARD_HOSTS = new Set([
   'dashboard.ritzmediaworld.in',
   'dashboard.ritzmediaworld.com',
+  'task-dashboard-fg5d.onrender.com',
+  'task-dashboard-1-um9m.onrender.com',
   'localhost',
   '127.0.0.1',
-  '192.168.1.15',
 ]);
-const DASHBOARD_HOST_SUFFIXES = [
-  '.ritzmediaworld.in',
-  '.ritzmediaworld.com',
-  '.onrender.com',
-  '.workers.dev',
-];
+// Local development hosts (this computer only) are the only ones allowed over
+// plain http. The office LAN IP 192.168.1.15 is no longer trusted (SEC-004).
+const DASHBOARD_LOCAL_HOSTS = new Set(['localhost', '127.0.0.1']);
+// Round 11 (SEC-R11-E-03): a local dashboard is trusted only on its own ports - the Vite dev
+// server (5173), Vite preview (4173) and the backend serving the built dashboard (8000). Any
+// other local web app (another project's dev server, a tool, a malicious dev dependency) on
+// localhost could otherwise point the extension at its own API server with its own token.
+const DASHBOARD_LOCAL_PORTS = new Set(['5173', '4173', '8000']);
 const FLOW_HOME_URL = 'https://labs.google/fx';
 const FLOW_DIRECT_ROUTE_URL = 'https://labs.google/fx/tools/flow';
 const CREDENTIAL_CONTINUATION_LIMIT = 6;
@@ -405,12 +412,15 @@ function normalizeHostname(value) {
   }
 }
 
+// '' unless the value is an allow-listed dashboard/API origin, so a page can
+// never point the extension (and the session token) at another server.
 function normalizeApiBase(value) {
   const raw = `${value || ''}`.trim();
   if (!raw) return '';
 
   try {
     const url = new URL(raw);
+    if (!isAllowedApiBase(url.origin)) return '';
     return `${url.origin}`.replace(/\/+$/, '');
   } catch {
     return '';
@@ -432,11 +442,14 @@ function toCookieUrl(value) {
   }
 }
 
-function buildAuthCookieCandidateUrls(apiBase, dashboardUrl) {
+// The session cookie is read ONLY for the (allow-listed) server the token will
+// be sent to. Reading it for other hosts (the page URL, DEFAULT_API_BASE) is
+// what let a look-alike page receive the real dashboard session.
+function buildAuthCookieCandidateUrls(apiBase, _dashboardUrl) {
   const seen = new Set();
   const urls = [];
 
-  [apiBase, dashboardUrl, DEFAULT_API_BASE].forEach((value) => {
+  [apiBase].filter((value) => isAllowedApiBase(value)).forEach((value) => {
     const nextUrl = toCookieUrl(value);
     if (!nextUrl || seen.has(nextUrl)) {
       return;
@@ -513,7 +526,12 @@ async function syncAuthContext(message = {}) {
     if (`${stored.sessionToken || ''}`.trim() !== sessionToken) {
       nextValues.sessionToken = sessionToken;
     }
-    nextValues.sessionTokenSyncedAt = Date.now();
+    // PERF-005 (round 10): the dashboard syncs every few seconds; refresh the "last
+    // confirmed" stamp at most once a minute (or when the token changes) instead of
+    // writing chrome.storage on every tick.
+    if (nextValues.sessionToken || Date.now() - Number(stored.sessionTokenSyncedAt || 0) >= 60 * 1000) {
+      nextValues.sessionTokenSyncedAt = Date.now();
+    }
   } else if (`${stored.sessionToken || ''}`.trim()) {
     removeKeys.push('sessionToken');
     removeKeys.push('sessionTokenSyncedAt');
@@ -548,13 +566,39 @@ function isAllowedDashboardUrl(value) {
   try {
     const url = new URL(`${value || ''}`);
     const hostname = `${url.hostname || ''}`.toLowerCase();
-    if (DASHBOARD_HOSTS.has(hostname)) return true;
-    if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(hostname)) return true;
-    return DASHBOARD_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
+    if (!DASHBOARD_HOSTS.has(hostname)) return false;
+    if (DASHBOARD_LOCAL_HOSTS.has(hostname)) {
+      return (url.protocol === 'http:' || url.protocol === 'https:') && DASHBOARD_LOCAL_PORTS.has(url.port);
+    }
+    return url.protocol === 'https:';
   } catch {
     return false;
   }
 }
+
+// The API server follows the same exact-host rule as the dashboard page.
+function isAllowedApiBase(value) {
+  return isAllowedDashboardUrl(value);
+}
+
+// One-time clean-up: an older build accepted any *.onrender.com /
+// *.workers.dev page, so a stored apiBase may point at a stranger's server.
+// Reset it and drop the token that may have been sent there (the user's
+// dashboard tab re-syncs a fresh one within seconds).
+async function sanitizeStoredApiBase() {
+  const stored = await chrome.storage.local.get(['apiBase', 'sessionTokenByApiBase']);
+  const storedApiBase = `${stored.apiBase || ''}`.trim();
+  if (storedApiBase && !isAllowedApiBase(storedApiBase)) {
+    await chrome.storage.local.set({ apiBase: DEFAULT_API_BASE });
+    await chrome.storage.local.remove(['sessionToken', 'sessionTokenSyncedAt']);
+  }
+  const byBase = stored.sessionTokenByApiBase || {};
+  const kept = Object.fromEntries(Object.entries(byBase).filter(([base]) => isAllowedApiBase(base)));
+  if (Object.keys(kept).length !== Object.keys(byBase).length) {
+    await chrome.storage.local.set({ sessionTokenByApiBase: kept });
+  }
+}
+runSafeStartupTask(sanitizeStoredApiBase);
 
 function isLoginContinuationPage(toolSlug, pageUrl, hostname) {
   const allowedHosts = TOOL_LOGIN_CONTINUATION_HOSTS[normalizeToolSlug(toolSlug)] || [];
@@ -625,7 +669,55 @@ function resolvePendingLaunchKey(launches, toolSlug, hostname) {
   return Object.keys(launches).find((key) => normalizeHostname(launches[key]?.hostname) === normalizedHostname) || '';
 }
 
-async function consumePendingLaunch(toolSlug, hostname) {
+// Round 11 (BUG-R11-E-06): the launch records (activeExtensionTabLaunches,
+// rmw_root_session_tabs_v1, pendingExtensionLaunches) are whole-map read-modify-writes. With
+// no lock two launches at once, or an OAuth popup inheriting a launch while its opener updated
+// it, silently erased each other's records. Every writer now runs in this one chain; the
+// readers only read. The dashboard page's pending-launch save moved here too
+// (TOOL_HUB_SAVE_PENDING_LAUNCH) so no other context writes these keys.
+let launchStorageChain = Promise.resolve();
+
+function withLaunchStorageLock(task) {
+  const run = launchStorageChain.then(() => task());
+  launchStorageChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+const MAX_PENDING_LAUNCH_USES = 3;
+
+async function savePendingLaunch(detail) {
+  return withLaunchStorageLock(async () => {
+    const toolSlug = normalizeToolSlug(detail?.toolSlug);
+    const ticket = `${detail?.ticket || ''}`.trim();
+    const expiresAt = Number(detail?.expiresAt || 0);
+    const hostname = normalizeHostname(detail?.launchUrl || detail?.hostname);
+    if (!toolSlug || !ticket || !expiresAt) return false;
+    const stored = await chrome.storage.local.get(['pendingExtensionLaunches']);
+    const launches = { ...(stored.pendingExtensionLaunches || {}) };
+    const now = Date.now();
+    Object.keys(launches).forEach((key) => {
+      const item = launches[key];
+      if (!item || Number(item.expiresAt || 0) <= now) delete launches[key];
+    });
+    launches[toolSlug] = {
+      ticket,
+      expiresAt,
+      hostname,
+      usageTrackingTicket: `${detail?.usageTrackingTicket || ''}`.trim(),
+      usageTrackingTicketExpiresAt: Number(detail?.usageTrackingTicketExpiresAt || 0),
+      remainingUses: MAX_PENDING_LAUNCH_USES,
+      savedAt: now,
+    };
+    await chrome.storage.local.set({ pendingExtensionLaunches: launches });
+    return true;
+  });
+}
+
+async function consumePendingLaunch(...args) {
+  return withLaunchStorageLock(() => consumePendingLaunchUnlocked(...args));
+}
+
+async function consumePendingLaunchUnlocked(toolSlug, hostname) {
   if (!normalizeToolSlug(toolSlug) && !normalizeHostname(hostname)) {
     throw new Error('Launch this tool from the dashboard first.');
   }
@@ -677,10 +769,7 @@ async function getPendingLaunch(toolSlug, hostname) {
     }
   });
 
-  if (changed) {
-    await chrome.storage.local.set({ pendingExtensionLaunches: launches });
-  }
-
+  void changed;   // round 11 (BUG-R11-E-06): pruned in memory only, see getActiveLaunchMap
   const launchKey = resolvePendingLaunchKey(launches, toolSlug, hostname);
   return launches[launchKey] || null;
 }
@@ -729,10 +818,9 @@ async function getActiveLaunchMap() {
     }
   });
 
-  if (changed) {
-    await chrome.storage.local.set({ [ACTIVE_TAB_LAUNCHES_STORAGE_KEY]: launchMap });
-  }
-
+  // Round 11 (BUG-R11-E-06): pruned in memory only - writing it back here raced every locked
+  // writer; the next write (under withLaunchStorageLock) stores the pruned map.
+  void changed;
   return launchMap;
 }
 
@@ -769,9 +857,21 @@ async function getActiveLaunch(tabId, toolSlug) {
 // valid ticket when called - it can't grant access to a tab that was never
 // legitimately launched, so the "must come from a real dashboard launch"
 // guarantee for a brand new tab is unchanged.
-const SIGNED_IN_LAUNCH_EXTENSION_MS = 6 * 60 * 60 * 1000; // 6 hours
+//
+// Four days, not a few hours: the renewals stop whenever the computer sleeps
+// or the extension updates itself (chrome.runtime.reload cuts the open tabs'
+// content scripts off), and a pass that lapsed during such a gap wiped the
+// session on the next real page load - reported 2026-11-24 as Figma signing
+// out after working for a couple of days. The record still ends when the tab
+// closes (cleanupToolSessionForClosedTab), so this only covers a tab that is
+// still open.
+const SIGNED_IN_LAUNCH_EXTENSION_MS = 4 * 24 * 60 * 60 * 1000; // 4 days
 
-async function extendActiveLaunch(tabId, toolSlug) {
+async function extendActiveLaunch(...args) {
+  return withLaunchStorageLock(() => extendActiveLaunchUnlocked(...args));
+}
+
+async function extendActiveLaunchUnlocked(tabId, toolSlug) {
   if (!tabId) return false;
   const launchMap = await getActiveLaunchMap();
   const item = launchMap[`${tabId}`];
@@ -817,7 +917,79 @@ async function getRecentContinuationLaunch(toolSlug, hostname, pageUrl) {
   return freshest;
 }
 
+// Round 11 (SEC-R11-E-02): which pages may use a tool's launch. Any tab opened from a launched
+// tool tab used to inherit the launch - so a crafted Google OAuth link clicked inside the tool
+// (an attacker's app named like the tool, redirect_uri on the attacker's site) got the company
+// Google account filled in and the consent clicked. Hosts are parsed and matched exactly.
+function toolOwnHosts(toolSlug) {
+  const slug = normalizeToolSlug(toolSlug);
+  return Array.from(new Set([...(TOOL_SESSION_DOMAINS[slug] || []), ...(TOOL_LOGIN_CONTINUATION_HOSTS[slug] || [])]
+    .map((host) => `${host || ''}`.trim().toLowerCase().replace(/^\./, ''))
+    .filter((host) => host && host !== 'accounts.google.com')));
+}
+
+function hostBelongsToTool(host, toolSlug) {
+  const value = `${host || ''}`.toLowerCase();
+  return Boolean(value) && toolOwnHosts(toolSlug).some((own) => value === own || value.endsWith(`.${own}`));
+}
+
+function signInTargetHost(value) {
+  const text = `${value || ''}`.trim();
+  if (!text) return '';
+  const relay = /^storagerelay:\/\/https?\/([^/?#]+)/i.exec(text);   // Google Identity Services popups
+  if (relay) return relay[1].toLowerCase();
+  try {
+    const url = new URL(text);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.hostname.toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+// 'tool' (a sign-in back to this tool), 'other' (a sign-in for someone else) or 'unknown'
+// (a Google step that names no target, e.g. a password challenge) for an accounts.google.com page.
+function googleSignInVerdict(toolSlug, pageUrl, depth = 0) {
+  let url;
+  try { url = new URL(`${pageUrl || ''}`); } catch { return 'unknown'; }
+  let sawTool = false;
+  let sawOther = false;
+  for (const name of ['redirect_uri', 'continue', 'origin', 'app_domain']) {
+    for (const value of url.searchParams.getAll(name)) {
+      const host = signInTargetHost(value);
+      if (!host) continue;
+      if (host === 'accounts.google.com') {
+        if (depth < 4) {
+          const nested = googleSignInVerdict(toolSlug, value, depth + 1);
+          if (nested === 'tool') sawTool = true;
+          if (nested === 'other') sawOther = true;
+        }
+      } else if (hostBelongsToTool(host, toolSlug)) {
+        sawTool = true;
+      } else {
+        sawOther = true;
+      }
+    }
+  }
+  if (sawOther) return 'other';
+  return sawTool ? 'tool' : 'unknown';
+}
+
+function isForeignGoogleSignIn(toolSlug, pageUrl) {
+  return hostnameFromPageUrl(pageUrl) === 'accounts.google.com' && googleSignInVerdict(toolSlug, pageUrl) === 'other';
+}
+
+// May a tab opened by a launched tool tab take over that launch?
+function openerInheritanceAllowed(toolSlug, pageUrl) {
+  const host = hostnameFromPageUrl(pageUrl);
+  if (!host) return false;
+  if (host === 'accounts.google.com') return googleSignInVerdict(toolSlug, pageUrl) !== 'other';
+  return hostBelongsToTool(host, toolSlug);
+}
+
 async function getAuthorizedLaunchForTabs(primaryTabId, fallbackTabId, toolSlug, hostname = '', pageUrl = '') {
+  // Round 11 (SEC-R11-E-02): never for a Google sign-in that leads to someone else's site.
+  if (isForeignGoogleSignIn(toolSlug, pageUrl)) return null;
+  const mayInherit = openerInheritanceAllowed(toolSlug, pageUrl);
   if (DIRECT_TICKET_ONLY_TOOLS.has(normalizeToolSlug(toolSlug))) {
     const directLaunch = await getActiveLaunch(primaryTabId, toolSlug);
     if (directLaunch?.ticket) {
@@ -828,7 +1000,7 @@ async function getAuthorizedLaunchForTabs(primaryTabId, fallbackTabId, toolSlug,
     // launch) and bind it to this tab. This does NOT reopen the manual-visit
     // gap: a directly/manually opened tab has no launch to inherit, and
     // pending-launch activation + recent-launch reuse remain refused.
-    if (fallbackTabId && fallbackTabId !== primaryTabId) {
+    if (mayInherit && fallbackTabId && fallbackTabId !== primaryTabId) {
       const inheritedDirectLaunch = await getActiveLaunch(fallbackTabId, toolSlug);
       if (inheritedDirectLaunch?.ticket) {
         if (primaryTabId) {
@@ -845,7 +1017,7 @@ async function getAuthorizedLaunchForTabs(primaryTabId, fallbackTabId, toolSlug,
     return primaryLaunch;
   }
 
-  if (fallbackTabId && fallbackTabId !== primaryTabId) {
+  if (mayInherit && fallbackTabId && fallbackTabId !== primaryTabId) {
     const fallbackLaunch = await getActiveLaunch(fallbackTabId, toolSlug);
     if (fallbackLaunch?.ticket) {
       if (primaryTabId) {
@@ -892,7 +1064,11 @@ async function activatePendingLaunchForTab(tabId, toolSlug, hostname, pageUrl) {
   return (await getActiveLaunch(tabId, toolSlug)) || launch;
 }
 
-async function setActiveLaunch(tabId, launch) {
+async function setActiveLaunch(...args) {
+  return withLaunchStorageLock(() => setActiveLaunchUnlocked(...args));
+}
+
+async function setActiveLaunchUnlocked(tabId, launch) {
   if (!tabId || !launch?.ticket || !launch?.expiresAt) return;
   const launchMap = await getActiveLaunchMap();
   const existingLaunch = launchMap[`${tabId}`] || {};
@@ -964,7 +1140,11 @@ async function setActiveLaunch(tabId, launch) {
   await chrome.storage.local.set({ [ACTIVE_TAB_LAUNCHES_STORAGE_KEY]: launchMap });
 }
 
-async function clearActiveLaunch(tabId, toolSlug = '') {
+async function clearActiveLaunch(...args) {
+  return withLaunchStorageLock(() => clearActiveLaunchUnlocked(...args));
+}
+
+async function clearActiveLaunchUnlocked(tabId, toolSlug = '') {
   if (!tabId) return;
   const launchMap = await getActiveLaunchMap();
   const key = `${tabId}`;
@@ -984,7 +1164,11 @@ async function clearActiveLaunch(tabId, toolSlug = '') {
 // tab's content script find it "still authorized" on its next reload and
 // automatically sign back in with the stored credential, silently undoing
 // the wipe the root tab's closure was supposed to cause.
-async function clearLaunchesByTicket(ticket, toolSlug) {
+async function clearLaunchesByTicket(...args) {
+  return withLaunchStorageLock(() => clearLaunchesByTicketUnlocked(...args));
+}
+
+async function clearLaunchesByTicketUnlocked(ticket, toolSlug) {
   const trimmedTicket = `${ticket || ''}`.trim();
   if (!trimmedTicket) return;
   const normalizedSlug = normalizeToolSlug(toolSlug);
@@ -1021,7 +1205,11 @@ async function getRootSessionTabsMap() {
   return stored[ROOT_SESSION_TABS_STORAGE_KEY] || {};
 }
 
-async function markRootSessionTab(tabId, toolSlug) {
+async function markRootSessionTab(...args) {
+  return withLaunchStorageLock(() => markRootSessionTabUnlocked(...args));
+}
+
+async function markRootSessionTabUnlocked(tabId, toolSlug) {
   const normalizedSlug = normalizeToolSlug(toolSlug);
   if (!tabId || !CLEAR_SESSION_ON_CLOSE_TOOLS.has(normalizedSlug)) return;
   const map = await getRootSessionTabsMap();
@@ -1045,7 +1233,11 @@ async function hasOtherOpenToolTabs(toolSlug, excludeTabId = 0) {
 // session now ends when the LAST dashboard-launched tab for the tool
 // closes. Stale entries (tabs already gone, e.g. after a browser crash)
 // are pruned here so they can't block a wipe forever.
-async function hasOtherOpenRootTab(toolSlug, excludeTabId) {
+async function hasOtherOpenRootTab(...args) {
+  return withLaunchStorageLock(() => hasOtherOpenRootTabUnlocked(...args));
+}
+
+async function hasOtherOpenRootTabUnlocked(toolSlug, excludeTabId) {
   const normalizedSlug = normalizeToolSlug(toolSlug);
   const map = await getRootSessionTabsMap();
   let found = false;
@@ -1066,7 +1258,11 @@ async function hasOtherOpenRootTab(toolSlug, excludeTabId) {
   return found;
 }
 
-async function consumeRootSessionTab(tabId) {
+async function consumeRootSessionTab(...args) {
+  return withLaunchStorageLock(() => consumeRootSessionTabUnlocked(...args));
+}
+
+async function consumeRootSessionTabUnlocked(tabId) {
   const map = await getRootSessionTabsMap();
   const key = `${tabId}`;
   const toolSlug = map[key] || '';
@@ -1082,7 +1278,11 @@ async function revokeActiveLaunch(tabId, toolSlug = '') {
   return true;
 }
 
-async function markFreshSessionPrepared(tabId, toolSlug = '', returnUrl = '') {
+async function markFreshSessionPrepared(...args) {
+  return withLaunchStorageLock(() => markFreshSessionPreparedUnlocked(...args));
+}
+
+async function markFreshSessionPreparedUnlocked(tabId, toolSlug = '', returnUrl = '') {
   if (!tabId) return false;
   const launchMap = await getActiveLaunchMap();
   const key = `${tabId}`;
@@ -1101,7 +1301,11 @@ async function markFreshSessionPrepared(tabId, toolSlug = '', returnUrl = '') {
   return true;
 }
 
-async function consumeReturnUrl(tabId, toolSlug = '') {
+async function consumeReturnUrl(...args) {
+  return withLaunchStorageLock(() => consumeReturnUrlUnlocked(...args));
+}
+
+async function consumeReturnUrlUnlocked(tabId, toolSlug = '') {
   if (!tabId) return '';
   const launchMap = await getActiveLaunchMap();
   const key = `${tabId}`;
@@ -1120,7 +1324,11 @@ async function consumeReturnUrl(tabId, toolSlug = '') {
   return returnUrl;
 }
 
-async function markAuthTransition(tabId, toolSlug = '') {
+async function markAuthTransition(...args) {
+  return withLaunchStorageLock(() => markAuthTransitionUnlocked(...args));
+}
+
+async function markAuthTransitionUnlocked(tabId, toolSlug = '') {
   if (!tabId) return false;
   // Reads chrome.storage directly rather than going through
   // getActiveLaunchMap() - that helper prunes any ticket already past its
@@ -1160,7 +1368,11 @@ async function markAuthTransition(tabId, toolSlug = '') {
   return true;
 }
 
-async function markCredentialIssued(tabId, mode = 'direct', isContinuation = false) {
+async function markCredentialIssued(...args) {
+  return withLaunchStorageLock(() => markCredentialIssuedUnlocked(...args));
+}
+
+async function markCredentialIssuedUnlocked(tabId, mode = 'direct', isContinuation = false) {
   if (!tabId) return;
   const launchMap = await getActiveLaunchMap();
   const key = `${tabId}`;
@@ -1181,7 +1393,11 @@ async function markCredentialIssued(tabId, mode = 'direct', isContinuation = fal
   await chrome.storage.local.set({ [ACTIVE_TAB_LAUNCHES_STORAGE_KEY]: launchMap });
 }
 
-async function markSessionCleanupOnClose(tabId, toolSlug = '', options = {}) {
+async function markSessionCleanupOnClose(...args) {
+  return withLaunchStorageLock(() => markSessionCleanupOnCloseUnlocked(...args));
+}
+
+async function markSessionCleanupOnCloseUnlocked(tabId, toolSlug = '', options = {}) {
   if (!tabId) return false;
   const launchMap = await getActiveLaunchMap();
   const key = `${tabId}`;
@@ -1204,6 +1420,29 @@ async function markSessionCleanupOnClose(tabId, toolSlug = '', options = {}) {
   });
   await chrome.storage.local.set({ [ACTIVE_TAB_LAUNCHES_STORAGE_KEY]: launchMap });
   return true;
+}
+
+async function verifyExtensionTicketWithBackend(extensionTicket, toolSlug) {
+  try {
+    const settings = await getSettings();
+    if (!settings?.apiBase) return { ok: false, error: 'Dashboard address not set - launch the tool from the dashboard.' };
+    const headers = { 'Content-Type': 'application/json' };
+    if (settings.sessionToken) headers['X-Session-Id'] = settings.sessionToken;
+    const response = await fetchWithRetry(`${settings.apiBase}/api/it-tools/extension/ticket/verify`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ extension_ticket: `${extensionTicket || ''}`.trim(), tool_slug: toBackendToolSlug(toolSlug) }),
+    }, { attempts: 2, baseDelayMs: 400 });
+    const data = await response.json().catch(() => ({}));
+    if (response.ok && data?.valid === true) return { ok: true };
+    if (response.status === 410) {
+      return { ok: false, error: "Launch ticket expired - launch the tool again from the dashboard." };
+    }
+    return { ok: false, error: 'Open this tool from the dashboard first.' };
+  } catch {
+    return { ok: false, error: "Couldn't confirm this launch with the dashboard - check the connection and launch again." };
+  }
 }
 
 async function activateLaunchForTab(tabId, toolSlug, hostname, extensionTicket) {
@@ -1243,6 +1482,16 @@ async function activateLaunchForTab(tabId, toolSlug, hostname, extensionTicket) 
     throw new Error('Open this tool from the dashboard first.');
   }
   directTicketLaunch.isRootLaunch = true;
+
+  // Round 11 (SEC-R11-E-01): a ticket found in a tool URL is only DECODED here - its signature
+  // can't be checked in the extension, so any website could link to e.g.
+  // pinterest.com/?rmw_extension_ticket=<forged> and trigger the session wipe below. The
+  // backend now confirms the signature, expiry, kind and tool first; nothing is wiped or
+  // activated otherwise (fail closed).
+  const verified = await verifyExtensionTicketWithBackend(extensionTicket, toolSlug);
+  if (!verified.ok) {
+    throw new Error(verified.error || 'Open this tool from the dashboard first.');
+  }
 
   await clearGoogleSessionForFreshLaunch(directTicketLaunch.toolSlug);
   await setActiveLaunch(tabId, directTicketLaunch);
@@ -1287,6 +1536,47 @@ function removeBrowsingData(options, dataTypes) {
       resolve(!chrome.runtime.lastError);
     });
   });
+}
+
+// Which saved login (credential id) the tool's session in this browser was
+// signed in with, per tool, since the last wipe: set when the credential is
+// handed to a tool tab (fetchCredential), cleared by every clearToolSession.
+// A later direct sign-in launch for the SAME login reuses that live session
+// instead of wiping it (background-direct-signin.js) - the wipe used to sign
+// out every open tab of the tool (reported 2026-11-24: Figma Make tab).
+const OWNED_TOOL_SESSIONS_STORAGE_KEY = 'rmw_owned_tool_sessions';
+
+async function rememberOwnedToolSession(toolSlug, credentialId) {
+  const slug = normalizeToolSlug(toolSlug);
+  if (!slug || !credentialId) return;
+  try {
+    const stored = await chrome.storage.local.get([OWNED_TOOL_SESSIONS_STORAGE_KEY]);
+    const owned = { ...(stored[OWNED_TOOL_SESSIONS_STORAGE_KEY] || {}) };
+    owned[slug] = { credentialId: Number(credentialId), at: Date.now() };
+    await chrome.storage.local.set({ [OWNED_TOOL_SESSIONS_STORAGE_KEY]: owned });
+  } catch {}
+}
+
+async function forgetOwnedToolSession(toolSlug) {
+  const slug = normalizeToolSlug(toolSlug);
+  try {
+    const stored = await chrome.storage.local.get([OWNED_TOOL_SESSIONS_STORAGE_KEY]);
+    const owned = { ...(stored[OWNED_TOOL_SESSIONS_STORAGE_KEY] || {}) };
+    if (!(slug in owned)) return;
+    delete owned[slug];
+    await chrome.storage.local.set({ [OWNED_TOOL_SESSIONS_STORAGE_KEY]: owned });
+  } catch {}
+}
+
+async function ownedToolSessionMatches(toolSlug, credentialId) {
+  if (!credentialId) return false;
+  try {
+    const stored = await chrome.storage.local.get([OWNED_TOOL_SESSIONS_STORAGE_KEY]);
+    const entry = (stored[OWNED_TOOL_SESSIONS_STORAGE_KEY] || {})[normalizeToolSlug(toolSlug)];
+    return Boolean(entry && Number(entry.credentialId) === Number(credentialId));
+  } catch {
+    return false;
+  }
 }
 
 // Every session wipe, newest last, so an unexpected sign-out can be traced to
@@ -1377,6 +1667,8 @@ async function clearToolSession(toolSlug, options = {}) {
   );
   removed = removalResults.filter(Boolean).length;
   const cookiesClearedAt = Date.now();
+  // The session is gone, so no login owns it any more.
+  await forgetOwnedToolSession(toolSlug);
 
   const siteDataCleared = await removeBrowsingData(
     { origins: domainsToOrigins(baseDomains) },
@@ -1579,12 +1871,12 @@ function appendExtensionLaunchParamsToUrl(launchUrl, toolSlug, extensionTicket =
 
   try {
     const url = new URL(rawUrl);
-    if (ticket && !url.searchParams.get('rmw_extension_ticket')) {
-      url.searchParams.set('rmw_extension_ticket', ticket);
-    }
-    if (usageTicket && !url.searchParams.get('rmw_usage_ticket')) {
-      url.searchParams.set('rmw_usage_ticket', usageTicket);
-    }
+    // Round 11 (SEC-R11-F2-04): and never in the query, whatever the caller passed in.
+    url.searchParams.delete('rmw_extension_ticket');
+    url.searchParams.delete('rmw_usage_ticket');
+    // SEC-057 (round 10): launch tickets only in the #fragment below - a query string
+    // is sent to (and logged by) the third-party tool's servers; the fragment never is.
+    // Every content script reads the fragment. The tool slug (not secret) stays in the query.
     if (normalizedSlug && !url.searchParams.get('rmw_tool_slug')) {
       url.searchParams.set('rmw_tool_slug', normalizedSlug);
     }
@@ -1621,6 +1913,14 @@ async function openToolIncognitoWindow(toolSlug, launchUrl, toolName = '', exten
   const url = getIncognitoLaunchUrl(normalizedSlug, launchUrl, extensionTicket, usageTrackingTicket);
   if (!url) {
     throw new Error(`${resolvedToolName} launch URL is missing.`);
+  }
+  // Round 11 (SEC-R11-E-03): only the tool's own site - a dashboard page could open an
+  // incognito window (with the launch tickets attached) at any URL.
+  let target = null;
+  try { target = new URL(url); } catch { target = null; }
+  const knownHosts = toolOwnHosts(normalizedSlug).length > 0;   // a tool with no host list: https only
+  if (!target || target.protocol !== 'https:' || (knownHosts && !hostBelongsToTool(target.hostname, normalizedSlug))) {
+    throw new Error(`${resolvedToolName} launch URL is not on ${resolvedToolName}'s own site.`);
   }
 
   const incognitoAllowed = await chrome.extension.isAllowedIncognitoAccess();
@@ -1751,6 +2051,12 @@ async function cleanupToolSessionForClosedTab(tabId) {
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(['apiBase', 'sessionToken']);
+  if (stored.apiBase && !isAllowedApiBase(stored.apiBase)) {
+    // Never send the token to a non-allow-listed server (see sanitizeStoredApiBase).
+    await sanitizeStoredApiBase();
+    stored.apiBase = DEFAULT_API_BASE;
+    stored.sessionToken = '';
+  }
   const apiBase = (stored.apiBase || DEFAULT_API_BASE).replace(/\/+$/, '');
   let sessionToken = (stored.sessionToken || '').trim();
 
@@ -1825,15 +2131,20 @@ async function fetchWithRetry(url, options, { attempts = 3, baseDelayMs = 400 } 
 
 async function fetchCredential(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const normalizedToolSlug = normalizeToolSlug(message.toolSlug);
   const providedExtensionTicket = `${message.extensionTicket || ''}`.trim();
+  // Round 11 (SEC-R11-E-02): no company credential for a Google sign-in that leads elsewhere.
+  if (isForeignGoogleSignIn(message.toolSlug, message.pageUrl)) {
+    throw new Error('This Google sign-in is not for the launched tool - credential not filled.');
+  }
+  const mayInheritOpener = openerInheritanceAllowed(message.toolSlug, message.pageUrl);
   let directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const requiresDirectTicket = DIRECT_TICKET_ONLY_TOOLS.has(normalizedToolSlug);
   // Direct-ticket tools whose Google/OAuth step opened in a popup or new tab:
   // inherit the direct launch from the opener tab (which holds the real
   // dashboard launch) and bind it to this tab so it counts as a direct launch.
-  if (requiresDirectTicket && !directLaunch?.ticket && openerTabId && openerTabId !== tabId) {
+  if (requiresDirectTicket && !directLaunch?.ticket && mayInheritOpener && openerTabId && openerTabId !== tabId) {
     const openerLaunch = await getActiveLaunch(openerTabId, message.toolSlug);
     if (openerLaunch?.ticket) {
       if (tabId) {
@@ -1842,7 +2153,7 @@ async function fetchCredential(message, senderTabId = 0, openerTabId = 0) {
       directLaunch = openerLaunch;
     }
   }
-  const inheritedLaunch = directLaunch?.ticket || requiresDirectTicket
+  const inheritedLaunch = directLaunch?.ticket || requiresDirectTicket || !mayInheritOpener
     ? null
     : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -1912,6 +2223,9 @@ async function fetchCredential(message, senderTabId = 0, openerTabId = 0) {
   }
 
   const credential = data?.data?.credential || {};
+  // This tab is about to sign in with this login: from here on the tool's
+  // session in this browser belongs to it (until the next wipe).
+  await rememberOwnedToolSession(normalizedToolSlug, credential.id);
   const loginMethod = `${credential.loginMethod || credential.login_method || ''}`.trim().toLowerCase();
   if (normalizedToolSlug === 'genspark' && loginMethod === 'google') {
     await markSessionCleanupOnClose(
@@ -2088,7 +2402,7 @@ async function checkSingleSeatSessionStatus(message) {
 
 async function fetchOtp(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -2136,7 +2450,7 @@ async function fetchOtp(message, senderTabId = 0, openerTabId = 0) {
 
 async function fetchOtpBaseline(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -2176,7 +2490,7 @@ async function fetchOtpBaseline(message, senderTabId = 0, openerTabId = 0) {
 
 async function fetchAuthLink(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -2682,7 +2996,24 @@ function scheduleUsageRetry(delayMs = 60 * 1000) {
   setTimeout(() => flushPendingUsageEvents().catch(() => {}), Math.max(5000, delayMs));
 }
 
+// BUG-005 (round 10): the usage-event retry queue's read-modify-writes run under one lock,
+// and a flush merges its results into the LATEST queue - it used to write back the list it
+// read before uploading, deleting every report enqueued during the upload.
+let usageRetryQueueLock = Promise.resolve();
+
+function withUsageRetryQueueLock(task) {
+  const run = usageRetryQueueLock.then(() => task());
+  usageRetryQueueLock = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+let usageRetryFlushInFlight = null;
+
 async function enqueueUsageEventRetry(payload, error) {
+  return withUsageRetryQueueLock(() => enqueueUsageEventRetryLocked(payload, error));
+}
+
+async function enqueueUsageEventRetryLocked(payload, error) {
   const now = Date.now();
   const queue = await readUsageRetryQueue();
   const key = usageRetryKey(payload) || `usage_${now}_${Math.random().toString(36).slice(2)}`;
@@ -2709,28 +3040,36 @@ async function enqueueUsageEventRetry(payload, error) {
   return queuedItem;
 }
 
-async function flushPendingUsageEvents() {
+function flushPendingUsageEvents() {
+  // One flush at a time (alarm + timer + startup could overlap and post the same items twice).
+  if (!usageRetryFlushInFlight) {
+    usageRetryFlushInFlight = flushPendingUsageEventsOnce().finally(() => { usageRetryFlushInFlight = null; });
+  }
+  return usageRetryFlushInFlight;
+}
+
+async function flushPendingUsageEventsOnce() {
   const queue = await readUsageRetryQueue();
   if (!queue.length) return { attempted: 0, remaining: 0 };
 
   const settings = await getSettings();
   const now = Date.now();
-  const remaining = [];
+  const outcome = new Map(); // key -> the item's new state, or null when it is done
   let attempted = 0;
 
   for (const item of queue) {
     if (attempted >= USAGE_EVENT_RETRY_BATCH_LIMIT || Number(item.nextAttemptAt || 0) > now) {
-      remaining.push(item);
       continue;
     }
 
     attempted += 1;
+    outcome.set(item.key, null);
     try {
       await postUsageEvent(settings, item.payload);
     } catch (error) {
       const attempts = Number(item.attempts || 0) + 1;
       if (attempts < USAGE_EVENT_RETRY_MAX_ATTEMPTS && isRetryableUsageEventError(error)) {
-        remaining.push({
+        outcome.set(item.key, {
           ...item,
           attempts,
           lastError: `${error?.message || error || 'Usage event retry failed'}`.slice(0, 500),
@@ -2740,7 +3079,16 @@ async function flushPendingUsageEvents() {
     }
   }
 
-  await writeUsageRetryQueue(remaining);
+  const remaining = await withUsageRetryQueueLock(async () => {
+    const latest = await readUsageRetryQueue();
+    const merged = [];
+    for (const item of latest) {
+      if (!outcome.has(item.key)) { merged.push(item); continue; }
+      const next = outcome.get(item.key);
+      if (next) merged.push(next);
+    }
+    return writeUsageRetryQueue(merged);
+  });
   const nextDueAt = remaining.reduce((min, item) => {
     const nextAttemptAt = Number(item.nextAttemptAt || 0);
     return nextAttemptAt > 0 ? Math.min(min, nextAttemptAt) : min;
@@ -2877,7 +3225,7 @@ async function tryFetchChatgptTotpFromFlow(settings, message, openerTabId = 0) {
 
 async function fetchTotp(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -2924,7 +3272,7 @@ async function getActiveKlingLaunch(tabId) {
 }
 
 async function handleKlingFetchMyActiveTasksMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveKlingLaunch(tabId);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveKlingLaunch(openerTabId);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -2936,8 +3284,11 @@ async function handleKlingFetchMyActiveTasksMessage(message, senderTabId = 0, op
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
     // Tells the backend to validate the ticket against the Kling tool row
     // instead of defaulting to Freepik (see tasks_router.py's
     // _resolve_generation_gate_tool) - without this a perfectly valid Kling
@@ -2950,7 +3301,7 @@ async function handleKlingFetchMyActiveTasksMessage(message, senderTabId = 0, op
     const response = await fetch(`${settings.apiBase}/api/tasks/my-active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {
@@ -2964,7 +3315,7 @@ async function handleKlingFetchMyActiveTasksMessage(message, senderTabId = 0, op
 }
 
 async function handleKlingFetchActiveClientsMessage(message, senderTabId = 0, openerTabId = 0) {
-  const tabId = message?.tabId || senderTabId || 0;
+  const tabId = senderTabId || message?.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveKlingLaunch(tabId);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveKlingLaunch(openerTabId);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -2976,8 +3327,11 @@ async function handleKlingFetchActiveClientsMessage(message, senderTabId = 0, op
   try {
     const settings = await getSettings();
     const params = new URLSearchParams();
-    if (activeLaunch.usageTrackingTicket) params.set('usage_ticket', activeLaunch.usageTrackingTicket);
-    if (activeLaunch.ticket) params.set('extension_ticket', activeLaunch.ticket);
+    // LEAK-009 (round 10): launch tickets travel in headers, never in the URL
+    // (URLs end up in server / proxy access logs).
+    const ticketHeaders = {};
+    if (activeLaunch.usageTrackingTicket) ticketHeaders['X-Usage-Ticket'] = activeLaunch.usageTrackingTicket;
+    if (activeLaunch.ticket) ticketHeaders['X-Extension-Ticket'] = activeLaunch.ticket;
     // See the identical comment in handleKlingFetchMyActiveTasksMessage above.
     params.set('tool_slug', 'kling-ai');
 
@@ -2987,7 +3341,7 @@ async function handleKlingFetchActiveClientsMessage(message, senderTabId = 0, op
     const response = await fetch(`${settings.apiBase}/api/clients/active?${params.toString()}`, {
       method: 'GET',
       credentials: 'include',
-      headers,
+      headers: { ...headers, ...ticketHeaders },
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.success) {
@@ -3004,7 +3358,7 @@ async function handleKlingFetchActiveClientsMessage(message, senderTabId = 0, op
 // the generation it belongs to (backend utils/kling_trade_credits.py).
 async function syncKlingLedger(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -3035,7 +3389,7 @@ async function syncKlingLedger(message, senderTabId = 0, openerTabId = 0) {
 // Kling's credit balance -> backend "credits left" (backend utils/kling_balance.py).
 async function syncKlingBalance(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -3067,7 +3421,7 @@ async function syncKlingBalance(message, senderTabId = 0, openerTabId = 0) {
 
 async function reportUsageEvent(message, senderTabId = 0, openerTabId = 0) {
   const settings = await getSettings();
-  const tabId = message.tabId || senderTabId || 0;
+  const tabId = senderTabId || message.tabId || 0; // SEC-045 (round 10): the real sender tab first; message.tabId only from extension pages
   const directLaunch = await getActiveLaunch(tabId, message.toolSlug);
   const inheritedLaunch = directLaunch?.ticket ? null : await getActiveLaunch(openerTabId, message.toolSlug);
   const activeLaunch = directLaunch || inheritedLaunch;
@@ -3273,6 +3627,17 @@ function handleRuntimeMessage(message, sender, sendResponse) {
   if (message?.type === 'TOOL_HUB_SET_PASSWORD_SAVING_SUPPRESSED') {
     setPasswordSavingSuppressedForTab(senderTabId, Boolean(message.suppressed), Boolean(sender?.tab?.incognito))
       .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message?.type === 'TOOL_HUB_SAVE_PENDING_LAUNCH') {
+    if (!senderIsDashboard) {
+      sendResponse({ ok: false, error: 'Launches are only saved from the dashboard.' });
+      return true;
+    }
+    savePendingLaunch(message.detail || {})
+      .then((saved) => sendResponse({ ok: Boolean(saved) }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
@@ -3855,6 +4220,9 @@ if (chrome?.runtime?.onStartup) {
     // the service worker last terminated.
     runSafeStartupTask(runGrammarlyDocsCaptureFlush);
     runSafeStartupTask(runFigmaCaptureFlush);
+    // Round 11 (BUG-R11-E-01): Flow and HeyGen queues left when the worker stopped.
+    runSafeStartupTask(runFlowCaptureFlush);
+    runSafeStartupTask(runHeygenCaptureFlush);
   });
 }
 
@@ -3879,7 +4247,62 @@ if (chrome?.runtime?.onInstalled) {
     runSafeStartupTask(() => chrome.alarms.create(SPLICE_CAPTURE_HEALTH_ALARM, { periodInMinutes: 5 }));
     runSafeStartupTask(runGrammarlyDocsCaptureFlush);
     runSafeStartupTask(runFigmaCaptureFlush);
+    // Round 11 (BUG-R11-E-01): Flow and HeyGen queues left when the worker stopped.
+    runSafeStartupTask(runFlowCaptureFlush);
+    runSafeStartupTask(runHeygenCaptureFlush);
   });
+}
+
+// Round 11 (BUG-R11-E-04): how a capture queue treats a failed batch upload. Every failure
+// used to count as an attempt and an event was deleted after ~12 (about 4 h) - so an expired
+// dashboard session (401) or ONE event the server refuses in a batch (422 sinks the whole
+// batch) deleted real usage.
+//   401          -> not an attempt; wait 5 min (until the user signs in again)
+//   422 / 413    -> a batch of several: not an attempt, retry each event on its own;
+//                   a single event: refused for good (dropped, like a "rejected" result)
+//   anything else (network, 429, 5xx, 403) -> an attempt, as before
+const CAPTURE_AUTH_WAIT_MS = 5 * 60 * 1000;
+
+function classifyCaptureUploadFailure(error, batchSize) {
+  const status = Number(error?.status || 0);
+  if (status === 401) return { countsAsAttempt: false, delayMs: CAPTURE_AUTH_WAIT_MS, isolate: false, refused: false };
+  if (status === 422 || status === 413) {
+    if (batchSize > 1) return { countsAsAttempt: false, delayMs: 5000, isolate: true, refused: false };
+    return { countsAsAttempt: false, delayMs: 0, isolate: false, refused: true };
+  }
+  return { countsAsAttempt: true, delayMs: null, isolate: false, refused: false };
+}
+
+// The next upload batch: an event marked `isolate` (its batch was refused) goes alone.
+function captureBatchOf(readyItems, max) {
+  if (!readyItems.length) return [];
+  if (readyItems[0]?.isolate) return [readyItems[0]];
+  const batch = [];
+  for (const item of readyItems) {
+    if (item?.isolate || batch.length >= max) break;
+    batch.push(item);
+  }
+  return batch;
+}
+
+// Round 11 (BUG-R11-E-03): the 1-minute flush backstop that fixed a "stranded forever"
+// ChatGPT queue, for EVERY capture queue. Each queue's first flush is a setTimeout debounce,
+// which dies with the MV3 service worker; an event enqueued just before the worker stopped
+// then waited for the next event of that tool. Every enqueue now (re)arms this one-shot
+// alarm (1 minute is Chrome's floor for packed extensions); when it fires it drains every
+// queue - each flush is a no-op for an empty queue, and a failed one arms its own retry.
+const CAPTURE_FLUSH_BACKSTOP_ALARM = 'rmwCaptureFlushBackstop';
+
+function armCaptureFlushBackstop() {
+  try {
+    if (chrome?.alarms?.create) chrome.alarms.create(CAPTURE_FLUSH_BACKSTOP_ALARM, { delayInMinutes: 1 });
+  } catch {}
+}
+
+function runAllCaptureFlushes() {
+  for (const flush of [typeof runChatGptCaptureFlush === 'function' ? runChatGptCaptureFlush : null, typeof runClaudeCaptureFlush === 'function' ? runClaudeCaptureFlush : null, typeof runFreepikCaptureFlush === 'function' ? runFreepikCaptureFlush : null, typeof runHiggsfieldCaptureFlush === 'function' ? runHiggsfieldCaptureFlush : null, typeof runElevenlabsCaptureFlush === 'function' ? runElevenlabsCaptureFlush : null, typeof runSunoCaptureFlush === 'function' ? runSunoCaptureFlush : null, typeof runEnvatoCaptureFlush === 'function' ? runEnvatoCaptureFlush : null, typeof runEpidemicCaptureFlush === 'function' ? runEpidemicCaptureFlush : null, typeof runSpliceCaptureFlush === 'function' ? runSpliceCaptureFlush : null, typeof runGrammarlyDocsCaptureFlush === 'function' ? runGrammarlyDocsCaptureFlush : null, typeof runFigmaCaptureFlush === 'function' ? runFigmaCaptureFlush : null, typeof runFlowCaptureFlush === 'function' ? runFlowCaptureFlush : null, typeof runHeygenCaptureFlush === 'function' ? runHeygenCaptureFlush : null]) {
+    if (flush) runSafeStartupTask(flush);
+  }
 }
 
 if (chrome?.alarms?.onAlarm) {
@@ -3945,6 +4368,18 @@ if (chrome?.alarms?.onAlarm) {
     }
     if (alarm?.name === FIGMA_CAPTURE_RETRY_ALARM) {
       runSafeStartupTask(runFigmaCaptureFlush);
+    }
+    // Round 11 (BUG-R11-E-01): Flow and HeyGen schedule these retry alarms after a failed
+    // upload, but nothing handled them - a failed batch sat until the next Flow/HeyGen event.
+    if (alarm?.name === FLOW_CAPTURE_RETRY_ALARM) {
+      runSafeStartupTask(runFlowCaptureFlush);
+    }
+    if (alarm?.name === HEYGEN_CAPTURE_RETRY_ALARM) {
+      runSafeStartupTask(runHeygenCaptureFlush);
+    }
+    // Round 11 (BUG-R11-E-03): one backstop for every capture queue (see armCaptureFlushBackstop).
+    if (alarm?.name === CAPTURE_FLUSH_BACKSTOP_ALARM) {
+      runAllCaptureFlushes();
     }
     if (alarm?.name === SINGLE_SEAT_HEARTBEAT_ALARM) {
       runSafeStartupTask(runSingleSeatHeartbeat);

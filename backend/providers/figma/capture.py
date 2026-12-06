@@ -30,6 +30,7 @@ from providers.figma.constants import (
     TOOL_SLUGS,
 )
 from providers.figma.models import FigmaBalanceSnapshot, FigmaPrompt
+from providers.safe_values import finite_float
 from utils.client_gate import validate_client_for_generation
 from utils.task_gate import validate_task_for_generation
 
@@ -83,13 +84,12 @@ def _str(value: Any, limit: int) -> Optional[str]:
 
 
 def _float(value: Any) -> Optional[float]:
-    if value is None or value == "" or isinstance(value, bool):
+    # Round 11 (BUG-R11-B4-03) parity: NaN / Infinity / absurd numbers -> None,
+    # never into Money columns (an inf row 500s every report over its period).
+    if isinstance(value, bool):
         return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if number >= 0 else None
+    number = finite_float(value)
+    return number if number is not None and number >= 0 else None
 
 
 def _int(value: Any) -> Optional[int]:
@@ -98,8 +98,9 @@ def _int(value: Any) -> Optional[int]:
 
 
 def _ms(value: Any) -> Optional[datetime]:
-    number = _float(value)
-    if not number:
+    # Epoch milliseconds are far beyond finite_float's default credit-sized cap.
+    number = finite_float(value, max_abs=10_000_000_000_000.0)
+    if not number or number < 0 or isinstance(value, bool):
         return None
     return datetime.fromtimestamp(number / 1000, tz=timezone.utc).replace(tzinfo=None)
 
@@ -182,6 +183,15 @@ def ingest_prompt(db: Session, *, tool: ITPortalTool, credential_id: Optional[in
         # A prompt reported again: only Figma's number can change - a pending
         # prompt gets its credits, or a recheck returned a newer figure. The
         # first report's person, file and text stay.
+        if existing.owner_user_id is not None and existing.owner_user_id != user.id:
+            # Owner guard (same intent as providers/owner_guard): a re-report
+            # only ever comes from the owner's own extension, so another
+            # person's event never rewrites this row's credits.
+            logger.warning(
+                "figma prompt ingest skipped: row %s (uuid=%s) owned by user %s, event from user %s",
+                existing.id, uuid, existing.owner_user_id, user.id,
+            )
+            return IngestResult("duplicate", id=existing.id, reason="owned by another user")
         if credits is None or credits == existing.credits_used:
             return IngestResult("duplicate", id=existing.id)
         existing.credits_used = credits
@@ -255,6 +265,22 @@ def ingest_balance(db: Session, *, tool: ITPortalTool, credential_id: Optional[i
         .order_by(FigmaBalanceSnapshot.captured_at.desc())
         .first()
     )
+    # Owner guard (same intent as providers/owner_guard): a balance snapshot is
+    # tied to the caller's resolved credential, so one person can't replace the
+    # latest balance reported for a Figma account they aren't assigned to.
+    # Credential (not user) is compared: teammates sharing one account share
+    # the credential, and each may legitimately report its balance.
+    # First-writer-wins limitation: the server has no independent map of
+    # figma_user_id -> credential, so whichever credential reports a Figma
+    # account first claims it; the same reporter (owner_user_id) is always
+    # allowed through so a legitimate credential rotation can't lock them out.
+    if latest is not None and latest.credential_id is not None and credential_id is not None \
+            and latest.credential_id != credential_id and latest.owner_user_id != user.id:
+        logger.warning(
+            "figma balance ingest skipped: figma_user_id=%s last reported via credential %s, event via credential %s (user %s)",
+            figma_user_id, latest.credential_id, credential_id, user.id,
+        )
+        return IngestResult("rejected", reason="balance for another credential's Figma account")
     # Every finished prompt reports the balance; keep only changes.
     if latest and latest.period_start == period_start and latest.monthly_consumed == consumed \
             and latest.daily_consumed == daily_consumed:

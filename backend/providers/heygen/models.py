@@ -37,7 +37,7 @@ from sqlalchemy import (
 )
 from datetime import datetime
 
-from database_config import Base
+from database_config import Base, Money
 from utils.admin_card_credits import admin_credits_entry, admin_credits_payload
 from utils.admin_card_media import admin_media_payload
 from utils.datetime_utils import serialize_utc_datetime
@@ -267,9 +267,9 @@ class HeygenGeneration(Base):
     motion_engine = Column(String(40))  # e.g. "Avatar IV"
 
     # ---- Credits ----
-    credits_before = Column(Float)
-    credits_after = Column(Float)
-    credits_used = Column(Float)
+    credits_before = Column(Money)
+    credits_after = Column(Money)
+    credits_used = Column(Money)
     credit_ledger_json = Column(JSON)
 
     # ---- Status / lifecycle ----

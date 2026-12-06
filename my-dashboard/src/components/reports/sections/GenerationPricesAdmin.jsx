@@ -1,3 +1,4 @@
+import { toISODate } from '../utils/format';
 import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { reportsAPI } from '../../../services/reports';
@@ -19,7 +20,7 @@ const fmtDate = (iso) => (iso ? new Date(`${iso}T00:00:00`).toLocaleDateString(u
 const PriceEditor = ({ tool, onDone }) => {
   const qc = useQueryClient();
   const [credits, setCredits] = useState(tool.currentCredits ?? '');
-  const [from, setFrom] = useState(tool.history.length ? new Date().toISOString().slice(0, 10) : tool.firstGenerationDate);
+  const [from, setFrom] = useState(tool.history.length ? toISODate(new Date()) : tool.firstGenerationDate);
   const [notes, setNotes] = useState('');
   const [error, setError] = useState('');
   const [saved, setSaved] = useState('');
@@ -41,9 +42,13 @@ const PriceEditor = ({ tool, onDone }) => {
 
   const submit = (e) => {
     e.preventDefault();
+    // Round 9 (BUG-F5-12): an untouched empty field was Number('') = 0 and re-priced
+    // every generation since the first one as free.
+    if (`${credits ?? ''}`.trim() === '') { setError('Enter the credits per generation'); return; }
     const n = Number(credits);
     if (!Number.isInteger(n) || n < 0) { setError('Credits must be a whole number, 0 or more'); return; }
     if (!from) { setError('Pick the date this price starts'); return; }
+    if (n === 0 && !window.confirm(`Set ${tool.tool} to 0 credits per ${tool.unit} from ${from}? Every ${tool.unit} since then will cost nothing.`)) return;
     mutation.mutate();
   };
 

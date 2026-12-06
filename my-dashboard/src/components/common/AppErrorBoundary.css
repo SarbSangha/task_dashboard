@@ -1,0 +1,58 @@
+.app-error-boundary {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+}
+
+.app-error-boundary--compact {
+  min-height: 60vh;
+}
+
+.app-error-boundary__card {
+  max-width: 460px;
+  width: 100%;
+  padding: 28px;
+  border-radius: 14px;
+  background: var(--surface, #ffffff);
+  color: var(--text-primary, #1f2937);
+  border: 1px solid var(--border, rgba(0, 0, 0, 0.08));
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.08);
+  text-align: center;
+}
+
+.app-error-boundary__title {
+  margin: 0 0 8px;
+  font-size: 1.15rem;
+}
+
+.app-error-boundary__text {
+  margin: 0 0 20px;
+  opacity: 0.8;
+  line-height: 1.5;
+}
+
+.app-error-boundary__actions {
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+
+.app-error-boundary__btn {
+  padding: 8px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(0, 0, 0, 0.15));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+.app-error-boundary__btn--primary {
+  background: var(--primary, #2563eb);
+  border-color: var(--primary, #2563eb);
+  color: #ffffff;
+}

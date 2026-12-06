@@ -1,3 +1,4 @@
+import { safeHref } from '../../utils/safeUrl';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { downloadBlobResponse } from '../../services/reports';
@@ -102,7 +103,7 @@ export default function SheetDashboard({ sheet, onOpenRequest, onSettings, activ
           </p>
         </div>
         <div className="shs-actions">
-          {sheet.permissions?.openInGoogle && sheet.openUrl && <a className="shs-secondary-btn" href={sheet.openUrl} target="_blank" rel="noopener noreferrer">Open in Google Sheets</a>}
+          {sheet.permissions?.openInGoogle && sheet.openUrl && <a className="shs-secondary-btn" href={safeHref(sheet.openUrl)} target="_blank" rel="noopener noreferrer">Open in Google Sheets</a>}
           {sheet.permissions?.settings && <button type="button" className="shs-secondary-btn" onClick={syncNow} disabled={busy === 'sync'}>{busy === 'sync' ? 'Reading…' : 'Sync now'}</button>}
           {sheet.permissions?.settings && <button type="button" className="shs-secondary-btn" onClick={onSettings}>Settings</button>}
         </div>
@@ -214,8 +215,8 @@ export default function SheetDashboard({ sheet, onOpenRequest, onSettings, activ
                     <td>{r.isImported ? <span className="shs-muted" title="Already in the sheet when it was registered">before tracking</span> : formatWhen(r.requestedAt || r.firstSeenAt, true)}</td>
                     <td>{formatWhen(r.lastChangedAt, true)}</td>
                     <td onClick={(e) => e.stopPropagation()}>
-                      {r.structureDocLink && /^https?:/i.test(r.structureDocLink) && <a href={r.structureDocLink} target="_blank" rel="noopener noreferrer">Structure</a>}
-                      {r.finalDocLink && /^https?:/i.test(r.finalDocLink) && <> · <a href={r.finalDocLink} target="_blank" rel="noopener noreferrer">Final doc</a></>}
+                      {r.structureDocLink && /^https?:/i.test(r.structureDocLink) && <a href={safeHref(r.structureDocLink)} target="_blank" rel="noopener noreferrer">Structure</a>}
+                      {r.finalDocLink && /^https?:/i.test(r.finalDocLink) && <> · <a href={safeHref(r.finalDocLink)} target="_blank" rel="noopener noreferrer">Final doc</a></>}
                     </td>
                   </tr>
                 ))}

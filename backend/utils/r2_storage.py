@@ -29,11 +29,14 @@ the small duplication here is the deliberate tradeoff for keeping the layers
 one-directional. If a third caller shows up, promote this module (or extract
 routers/upload.py's helpers into it) to be the single shared implementation.
 """
+import threading
 import os
 from typing import Optional
 
 import boto3
 from botocore.config import Config as BotoConfig
+
+from utils.content_types import safe_content_type  # round 11 (SEC-R11-B4-03)
 
 DEFAULT_PRESIGNED_URL_TTL_SECONDS = 600  # matches routers/upload.py's own file-serving presigned URLs
 
@@ -65,18 +68,36 @@ def is_configured() -> bool:
     return all([_env("R2_ENDPOINT"), _env("R2_ACCESS_KEY"), _env("R2_SECRET_KEY"), _env("R2_BUCKET")])
 
 
+_CLIENTS: dict = {}
+_CLIENTS_LOCK = threading.Lock()
+
+
 def build_client():
-    # Timeout/retry bounds are shared with routers/upload.py's client - see
-    # _r2_client_config there for why botocore's defaults (60s+60s, 5 legacy
-    # retry attempts) are too loose to leave in place.
-    return boto3.client(
-        "s3",
-        endpoint_url=_env("R2_ENDPOINT"),
-        aws_access_key_id=_env("R2_ACCESS_KEY"),
-        aws_secret_access_key=_env("R2_SECRET_KEY"),
-        region_name=_env("R2_REGION", "auto"),
-        config=_r2_client_config(),
-    )
+    """The process-wide R2 client (per R2 settings).
+
+    Round 11 (SEC-R11-B1-08, BUG-B4-11 follow-up): this built a NEW client per call with
+    boto3.client(), i.e. on boto3's module-level default Session, which is not thread-safe -
+    concurrent capture uploads hit intermittent KeyError / credential errors. Now one client
+    is built from its own Session under a lock and reused (built clients are thread-safe).
+    Timeout/retry bounds are shared with routers/upload.py's client - see _r2_client_config."""
+    settings = (_env("R2_ENDPOINT"), _env("R2_ACCESS_KEY"), _env("R2_SECRET_KEY"), _env("R2_REGION", "auto"))
+    client = _CLIENTS.get(settings)
+    if client is not None:
+        return client
+    with _CLIENTS_LOCK:
+        client = _CLIENTS.get(settings)
+        if client is None:
+            client = boto3.session.Session().client(
+                "s3",
+                endpoint_url=settings[0],
+                aws_access_key_id=settings[1],
+                aws_secret_access_key=settings[2],
+                region_name=settings[3],
+                config=_r2_client_config(),
+            )
+            _CLIENTS.clear()  # settings changed: drop the old client
+            _CLIENTS[settings] = client
+    return client
 
 
 def build_public_url(key: str) -> str:
@@ -102,7 +123,9 @@ def put_object(key: str, data: bytes, *, content_type: str = "application/octet-
         Bucket=_env("R2_BUCKET"),
         Key=key,
         Body=data,
-        ContentType=content_type or "application/octet-stream",
+        # Round 11 (SEC-R11-B4-03): every write goes through the one sanitiser - a client-chosen
+        # text/html / image/svg+xml (provider media pushes) is stored as a plain download.
+        ContentType=safe_content_type(content_type) or "application/octet-stream",
     )
 
 
@@ -114,7 +137,7 @@ def put_fileobj(key: str, fileobj, *, content_type: str = "application/octet-str
         fileobj,
         _env("R2_BUCKET"),
         key,
-        ExtraArgs={"ContentType": content_type or "application/octet-stream"},
+        ExtraArgs={"ContentType": safe_content_type(content_type) or "application/octet-stream"},  # round 11
     )
 
 
@@ -146,17 +169,12 @@ def copy_object(source_key: str, target_key: str, *, content_type: str = "applic
     )
 
 
-_shared_client = None
-
 
 def shared_client():
     """One process-wide client for presigning at serialization time, where a
     list response would otherwise build a fresh boto3 client per row. boto3
     clients are thread-safe."""
-    global _shared_client
-    if _shared_client is None:
-        _shared_client = build_client()
-    return _shared_client
+    return build_client()  # round 11: build_client() itself is the cached, lock-built client
 
 
 def upload_bytes(key: str, data: bytes, *, content_type: str = "application/octet-stream", client=None) -> str:
