@@ -138,6 +138,10 @@ jobs:
 
             echo "Restart server"
             cd ..
-            pm2 reload backend
+            # startOrReload (not "pm2 reload backend"): a bare reload reuses the
+            # process spec pm2 saved at first start, so changes to
+            # ecosystem.config.cjs (for example the SEC-B6-25 bind address)
+            # would silently never apply.
+            pm2 startOrReload backend/ecosystem.config.cjs
 
             echo "Deploy complete"

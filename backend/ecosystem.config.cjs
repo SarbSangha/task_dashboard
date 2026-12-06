@@ -11,8 +11,11 @@
 //    (one copy on 8000, exactly as before). Background jobs already take a database lease, so
 //    two copies never run the same job twice.
 //
-// The listen address is unchanged here (0.0.0.0) - SEC-B6-25 (bind to 127.0.0.1) is still
-// waiting on the server check.
+// SEC-B6-25: the backend binds 127.0.0.1 - only nginx on this machine can reach it. Server
+// checks passed 2026-12-06: nginx proxy_pass is http://127.0.0.1:8000, the Cloudflare worker's
+// FASTAPI_URL is an https domain (and nothing routes API traffic through the worker), and
+// port 8000 was already firewalled from outside. Rollback without a deploy:
+// BACKEND_HOST=0.0.0.0 pm2 startOrReload backend/ecosystem.config.cjs --update-env
 
 const GRACEFUL_SHUTDOWN_SECONDS = Number(process.env.GRACEFUL_SHUTDOWN_SECONDS || 60);
 
@@ -52,7 +55,7 @@ const backendApp = (name, port) => ({
     'uvicorn',
     'main:app',
     '--host',
-    '0.0.0.0',
+    process.env.BACKEND_HOST || '127.0.0.1',
     '--port',
     String(port),
     '--workers',
